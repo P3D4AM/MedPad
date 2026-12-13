@@ -86,6 +86,14 @@
       "namedRegex": "^/api/customers/(?<nxtPid>[^/]+?)(?:/)?$"
     },
     {
+      "page": "/api/customers/[id]/holoo-statement",
+      "regex": "^/api/customers/([^/]+?)/holoo\\-statement(?:/)?$",
+      "routeKeys": {
+        "nxtPid": "nxtPid"
+      },
+      "namedRegex": "^/api/customers/(?<nxtPid>[^/]+?)/holoo\\-statement(?:/)?$"
+    },
+    {
       "page": "/api/customers/[id]/profile",
       "regex": "^/api/customers/([^/]+?)/profile(?:/)?$",
       "routeKeys": {

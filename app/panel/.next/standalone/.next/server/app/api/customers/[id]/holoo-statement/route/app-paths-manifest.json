@@ -1,0 +1,3 @@
+{
+  "/api/customers/[id]/holoo-statement/route": "app/api/customers/[id]/holoo-statement/route.js"
+}

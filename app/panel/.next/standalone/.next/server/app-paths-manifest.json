@@ -42,6 +42,7 @@
   "/api/config/route": "app/api/config/route.js",
   "/api/customer-links/[id]/route": "app/api/customer-links/[id]/route.js",
   "/api/customer-links/route": "app/api/customer-links/route.js",
+  "/api/customers/[id]/holoo-statement/route": "app/api/customers/[id]/holoo-statement/route.js",
   "/api/customers/[id]/profile/route": "app/api/customers/[id]/profile/route.js",
   "/api/customers/[id]/route": "app/api/customers/[id]/route.js",
   "/api/customers/route": "app/api/customers/route.js",

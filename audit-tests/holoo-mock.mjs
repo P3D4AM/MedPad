@@ -201,6 +201,32 @@ const server = http.createServer((req, res) => {
       const all = state.payments[code] ?? []
       return serve('GetCustPay', 'report', all)
     }
+    // ── Phase 15.2 (Task 76) — the two VERIFIED statement endpoints. Wire
+    // shapes per the owner's live field test: GetSarfasl → {"report":[…]}
+    // list; GetKardexSarfasl?code&count → {"report":[…]} with count as a
+    // record CEILING (live evidence: count=1600 returned all 718 records)
+    // and records in DESCENDING date order (newest FIRST — the parser must
+    // reverse them before computing running balances).
+    if (req.method === 'GET' && path.endsWith('/Report/GetSarfasl')) {
+      await sleep(slowFor('GetSarfasl'))
+      const m = (state.modes && state.modes.GetSarfasl) || 'real'
+      if (m === 'fail') return json(500, { error: 'simulated GetSarfasl outage (MOCK)' })
+      if (m === 'timeout') return new Promise(() => {}) // never responds
+      return serve('GetSarfasl', 'report', state.sarfasl ?? [])
+    }
+    if (req.method === 'GET' && path.endsWith('/Report/GetKardexSarfasl')) {
+      await sleep(slowFor('GetKardexSarfasl'))
+      const m = (state.modes && state.modes.GetKardexSarfasl) || 'real'
+      if (m === 'fail') return json(500, { error: 'simulated GetKardexSarfasl outage (MOCK)' })
+      if (m === 'timeout') return new Promise(() => {}) // never responds
+      const code = url.searchParams.get('code') ?? ''
+      const count = Number(url.searchParams.get('count'))
+      let all = (state.kardex && state.kardex[code]) ?? []
+      if (Number.isFinite(count) && count > 0 && count < all.length) {
+        all = all.slice(0, count) // a count cap truncates the OLDEST tail
+      }
+      return serve('GetKardexSarfasl', 'report', all)
+    }
     return json(404, { error: `mock has no handler for ${req.method} ${path}` })
   }
   handle().catch(() => json(500, { error: 'mock internal error' }))

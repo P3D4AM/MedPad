@@ -1,0 +1,10 @@
+var R=require("../../../../../chunks/[turbopack]_runtime.js")("server/app/api/customers/[id]/holoo-statement/route.js")
+R.c("server/chunks/[root-of-the-server]__08-_buabx5gn6._.js")
+R.c("server/chunks/src_lib_holoo-config_ts_1egu8t31qrh_q._.js")
+R.c("server/chunks/src_lib_holoo_ts_0d1rig_719i12._.js")
+R.c("server/chunks/_0clrqjozykgu0._.js")
+R.c("server/chunks/[root-of-the-server]__1v1-l-83czzsr._.js")
+R.c("server/chunks/[root-of-the-server]__15ywnk3kjwjgv._.js")
+R.c("server/chunks/1oeh_server_app_api_customers_[id]_holoo-statement_route_actions_1a6ifqyipfgff.js")
+R.m(64148)
+module.exports=R.m(64148).exports

@@ -91,11 +91,22 @@
 #           tick knob MEDPAD_HOLOO_TICK_MS (default 30s) makes the
 #           scheduler-vs-manual race actually testable, and the Holoo tab
 #           renders the per-source table + duration + pagination warnings
-#           with legacy-report tolerance — last)
+#           with legacy-report tolerance — last) →
+#           phase15-2-holoo-kardex (Task 76 / Phase 15.2, Dec 2026: the LIVE
+#           customer account statement (کاردکس) on the owner's VERIFIED
+#           Report/GetSarfasl + Report/GetKardexSarfasl contract — pure
+#           parser/arithmetic lib with latin-1 mojibake repair + exact
+#           integer balances anchored to the authoritative Price, the
+#           read-only TTL-cached single-flight service (count capped at the
+#           verified 1600, timeouts per-request), the admin holoo-statement
+#           route with Persian 400s and honest unavailable/error states,
+#           ErpCustomer bedSarfasl/besSarfasl captured by the sync + boot
+#           ALTERs, and the Customer 360 «صورت‌حساب زندهٔ هلو (کاردکس)»
+#           dialog — last)
 #
 # This script performs the WHOLE reproducible pipeline and verifies it:
 #   1. fresh extraction of the base source (git archive)
-#   2. apply the 25-patch chain (fails hard on ANY .rej)
+#   2. apply the 26-patch chain (fails hard on ANY .rej)
 #   3. npm install --no-audit --no-fund        (tested with npm 11.19.1 / Node 24.x)
 #   4. DATABASE_URL=file:./dev.db  npx prisma generate   (3 query engines)
 #   5. DATABASE_URL=file:./build-time.db  npm run build  (next 16.4.3, standalone)
@@ -127,7 +138,7 @@ set -euo pipefail
 REPO_ROOT="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 WORK="${2:-$REPO_ROOT/panel-build}"
 BASE_REF="bd9c80b:medpad-full-1.9/inst-stage/panel-src"
-CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability"
+CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex"
 
 # RESUME mode (sandbox convenience): with MEDPAD_BUILD_RESUME=1 an existing
 # $WORK/src with node_modules (from an interrupted run — e.g. a sandbox that
@@ -156,7 +167,7 @@ fi
 if [ "$RESUME" = "1" ]; then
   say "2/9 RESUME — patch chain already applied (verified by the marker below)"
 else
-  say "2/9 applying 25-patch chain"
+  say "2/9 applying 26-patch chain"
   cd "$WORK/src"
   for p in $CHAIN; do
     patchfile="$REPO_ROOT/patches/panel-src-$p.patch"
@@ -254,6 +265,29 @@ grep -q "نتیجهٔ هر منبع در آخرین اجرا" "$WORK/src/src/com
   || die "phase15 missing: per-source table in the tab"
 grep -q "گزارش قدیمی" "$WORK/src/src/components/panel/HolooTab.tsx" \
   || die "phase15 missing: legacy-report tolerance in the tab"
+# phase 15.2 markers (Task 76 — LIVE Holoo customer account statement / Kardex)
+[ -f "$WORK/src/src/lib/holoo-kardex.ts" ] \
+  || die "patch chain did not produce src/lib/holoo-kardex.ts"
+[ -f "$WORK/src/src/lib/holoo-kardex-service.ts" ] \
+  || die "patch chain did not produce src/lib/holoo-kardex-service.ts"
+[ -f "$WORK/src/src/components/panel/HolooKardexDialog.tsx" ] \
+  || die "patch chain did not produce HolooKardexDialog.tsx"
+[ -f "$WORK/src/src/app/api/customers/[id]/holoo-statement/route.ts" ] \
+  || die "patch chain did not produce the holoo-statement route"
+grep -q "repairHolooText" "$WORK/src/src/lib/holoo-kardex.ts" \
+  || die "phase15.2 missing: mojibake repair in the kardex parser"
+grep -q "GetKardexSarfasl" "$WORK/src/src/lib/holoo-kardex-service.ts" \
+  || die "phase15.2 missing: the verified Kardex endpoint in the service"
+grep -q "Report/GetSarfasl" "$WORK/src/src/lib/holoo-kardex-service.ts" \
+  || die "phase15.2 missing: the verified Sarfasl endpoint in the service"
+grep -q "K_BED_SARFASL" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.2 missing: BedSarfasl capture in the sync"
+grep -q "ERP_CUSTOMER_PHASE152_DDL" "$WORK/src/src/instrumentation.ts" \
+  || die "phase15.2 missing: ErpCustomer sarfasl ALTERs at boot"
+grep -q "bedSarfasl" "$WORK/src/prisma/schema.prisma" \
+  || die "phase15.2 missing: ErpCustomer.bedSarfasl in the schema"
+grep -q "صورت‌حساب زندهٔ هلو" "$WORK/src/src/components/panel/CustomerProfile.tsx" \
+  || die "phase15.2 missing: the Kardex button in the 360 profile"
 cd "$WORK/src"
 
 # ── 3. npm install ──────────────────────────────────────────────────────────

@@ -42,6 +42,7 @@
   "/api/config/route": "/api/config",
   "/api/customer-links/[id]/route": "/api/customer-links/[id]",
   "/api/customer-links/route": "/api/customer-links",
+  "/api/customers/[id]/holoo-statement/route": "/api/customers/[id]/holoo-statement",
   "/api/customers/[id]/profile/route": "/api/customers/[id]/profile",
   "/api/customers/[id]/route": "/api/customers/[id]",
   "/api/customers/route": "/api/customers",
