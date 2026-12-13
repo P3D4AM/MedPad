@@ -117,6 +117,13 @@
 3. `GetCustPay` سینک طبق تصمیم فاز ۱۵.۲ دست‌نخورده ماند (آزمایش P2 سند کشف باز است).
 4. هیچ کد مشتری (مثل 1030026) در کد محصول hardcode نیست؛ probe کاردکس کدش را از دادهٔ زندهٔ `/Customer` (BedSarfasl اولین ردیف دارای کد) برداشت می‌کند.
 
-## ۸. رکورد انتشار v1.9.16-dev.5
+## ۸. رکورد انتشار v1.9.16-dev.5 (Dec 14)
 
-(پس از انتشار تکمیل می‌شود — SHA / شناسهٔ ریلیز / assetها / راستی‌آزمایی دانلود-برگشتی.)
+- **کامیت پیاده‌سازی (تگ‌شده):** `5b7112c0ecb0` — `fix(holoo-powershell-parity): Phase 15.3 — reproduce the proven PowerShell Holoo connection in MedPad` روی `develop` (پوش fast-forward؛ بدون force-push؛ تاریخچه دست‌نخورده). تگ انوتیت‌شدهٔ `v1.9.16-dev.5` روی همین کامیت (ابجکت تگ `3255b83b`)؛ تأیید با ls-remote.
+- **Release:** https://github.com/P3D4AM/MedPad/releases/tag/v1.9.16-dev.5 — Pre-release id **480658939** با ۴ asset:
+  - `MedPad-offline-1.9.16-dev.5.zip` — ۱۴۶٬۲۵۷٬۹۷۸ بایت · SHA-256 `828c7280ddf1e9b02512f3c39b782e1c4b9c90c6d98a55f3716e8ec4f14cad45` · SHA-1 `ad2ad341779e5af0948e9559765dc0e23ac0ebea`
+  - `HOLOO-PHASE15-LIVE-TEST-GUIDE-fa.md` (نسخهٔ dev.5 — جدول ۷-سطری باتری تست اتصال + توضیح اصلاحات طلایی)
+  - `SHA256SUMS.txt` · `SHA1SUMS.txt`
+- **راستی‌آزمایی دانلود-برگشتی (قانون طلایی):** هر ۴ asset از URL عمومی دانلود شد — هر چهار مورد **بایت‌به‌بایت یکسان** + هش SHA-256/SHA-1 مطابق + `unzip -t` سالم (۳٬۲۱۲ مدخل) + state=uploaded.
+- **بستهٔ ZIP:** از درختِ کامیتِ تگ با همان استثناهای مقرر dev.4 (Android/ · audit-tests/ · ۸ گزارش قدیمی · SECURITY-AUDIT · SHA256SUMS کهنه · pdf راهنمای هلو · **tools/Holoo-Kardex-1030026.json**) · CRLF install.bat ۱۹۲×/۰ LF-only · بدون holoo.key/custom.db/.env/keystore/توکن.
+- **`main` دست‌نخورده**؛ بدون APK جدید (صفر تغییر کد اندروید — توضیح در یادداشت ریلیز).
