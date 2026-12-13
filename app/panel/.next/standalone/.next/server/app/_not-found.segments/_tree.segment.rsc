@@ -2,4 +2,4 @@
 :HL["/fonts/vazirmatn.css","style"]
 2:[["children",{"s":"__PAGE__","h":160}]]
 1:[["children",{"s":"/_not-found","h":96,"c":"$Q2"}]]
-0:{"b":"0vRKiPMg-HO8hp5yRDion","t":{"t":{"s":"","h":80,"c":"$Q1"}}}
+0:{"b":"7xt-6mYz-_-8IaBzzZjnF","t":{"t":{"s":"","h":80,"c":"$Q1"}}}

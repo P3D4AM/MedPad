@@ -215,8 +215,11 @@ chk "D0 sync stays disabled in this suite (no background runs)" \
 # ── probe round 1: documented contracts + live-scale parity ──────────
 echo "== D1+D2+D4: probe round 1 (documented shapes + live-scale lists) =="
 curl -s -b "$W/cj" -X POST "$BASE/api/admin/holoo/test" -o "$W/probe1.json"
-chk "D0 probe round 1 ok (login + 5 endpoints)" \
-  "py \"import json;d=json.load(open('$W/probe1.json'));exit(0 if d['ok'] and len(d['endpoints'])==5 else 1)\""
+# Phase 15.3: the connection battery gained the two VERIFIED Report probes
+# (GetSarfasl + GetKardexSarfasl) — 7 probes total on this mock (6 ok,
+# Invoice/Invoice the honest 404).
+chk "D0 probe round 1 ok (login + 7 endpoints)" \
+  "py \"import json;d=json.load(open('$W/probe1.json'));exit(0 if d['ok'] and len(d['endpoints'])==7 else 1)\""
 
 echo "== D1: documented invoice contract extraction =="
 chk "D1 Invoice: 200 + wrapped {invoice:array(1)}" \
@@ -408,8 +411,10 @@ chk "D7 dedicated live-polarity mock up (401 without token)" "curl -s -o /dev/nu
 curl -s -b "$W/cj" -X PUT "$BASE/api/admin/holoo/settings" -H 'content-type: application/json' \
   -d "{\"baseUrl\":\"http://127.0.0.1:$DISC_PORT/TncHoloo/api\",\"dbname\":\"HolooTest\",\"username\":\"holoadmin\",\"password\":\"$HOLOO_PASS\",\"syncIntervalMin\":5}" -o "$W/h_set2.json"
 curl -s -b "$W/cj" -X POST "$BASE/api/admin/holoo/test" -o "$W/probe5.json"
-chk "D7 probe round on the live-polarity mock ok (login + 5 endpoints)" \
-  "py \"import json;d=json.load(open('$W/probe5.json'));exit(0 if d['ok'] and len(d['endpoints'])==5 else 1)\""
+# Phase 15.3: 7 probes here too; this dedicated mock does not model the two
+# Report endpoints → they report honest 404s (the route never hides that).
+chk "D7 probe round on the live-polarity mock ok (login + 7 endpoints)" \
+  "py \"import json;d=json.load(open('$W/probe5.json'));exit(0 if d['ok'] and len(d['endpoints'])==7 else 1)\""
 echo "== D7: documented contract extracted from the CURRENT read path =="
 chk "D7 Invoice/Invoice (the CURRENT MedPad read path): 200 + object{invoice:array(1)} + kind=wrapped" \
   "py \"import json;d=json.load(open('$W/probe5.json'));e=[x for x in d['endpoints'] if x['path']=='Invoice/Invoice'][0];exit(0 if e['ok'] and e['status']==200 and e['shape']=='object{invoice:array(1)}' and e['kind']=='wrapped' else 1)\""

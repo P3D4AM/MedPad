@@ -181,8 +181,12 @@ chk "H2 wrong credentials → ok=false with the classified error" \
 curl -s -b $W/cj -X PUT $BASE/api/admin/holoo/settings -H 'content-type: application/json' \
   -d '{"dbname":"HolooTest"}' > /dev/null
 curl -s -b $W/cj -X POST $BASE/api/admin/holoo/test -o $W/h_test_ok.json
-chk "H2 login ok + 4 readable endpoints probed (5th honestly 404)" \
-  "py \"import json;d=json.load(open('$W/h_test_ok.json'));exit(0 if d['ok'] and len([e for e in d['endpoints'] if e['ok']])==4 and len(d['endpoints'])==5 else 1)\""
+# Phase 15.3: the battery is now 7 probes — Customer/Product/Invoice/GetCustPay
+# readable (4), GetSarfasl readable (5th — a valid EMPTY report list), plus
+# Invoice/Invoice honestly 404 and the Kardex probe honestly SKIPPED (this
+# mock's Customer rows carry no BedSarfasl/BesSarfasl → no sample sarfasl code).
+chk "H2 login ok + 5 readable endpoints probed (Invoice/Invoice honestly 404, Kardex probe honestly skipped)" \
+  "py \"import json;d=json.load(open('$W/h_test_ok.json'));exit(0 if d['ok'] and len([e for e in d['endpoints'] if e['ok']])==5 and len(d['endpoints'])==7 else 1)\""
 chk "H2 Customer probe: wrapped object{Customer:array(3)} + wrapper/count/fields" \
   "py \"import json;d=json.load(open('$W/h_test_ok.json'));e=[x for x in d['endpoints'] if x['path']=='Customer'][0];exit(0 if e['shape']=='object{Customer:array(3)}' and e['wrapper']=='Customer' and e['count']==3 and e['kind']=='wrapped' and 'ErpCode' in (e.get('firstRecordKeys') or []) else 1)\""
 chk "H2 Product probe: lowercase wrapper 'product' + count 2 (real-service casing)" \

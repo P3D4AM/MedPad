@@ -138,7 +138,7 @@ set -euo pipefail
 REPO_ROOT="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 WORK="${2:-$REPO_ROOT/panel-build}"
 BASE_REF="bd9c80b:medpad-full-1.9/inst-stage/panel-src"
-CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex"
+CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity"
 
 # RESUME mode (sandbox convenience): with MEDPAD_BUILD_RESUME=1 an existing
 # $WORK/src with node_modules (from an interrupted run — e.g. a sandbox that
@@ -147,7 +147,9 @@ CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fix
 # the chain produces, so resuming cannot silently build the wrong source.
 RESUME="${MEDPAD_BUILD_RESUME:-0}"
 
-[ -d "$REPO_ROOT/.git" ] || { echo "ERROR: $REPO_ROOT is not a git repo"; exit 1; }
+[ -e "$REPO_ROOT/.git" ] || { echo "ERROR: $REPO_ROOT is not a git repo"; exit 1; }
+# (-e, not -d: a linked git WORKTREE carries .git as a FILE pointing at the
+# main repo's gitdir — same object database, git archive works identically)
 
 say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 die()  { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
@@ -288,6 +290,23 @@ grep -q "bedSarfasl" "$WORK/src/prisma/schema.prisma" \
   || die "phase15.2 missing: ErpCustomer.bedSarfasl in the schema"
 grep -q "صورت‌حساب زندهٔ هلو" "$WORK/src/src/components/panel/CustomerProfile.tsx" \
   || die "phase15.2 missing: the Kardex button in the 360 profile"
+# ── phase 15.3 (Task 77 — PowerShell golden parity) ─────────────────────
+grep -q "VERBATIM" "$WORK/src/src/lib/holoo.ts" \
+  || die "phase15.3 missing: verbatim-token rule in the client"
+grep -q "application/json; charset=utf-8" "$WORK/src/src/lib/holoo.ts" \
+  || die "phase15.3 missing: the golden login Content-Type header"
+grep -q "return token$" "$WORK/src/src/lib/holoo.ts" \
+  || die "phase15.3 missing: passthrough authHeaderValue"
+grep -q "n : 60_000" "$WORK/src/src/lib/holoo-kardex-service.ts" \
+  || die "phase15.3 missing: the 60 s golden Kardex budget"
+grep -q "SEQUENTIAL" "$WORK/src/src/lib/holoo-kardex-service.ts" \
+  || die "phase15.3 missing: sequential statement GETs"
+grep -q "Report/GetSarfasl" "$WORK/src/src/app/api/admin/holoo/test/route.ts" \
+  || die "phase15.3 missing: the GetSarfasl probe in the connection test"
+grep -q "no-sample-sarfasl" "$WORK/src/src/app/api/admin/holoo/test/route.ts" \
+  || die "phase15.3 missing: the honest Kardex-probe skip"
+grep -q "holoo.token" "$WORK/src/src/instrumentation.ts" \
+  || die "phase15.3 missing: the boot token drop"
 cd "$WORK/src"
 
 # ── 3. npm install ──────────────────────────────────────────────────────────
@@ -435,7 +454,15 @@ chk "holoo not_run section status"     "grep -rq 'not_run' .next/server --includ
 chk "holoo received/valid distinction" "grep -rq 'receivedCount' .next/server --include='*.js'"
 chk "holoo tab per-source table"       "grep -rq 'نتیجهٔ هر منبع در آخرین اجرا' --include='*.js' ."
 chk "holoo tab legacy tolerance"       "grep -rq 'گزارش قدیمی' --include='*.js' ."
-echo "   hardening: PASS=$P FAIL=$F / 71"
+# phase 15.3 (Task 77 — PowerShell golden parity): the golden alignment
+# markers must ship in the built server (string literals survive
+# minification; comments do NOT — hence literal-based checks)
+chk "holoo 15.3 golden login headers"   "grep -rq 'application/json; charset=utf-8' .next/server --include='*.js'"
+chk "holoo 15.3 statement timeout knob" "grep -rq 'MEDPAD_HOLOO_STATEMENT_TIMEOUT_MS' .next/server --include='*.js'"
+chk "holoo 15.3 report probes in test"  "grep -rq 'no-sample-sarfasl' .next/server --include='*.js' && grep -rq 'Report/GetSarfasl' .next/server --include='*.js' && grep -rq 'Report/GetKardexSarfasl' .next/server --include='*.js'"
+chk "holoo 15.3 honest kardex skip"     "grep -rq 'کد سرفصل نمونه‌ای' .next/server --include='*.js'"
+chk "holoo 15.3 boot token drop"        "grep -rq 'holoo.token' .next/server --include='*.js'"
+echo "   hardening: PASS=$P FAIL=$F / 76"
 LAST_HARDENING="$P/$F PASS"
 [ "$F" -eq 0 ] || die "hardening checks failed"
 

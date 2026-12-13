@@ -74,8 +74,9 @@
 | Route | `{baseUrl}/Login` |
 | HTTP Method | **POST** `[زنده+مستند]` |
 | پارامترها (Body، JSON) | `userinfo.username` (اجباری، string) · `userinfo.userpass` (اجباری، string — رمز **Base64**) · `userinfo.dbname` (اجباری، string) |
-| Headers | `Content-Type: application/json` |
+| Headers | `Content-Type: application/json` — **[فاز ۱۵.۳، دسامبر ۲۰۲۶]** مرجع طلایی PowerShell مالک دقیقاً `application/json; charset=utf-8` + `Accept: application/json` می‌فرستد؛ MedPad از dev.5 همین را می‌فرستد |
 | شکل پاسخ | `{"Login":{"State":"True","Token":"Bearer …","ErrorCode":0,"Error":""}}` — `Token` خودش پیشوند `Bearer ` دارد؛ در خطا: `State:"False"` + `ErrorCode` + `Error` |
+| **قرارداد Authorization [فاز ۱۵.۳ — VERIFIED به‌عنوان مرجع golden]** | **هدر `Authorization` = مقدار `Login.Token` عیناً و بدون هیچ تغییری** (اسکریپت PowerShell اثبات‌شدهٔ مالک: `Authorization = $Token`؛ دستور فاز ۱۵.۳ §۵: «بدون افزودن پیشوند فرضی Bearer»). کلاینت MedPad از dev.5 پاس‌انوی کامل است — هیچ پیشوندی ساخته/حذف نمی‌شود؛ هر دو شکل سرویس (با/بدون «Bearer ») کار می‌کند. (کد پیش از dev.5 به توکنِ بدون پیشوند «Bearer » می‌افزورد — انحراف از مرجع طلایی؛ اصلاح شد.) |
 | Wrapper | `Login` |
 | صفحه‌بندی | نامربوط |
 | تعداد رکورد | ۱ شیء |

@@ -9,7 +9,8 @@
 // real TncHoloo API):
 //   POST {base}/Login  body {"userinfo":{"username","userpass(base64)","dbname"}}
 //        → {"Login":{"State":"True","Token":"Bearer <tok>","ErrorCode":0,"Error":""}}
-//   GET  {base}/Customer | /Product | /Invoice          (Authorization: Bearer <tok>)
+//   GET  {base}/Customer | /Product | /Invoice          (Authorization: the
+//        EXACT Login.Token string — verbatim passthrough, Phase 15.3)
 //   GET  {base}/Report/GetCustPay?customerErpCode=…&code=… (per-customer
 //        payments — BOTH documented parameter spellings are accepted; the
 //        owner spec §4 names `code`, public TncHoloo clients send
@@ -18,6 +19,15 @@
 //        run: healthy sections keep their data, the run is labeled ناقص)
 //   401 (JSON) when the Authorization header is missing/unknown — exercising
 //        the client's ONE auto re-login.
+//
+// Phase 15.3 (PowerShell parity): state.tokenStyle selects the Login.Token
+//   wire form — 'prefixed' (default: "Bearer mock-token-N", the documented
+//   shape) or 'bare' ("mock-token-N" — the form a service that rejects a
+//   "Bearer "-prefixed header issues). The client must send Authorization
+//   VERBATIM either way. The request log records the auth FORM only
+//   (form=bearer|bare|none — NEVER the token value), and the Login line
+//   records the exact Content-Type/Accept headers the panel sent (safe —
+//   no credential values beyond the base64 wire form by design).
 //
 // Task 12 (Nov 2026): by default every list is served inside the EXACT
 // business wrapper the LIVE service was observed using (owner field test):
@@ -108,7 +118,16 @@ const server = http.createServer((req, res) => {
       } catch {
         /* fall through with empties */
       }
-      log(`LOGIN user=${user} db=${db} pass=${pass} (base64 as received)`)
+      // Phase 15.3 — ONE log line per login attempt (success AND failure),
+      // carrying the exact headers the client sent + the token wire form
+      // (safe — no secret values beyond the base64 wire form by design).
+      let style = 'prefixed'
+      try {
+        style = JSON.parse(readFileSync(stateFile, 'utf8')).tokenStyle === 'bare' ? 'bare' : 'prefixed'
+      } catch {
+        /* state unreadable → default prefixed */
+      }
+      log(`LOGIN user=${user} db=${db} pass=${pass} (base64 as received) ctype=${req.headers['content-type'] || '-'} accept=${req.headers.accept || '-'} tokenStyle=${style}`)
       const ok = user === MOCK_USER && db === MOCK_DB && pass === MOCK_PASS_B64
       if (!ok) {
         loginCount++
@@ -116,15 +135,20 @@ const server = http.createServer((req, res) => {
         return
       }
       loginCount++
+      // tokenStyle drives the Login.Token wire form (re-read live so a test
+      // can flip it); the attempt itself was already logged above.
       const token = `mock-token-${loginCount}`
-      issued.add(`Bearer ${token}`)
-      json(200, { Login: { State: 'True', Token: `Bearer ${token}`, ErrorCode: 0, Error: '' } })
+      const wire = style === 'bare' ? token : `Bearer ${token}`
+      issued.add(wire)
+      json(200, { Login: { State: 'True', Token: wire, ErrorCode: 0, Error: '' } })
     })
     return
   }
 
-  // everything else requires a valid token
-  log(`${req.method} ${path}${url.search} auth=${auth ? 'yes' : 'NO'}`)
+  // everything else requires a valid token. Phase 15.3 — the auth FORM is
+  // logged (bare|bearer|none) — NEVER the token value itself.
+  const authForm = /^bearer\s+/i.test(auth) ? 'bearer' : auth ? 'bare' : 'none'
+  log(`${req.method} ${path}${url.search} auth=${auth ? 'yes' : 'NO'} form=${authForm}`)
   if (!issued.has(auth)) {
     json(401, { error: 'unauthorized' })
     return

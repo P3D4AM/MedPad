@@ -2136,3 +2136,36 @@ Stage Summary (Task 76):
 - **ZIP از درختِ کامیتِ تگ با استثناهای مقرر dev.3 (Android/ · audit-tests/ · ۸ گزارش قدیمی · SUMهای کهنه) + استثنای جدید `tools/Holoo-Kardex-1030026.json` (دادهٔ مالی مشتری واقعی در بستهٔ عمومی نمی‌نشیند؛ در مخزن به‌عنوان شاهد تست طبق §۹ دست‌نخورده می‌مانَد)** · CRLF install.bat ۱۹۲×/۰ · جاروی امنیتی پاک (تنها «الگوهای» نام توکن در دو سند مستنداتِ جاروهای قبلی — همان سنداتی که در ZIPهای رسمی dev.2/3 هم بودند) · رشته‌های نسخه هماهنگ (APP-VERSION/INSTALLER_VER/WIZARD_VER/MANAGER_VER/بنر install.bat ×۳/عنوان README-fa = همه 1.9.16-dev.4).
 - **باتری ریلیز (واقعی همین سشن):** نصب تازه از خود ZIP **۱۲/۱۲** (پاک‌بودن بسته + نصب + بوت + لاگین + probe صادقانهٔ هلو + مسیر کاردکس زنده/گارد ۴۰۱ + نسخهٔ medpad-config) · **ارتقای درجا dev.3→dev.4 (ZIP رسمی dev.3 از خود GitHub): ۱۱/۱۱** — نشانگرها (رکورد مشتری + تنظیمات هلو + `holoo.key` مصنوعی) → نصب‌کنندهٔ dev.4: حالت ارتقا + بقای بایت‌به‌بیت `holoo.key` + بقای رکورد/تنظیمات + لاگین + ستون‌های سرفصل روی دیتابیس ارتقایافته از مسیر ALTER بوت + پاسخ صادقانهٔ not-linked مسیر کاردکس.
 - **APK عمداً جدید نیست** (صفر تغییر کد اندروید؛ APK جاری = dev.3/vCode 26 گواهی `6b9cbb49…401fa`؛ توضیح کامل در یادداشت ریلیز + README-fa + PROGRESS). **تست زندهٔ قابلیت روی سرویس واقعی هلو: PENDING OWNER LIVE-REVIEW** (قرارداد توسط مالک تأییدشده؛ رفتار قابلیت زنده منتظر اجرای مالک — مرحلهٔ C-۵ راهنما).
+
+---
+
+## Task 77 — فاز ۱۵.۳: بازتولید اتصال اثبات‌شدهٔ PowerShell هلو در MedPad (دستور مالک Dec 14) — پیاده‌سازی و انتشار v1.9.16-dev.5
+
+Task: پیدا کردن تفاوت پیاده‌سازی فعلی MedPad با اسکریپت PowerShell موفق مالک (Login + Token + Customer + Product + GetSarfasl + GetKardexSarfasl با ۷۱۸ رکورد) و برطرف کردن همان تفاوت‌ها — بدون لایهٔ تشخیصی جدید، بدون تغییر حدسی، بدون افزایش بی‌دلیل timeout، بدون پیچیدگی معماری.
+
+### جست‌وجوی مرجع (§۱ دستور)
+اسکریپت PowerShell به‌صورت فایل در مخزن **وجود ندارد** (جست‌وجوی tools/ · docs/ · audit-tests/ · تاریخچهٔ کامیت‌ها با -S "Invoke-RestMethod" و --diff-filter=A '*.ps1'؛ تنها ps1 مخزن = install.ps1 نصاب). مرجع مقایسه = خود پیام مالک (اسکریپت کامل + خروجی اجرای واقعی ۷۱۸ رکوردی) + فیکسچر `tools/Holoo-Kardex-1030026.json`. هیچ فایل خارجی لازم نبود؛ حدس زده نشد.
+
+### تفاوت‌های واقعی (§۲ — مقایسهٔ ۱۴ بند) و اصلاحات (§۴)
+۱. **Authorization** — کد قبلی با `authHeaderValue()` به توکن بدون پیشوند «Bearer » می‌افزود؛ اسکریپت `Authorization = $Token` (عین Login.Token). → پاس‌انوی کامل؛ حذف نرمال‌سازی.
+۲. **هدرهای لاگین** — قبلاً فقط `Content-Type: application/json` بدون Accept؛ اسکریپت `application/json; charset=utf-8` + `Accept: application/json`. → عیناً مطابق.
+۳. **بودجهٔ کاردکس** — statement ۳۰ث؛ اسکریپت `-TimeoutSec 60`. → ۶۰ث (همان عدد اجرای اثبات‌شده؛ «افزایش بی‌دلیل» نیست).
+۴. **بودجهٔ لاگین تست اتصال** — ۱۵ث؛ اسکریپت ۳۰ث. → ۳۰ث.
+۵. **موازی‌زدن دو GET صورتحساب** — اسکریپت پشت‌سرهم می‌فرستد و §۴ دستور از موازی غیرضروری منع می‌کند. → متوالی (GetSarfasl → کاردکس) با اثبات فاصلهٔ زمانی.
+تدارک: کش توکن قدیمی در بوت خالی می‌شود (یک لاگین تازه در هر بوت) تا مقدار نرمال‌شدهٔ قدیمی هرگز بازپخش نشود.
+
+### بازتولید در محیط MedPad (§۳)
+سندباکس به LAN مالک مسیر ندارد (TCP probe timeout) → **هیچ تست زنده‌ای انجام/ادعا نشد**؛ بازتولید با mockِ همان قرارداد (`tokenStyle` bare/prefixed) + فیکسچر واقعی ۷۱۸-ردیفی: Login/Customer/Product/GetSarfasl/GetKardexSarfasl همه 200؛ ۷۱۸ رکورد با جمع‌های بایت‌به‌بایت اعداد مالک (164344005026/166980104110/−2636099084)؛ هدرهای لاگین باند-برابری در لاگ mock؛ فرم Authorization در هر دو شکل؛ متوالی‌بودن GETها (فاصله ≥1.4s با slow-فیکسچر)؛ ری‌استارت → لاگین تازه.
+
+### تحویل
+- وصلهٔ ۲۷اُم زنجیره: `panel-src-phase15-3-holoo-powershell-parity.patch` (۴ فایل: holoo.ts · holoo-kardex-service.ts · مسیر test · instrumentation.ts) + نشانگرهای build-panel + ۵ چک سخت‌گیری جدید (۷۶/۷۶) + tsc صفر + باندل ترویج‌شده EQUIVALENT (real-diff=0).
+- mock: `tokenStyle` + لاگ امن فرم Authorization (بدون مقدار توکن) + ثبت هدرهای لاگین.
+- سوئیت جدید `test-holoo-powershell-parity.sh` **۵۷/۵۷** + به‌روزرسانی شمارش باتری در test-holoo (H2→۷ probe) و discovery (D0/D7→۷).
+- رگرسیون کامل: **۸۰۵ چک صفر شکست** (۱۸۰ kardex-نبود؟ خیر: test-holoo 180 · kardex 82 · parity 57 · discovery 36 · safety 32 · customer360 46 · settings 57 · cities 41 · bulk 48 · assignment 62 · planned-visit 50 · geo 83 · bell-ui 31).
+- «تست اتصال» حالا باتری طلایی را اجرا می‌کند: ۷ probe شامل Report/GetSarfasl و Report/GetKardexSarfasl?code&count (کد سرفصل از دادهٔ زندهٔ Customer — هرگز hardcode؛ count=1600) + اسکیپ صادقانه بدون کد.
+- مستندات: گزارش فاز (`HOLOO-PHASE15.3-POWERSHELL-PARITY-REPORT-fa.md` — ده سؤال الزامی) · راهنمای آزمایش dev.5 (۷ سطر باتری + توضیح dev.5) · سند کشف §۳.۱ (قرارداد Authorization پاس‌انوی، VERIFIED به‌عنوان مرجع golden) · README-fa dev.5 · INSTALL-GUIDE · RELEASE-CHECKLIST · PROGRESS.
+- **نسخه:** v1.9.16-dev.5 / **vCode 28** — bump همان ۷ فایل (gradle vCode+versionName · APP-VERSION · INSTALLER_VER · WIZARD_VER · MANAGER_VER · عنوان README-fa · بنر install.bat ×۳ با حفظ CRLF=۱۹۲×/LF-only=۰). **APK جدید عمداً ساخته/منتشر نشد** (صفر تغییر کد اندروید؛ APK جاری = dev.3/vCode 26 گواهی `6b9cbb49…401fa` — ارتقای بدون حذف سالم می‌مانَد).
+- `main` دست‌نخورده. وضعیت نهایی: پیاده‌سازی + بیلد + ۸۰۵ چک + انتشار dev.5 — رکورد انتشار در ادامه.
+
+### رکورد انتشار GitHub v1.9.16-dev.5 (پایان Task 77 — Dec 14)
+(پس از انتشار تکمیل می‌شود.)

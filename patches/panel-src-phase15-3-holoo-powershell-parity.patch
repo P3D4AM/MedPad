@@ -1,0 +1,234 @@
+diff -ruN a/src/app/api/admin/holoo/test/route.ts b/src/app/api/admin/holoo/test/route.ts
+--- a/src/app/api/admin/holoo/test/route.ts	2026-12-13 17:18:57.100178135 +0000
++++ b/src/app/api/admin/holoo/test/route.ts	2026-12-13 17:18:57.101178142 +0000
+@@ -2,7 +2,8 @@
+ import { isAdmin } from '@/lib/auth'
+ import { writeAudit } from '@/lib/audit'
+ import { getHolooConfig, isConfigured, clearHolooToken } from '@/lib/holoo-config'
+-import { HolooClient, fStr, holooSafeError, invoiceProbeTimeoutMs, probeTimeoutMs } from '@/lib/holoo'
++import { HolooClient, fStr, holooSafeError, invoiceProbeTimeoutMs, probeTimeoutMs, type HolooEndpointProbe } from '@/lib/holoo'
++import { KARDEX_DEFAULT_COUNT, statementTimeoutMs } from '@/lib/holoo-kardex-service'
+ 
+ /**
+  * Holoo integration (phase 1) — REAL connection test (POST).
+@@ -15,6 +16,14 @@
+  *    sample field names — the owner's §14 mandate to OBSERVE uncertain
+  *    endpoints before trusting them (e.g. whether invoice LINE ITEMS are
+  *    available anywhere);
++ *    PHASE 15.3 — the two VERIFIED Report endpoints join the battery so
++ *    the connection test reproduces EXACTLY the owner's proven PowerShell
++ *    run: Report/GetSarfasl (paramless — the verified form) and
++ *    Report/GetKardexSarfasl?code&count with a REAL Sarfasl code harvested
++ *    from the live Customer data (first row carrying BedSarfasl/BesSarfasl —
++ *    never a hardcoded sample code) and count = 1600 (the owner's verified
++ *    working value, the KARDEX_DEFAULT_COUNT constant) — and the Login
++ *    budget is the proven script's own 30 s.
+  * 3. answers honestly: ok=false + the classified error when anything fails.
+  *
+  * NEVER returns or logs credentials/tokens. No write endpoint is touched.
+@@ -32,7 +41,10 @@
+   }
+   // force a FRESH login (drop the cache first)
+   await clearHolooToken()
+-  const client = new HolooClient(cfg, { timeoutMs: 15_000 })
++  // Phase 15.3 — 30 s login budget: the proven PowerShell reference grants
++  // Login `-TimeoutSec 30` (the pre-15.3 route used 15 s — a deviation from
++  // the proven request's own conditions).
++  const client = new HolooClient(cfg, { timeoutMs: 30_000 })
+   try {
+     await client.login()
+   } catch (e) {
+@@ -50,6 +62,10 @@
+   // public TncHoloo clients) travel with the same value — the probe shows
+   // which shape the REAL service answers.
+   let sampleErp: string | undefined
++  // Phase 15.3 — a REAL accounting Sarfasl code harvested from the live
++  // Customer data (first row carrying one; BedSarfasl first — the debit
++  // relationship is the normal customer account). NEVER hardcoded.
++  let sampleSarfasl: string | undefined
+   try {
+     const cust = await client.get('Customer')
+     const first = cust.items[0]
+@@ -57,6 +73,11 @@
+       sampleErp =
+         fStr(first, ['ErpCode', 'erpCode', 'Erpcode']) ?? fStr(first, ['Code', 'code']) ?? undefined
+     }
++    for (const rec of cust.items) {
++      sampleSarfasl =
++        fStr(rec, ['BedSarfasl', 'bedSarfasl']) ?? fStr(rec, ['BesSarfasl', 'besSarfasl']) ?? undefined
++      if (sampleSarfasl) break
++    }
+   } catch {
+     /* the Customer probe below reports that failure honestly */
+   }
+@@ -72,6 +93,27 @@
+     client.probe('Invoice'),
+     client.probe('Invoice/Invoice', undefined, { timeoutMs: invoiceProbeTimeoutMs() }),
+     client.probe('Report/GetCustPay', sampleErp ? { customerErpCode: sampleErp, code: sampleErp } : undefined),
++    // Phase 15.3 — the two VERIFIED statement endpoints (the golden
++    // PowerShell battery) under the statement budget (the proven Kardex
++    // window). No sample Sarfasl code → the Kardex probe is reported as
++    // honestly skipped instead of firing a meaningless paramless request.
++    client.probe('Report/GetSarfasl', undefined, { timeoutMs: statementTimeoutMs() }),
++    sampleSarfasl
++      ? client.probe(
++          'Report/GetKardexSarfasl',
++          { code: sampleSarfasl, count: KARDEX_DEFAULT_COUNT },
++          { timeoutMs: statementTimeoutMs() },
++        )
++      : Promise.resolve<HolooEndpointProbe>({
++          path: 'Report/GetKardexSarfasl',
++          ok: false,
++          status: 0,
++          elapsedMs: 0,
++          timeoutMs: statementTimeoutMs(),
++          shape: '-',
++          errorKind: 'no-sample-sarfasl',
++          error: 'کد سرفصل نمونه‌ای از دادهٔ Customer به‌دست نیامد — probe کاردکس در این اجرا انجام نشد',
++        }),
+   ])
+   await writeAudit({
+     action: 'holoo.test',
+diff -ruN a/src/instrumentation.ts b/src/instrumentation.ts
+--- a/src/instrumentation.ts	2026-12-13 17:18:57.104178165 +0000
++++ b/src/instrumentation.ts	2026-12-13 17:18:57.105178173 +0000
+@@ -632,6 +632,21 @@
+   } catch (e) {
+     console.error('edpad][geo] seed failed:', e instanceof Error ? e.message : e)
+   }
++  // ── Phase 15.3 — Holoo token-cache drop at boot (one fresh login per
++  // server start). The pre-15.3 client cached the Authorization header
++  // value AFTER adding a "Bearer " prefix to a bare Login.Token — such a
++  // cached value is NOT what the proven PowerShell reference sends
++  // (Authorization = Login.Token VERBATIM, no prefix). The cache is
++  // renewable by design: clearing it costs exactly ONE fresh login per
++  // boot and guarantees no legacy-normalized token is ever replayed after
++  // this upgrade (best-effort — a failure only means one stale token may
++  // be tried once; the one-relogin-on-401 path still recovers).
++  try {
++    await db.config.updateMany({ where: { key: 'holoo.token' }, data: { value: '' } })
++    await db.config.updateMany({ where: { key: 'holoo.tokenAt' }, data: { value: '' } })
++  } catch {
++    /* never block the server on this */
++  }
+   await db.$disconnect()
+   if (applied > 0) console.log(`[medpad][migrate] applied ${applied} migration statement(s)`)
+   // ── Holoo integration (phase 1): the periodic sync scheduler. NO new
+diff -ruN a/src/lib/holoo-kardex-service.ts b/src/lib/holoo-kardex-service.ts
+--- a/src/lib/holoo-kardex-service.ts	2026-12-13 17:18:57.097178112 +0000
++++ b/src/lib/holoo-kardex-service.ts	2026-12-13 17:18:57.097178112 +0000
+@@ -48,10 +48,15 @@
+ // ── knobs (all env-overridable for tests; production defaults are the
+ //    conservative values verified by the owner's live test) ───────────────
+ 
+-/** Per-request budget for BOTH statement GETs (default = the sync budget). */
++/** Per-request budget for BOTH statement GETs — default 60 s = EXACTLY the
++ * budget the owner's PROVEN PowerShell reference grants the Kardex GET
++ * (`-TimeoutSec 60`; the script's Login gets 30 s). Phase 15.3: reproduce
++ * the golden request under the SAME conditions — a 30 s ceiling is NOT
++ * what the proven run used, and "matching the proven budget" is the only
++ * justified timeout change allowed by the phase instruction. */
+ export function statementTimeoutMs(): number {
+   const n = Number(process.env.MEDPAD_HOLOO_STATEMENT_TIMEOUT_MS)
+-  return Number.isFinite(n) && n > 0 ? n : 30_000
++  return Number.isFinite(n) && n > 0 ? n : 60_000
+ }
+ 
+ /** Hard server-side ceiling for the Kardex `count` parameter — the
+@@ -138,17 +143,22 @@
+   }
+   const client = new HolooClient(cfg, { timeoutMs: statementTimeoutMs() })
+ 
+-  // two INDEPENDENT fetches: a failed Sarfasl degrades the statement to
+-  // unanchored (honest warning) instead of failing the whole feature;
+-  // a failed Kardex fails the statement (there is nothing to display).
+-  const kardexP = client.get('Report/GetKardexSarfasl', { code: account.accountCode, count })
+-  const sarfaslP = client
++  // Phase 15.3 — the two GETs are SEQUENTIAL, never parallel: the proven
++  // PowerShell reference issues ONE request at a time, and the phase
++  // instruction forbids unnecessary parallel requests against the Holoo
++  // service. Order follows the golden battery (GetSarfasl before
++  // GetKardexSarfasl). A failed Sarfasl still degrades the statement to
++  // unanchored (honest warning) instead of failing the whole feature; a
++  // failed Kardex fails the statement (there is nothing to display).
++  const sarfaslRes = await client
+     .get('Report/GetSarfasl')
+     .then((r) => findSarfaslRow(r.items, account.accountCode))
+     .catch((e: unknown) => ({ row: null, reason: 'fetch-error' as const, error: holooSafeError(e) }))
+ 
+-  const kardexRaw = await kardexP
+-  const sarfaslRes = await sarfaslP
++  const kardexRaw = await client.get('Report/GetKardexSarfasl', {
++    code: account.accountCode,
++    count,
++  })
+ 
+   // An UNRECOGNIZABLE Kardex body is an ERROR, never an "empty
+   // statement" — the same Task 12.1 honesty rule the sync applies (a valid
+diff -ruN a/src/lib/holoo.ts b/src/lib/holoo.ts
+--- a/src/lib/holoo.ts	2026-12-13 17:18:57.093178082 +0000
++++ b/src/lib/holoo.ts	2026-12-13 17:18:57.094178090 +0000
+@@ -23,6 +23,21 @@
+  *   requests:  GET {base}/{path}  with header  Authorization: <token>
+  *   401/audit: exactly ONE automatic re-login + retry per request.
+  *
++ * PHASE 15.3 — the golden PowerShell parity rules (owner's PROVEN
++ * connection script, reproduced verbatim here):
++ *   1. Login is sent with EXACTLY the headers the proven script sends:
++ *        Content-Type: application/json; charset=utf-8
++ *        Accept: application/json
++ *      (pre-15.3 sent a bare "application/json" with no Accept).
++ *   2. Authorization carries the `Login.Token` string EXACTLY as the
++ *      service returned it — VERBATIM passthrough. The proven script sends
++ *      `Authorization = $Token` with NO added "Bearer " prefix (and the
++ *      phase instruction states it explicitly: the token must travel
++ *      WITHOUT the assumed prefix). The pre-15.3 client added "Bearer " to
++ *      a bare token — a deviation from the proven request; removed.
++ *   3. Login timeout 30 s / Kardex budget 60 s — the script's own budgets
++ *      (see holoo-kardex-service.ts).
++ *
+  * ZERO new dependencies — Node 24's global fetch + AbortController.
+  * Credentials and tokens are NEVER included in errors or logs.
+  */
+@@ -76,11 +91,13 @@
+   return Number.isFinite(n) && n > 0 ? n : 30_000
+ }
+ 
+-/** Authorization header value: exactly what Holoo's login returned. Some
+- *  deployments return the bare token, others the prefixed "Bearer <tok>" —
+- *  normalize so the header is always exactly one "Bearer " + token. */
++/** Authorization header value — Phase 15.3 golden rule: the `Login.Token`
++ * string EXACTLY as the service returned it. The owner's PROVEN PowerShell
++ * connection sends `Authorization: <Token>` VERBATIM — no "Bearer " prefix
++ * is ever added, and nothing is ever stripped. (The pre-15.3 normalization
++ * added "Bearer " to a bare token — a deviation from the proven request.) */
+ function authHeaderValue(token: string): string {
+-  return /^bearer\s+/i.test(token) ? token : `Bearer ${token}`
++  return token
+ }
+ 
+ function pick(obj: Record<string, unknown>, keys: string[]): unknown {
+@@ -216,14 +233,21 @@
+     }
+   }
+ 
+-  /** POST {base}/Login — returns the Authorization header value. */
++  /** POST {base}/Login — returns the `Login.Token` VERBATIM (the whole
++   *  client then sends that exact string as the Authorization header value). */
+   async login(): Promise<string> {
+     this.assertConfigured()
+     let res: Response
+     try {
+       res = await this.fetchWithTimeout(`${this.cfg.baseUrl}/Login`, {
+         method: 'POST',
+-        headers: { 'Content-Type': 'application/json' },
++        // Phase 15.3 — EXACTLY the proven PowerShell reference request:
++        //   -ContentType "application/json; charset=utf-8" -Headers @{ Accept = "application/json" }
++        // (the body string is UTF-8-encoded by fetch, as the script's UTF-8 byte array is)
++        headers: {
++          'Content-Type': 'application/json; charset=utf-8',
++          Accept: 'application/json',
++        },
+         body: JSON.stringify({
+           userinfo: {
+             username: this.cfg.username,
