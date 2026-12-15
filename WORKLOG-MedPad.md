@@ -2194,3 +2194,10 @@ Z2 همه-بی‌کلید → «ناموفق» صادق + نام فیلدها + 
 - نسخه v1.9.16-dev.6 / vCode 29 — ۶ فایل (gradle vCode+versionName · APP-VERSION · INSTALLER_VER · MANAGER_VER · WIZARD_VER · بنر install.bat ×۳ با حفظ CRLF=۱۹۲×) · عنوان README-fa. بدون APK جدید (صفر تغییر کد اندروید).
 - مستندات: گزارش فاز (۷ سؤال الزامی) · راهنمای آزمایش زنده dev.6 (بخش C-2b قطعی‌ساز سینک) · README-fa dev.6 · PROGRESS.
 - `main` دست‌نخورده؛ فقط develop؛ بدون force-push؛ patch chain حفظ شد. **تست زنده از سندباکس انجام/ادعا نشد** (مسیری به LAN نیست) — اعتبارسنجی نهایی با رویهٔ C-2b بر عهدهٔ مالک.
+
+### رکورد انتشار GitHub v1.9.16-dev.6 (پایان Task 78 — Dec 15)
+
+- **Release منتشر و راستی‌آزمایی شد:** https://github.com/P3D4AM/MedPad/releases/tag/v1.9.16-dev.6 (Pre-release id **483456678**؛ ۴ asset: ZIP آفلاین · SHA256SUMS · SHA1SUMS · راهنمای آزمایش مالک نسخهٔ dev.6 با بخش C-2b قطعی‌ساز سینک — همه uploaded). **دانلود-برگشتی هر ۴ asset از URL عمومی: بایت‌به‌بایت یکسان + SHA-256/SHA-1 مطابق + unzip -t سالم.**
+- **کامیت و تگ:** پیاده‌سازی کامل `065cdaf` (تگ انوتیت‌شده روی همین کامیت؛ ابجکت تگ `0eaacb5b`) — پوش develop fast-forward (307fbc2→065cdaf، بدون force-push؛ تأیید ls-remote). `main` دست‌نخورده؛ ریلیز/تگ‌های موجود دست‌نخورده.
+- **ZIP:** ۱۴۶٬۲۹۳٬۲۰۱ بایت SHA-256 `7b3c6438…08d1` · SHA-1 `3ea2aeff…54b9` — از درختِ کامیتِ تگ با همان استثناهای مقرر dev.5 (Android/ · audit-tests/ · ۸ گزارش قدیمی · SECURITY-AUDIT · SUMهای کهنه · فیکسچر Kardex) → ۳٬۲۱۳ مدخل (۳٬۲۱۲ قبلی + گزارش فاز ۱۵.۴) · CRLF install.bat ۱۹۲×/۰ · جاروی امنیتی پاک (تنها تطابق «github_pat» = نام الگو در جملهٔ تاریخی مستند — بدون مقدار) · رشته‌های نسخه dev.6/vCode 29.
+- **بدون APK جدید** (صفر تغییر کد اندروید؛ APK جاری = dev.3/vCode 26 گواهی `6b9cbb49…401fa` — توضیح در یادداشت ریلیز).
