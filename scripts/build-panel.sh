@@ -102,11 +102,29 @@
 #           route with Persian 400s and honest unavailable/error states,
 #           ErpCustomer bedSarfasl/besSarfasl captured by the sync + boot
 #           ALTERs, and the Customer 360 «صورت‌حساب زندهٔ هلو (کاردکس)»
-#           dialog — last)
+#           dialog — last) →
+#           phase15-4-holoo-zero-sync (Task 78 / Phase 15.4, Dec 2026: the
+#           ZERO-SYNC diagnosis — the owner's live evidence was "2300
+#           customers received, 0 stored, checked=0, آخرین اجرا ناقص";
+#           (a) the sync's skipped records now leave EVIDENCE: some-skipped
+#           → ناقص + note, ALL skipped → ناموفق (error) with the REAL
+#           response field names (names only — never values) in the note
+#           and the run errors, so a live field-name mismatch is visible
+#           on the very next run; (b) a run where NO section did useful
+#           work (payments 0-targets no longer counts as useful) is the
+#           honest ناموفق, never a synthetic ناقص; (c) record field-name
+#           matching is case-insensitive (the live service mixes casings
+#           across wrappers: Customer/product/report); (d) the battery
+#           echoes the query params its parametric probes sent (Kardex
+#           code/count); (e) two TEST-ONLY env knobs —
+#           MEDPAD_HOLOO_SYNC_TIMEOUT_MS + MEDPAD_HOLOO_PAYMENT_DELAY_MS
+#           (defaults unchanged: 30s/200ms) — let audit-tests exercise
+#           timeout paths and live-scale loops in seconds; production
+#           never sets them — last)
 #
 # This script performs the WHOLE reproducible pipeline and verifies it:
 #   1. fresh extraction of the base source (git archive)
-#   2. apply the 26-patch chain (fails hard on ANY .rej)
+#   2. apply the 28-patch chain (fails hard on ANY .rej)
 #   3. npm install --no-audit --no-fund        (tested with npm 11.19.1 / Node 24.x)
 #   4. DATABASE_URL=file:./dev.db  npx prisma generate   (3 query engines)
 #   5. DATABASE_URL=file:./build-time.db  npm run build  (next 16.4.3, standalone)
@@ -114,7 +132,7 @@
 #      with `cp -rL` — dereferencing symlinks is REQUIRED (committed bundle has
 #      zero symlinks; raw Next output has @prisma/bcryptjs symlinks in
 #      .next/node_modules — lesson from 5-C)
-#   7. run 71 hardening checks against the assembled bundle
+#   7. run 80 hardening checks against the assembled bundle
 #   8. compare the result with the committed bundle (app/panel/.next),
 #      BUILD_ID-normalized, and report equivalence
 #   9. typecheck double-report (since phase 14 the build itself enforces
@@ -138,7 +156,7 @@ set -euo pipefail
 REPO_ROOT="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 WORK="${2:-$REPO_ROOT/panel-build}"
 BASE_REF="bd9c80b:medpad-full-1.9/inst-stage/panel-src"
-CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity"
+CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity phase15-4-holoo-zero-sync"
 
 # RESUME mode (sandbox convenience): with MEDPAD_BUILD_RESUME=1 an existing
 # $WORK/src with node_modules (from an interrupted run — e.g. a sandbox that
@@ -169,7 +187,7 @@ fi
 if [ "$RESUME" = "1" ]; then
   say "2/9 RESUME — patch chain already applied (verified by the marker below)"
 else
-  say "2/9 applying 26-patch chain"
+  say "2/9 applying 28-patch chain"
   cd "$WORK/src"
   for p in $CHAIN; do
     patchfile="$REPO_ROOT/patches/panel-src-$p.patch"
@@ -307,6 +325,20 @@ grep -q "no-sample-sarfasl" "$WORK/src/src/app/api/admin/holoo/test/route.ts" \
   || die "phase15.3 missing: the honest Kardex-probe skip"
 grep -q "holoo.token" "$WORK/src/src/instrumentation.ts" \
   || die "phase15.3 missing: the boot token drop"
+# phase 15.4 (Task 78 — the zero-sync diagnosis: skip evidence + honest
+# run status + case-insensitive field mapping + probe params echo)
+grep -q "MEDPAD_HOLOO_SYNC_TIMEOUT_MS" "$WORK/src/src/lib/holoo.ts" \
+  || die "phase15.4 missing: the test-only sync timeout knob"
+grep -q "case-insensitive fallback" "$WORK/src/src/lib/holoo.ts" \
+  || die "phase15.4 missing: the case-insensitive field-name fallback"
+grep -q "MEDPAD_HOLOO_PAYMENT_DELAY_MS" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.4 missing: the test-only payment pacing knob"
+grep -q "applySkipVerdict" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.4 missing: the skip verdict (all-skipped → honest error)"
+grep -q "نام فیلدهای رکورد پاسخ" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.4 missing: the response field-name evidence"
+grep -q "p.params = { customerErpCode: sampleErp, code: sampleErp }" "$WORK/src/src/app/api/admin/holoo/test/route.ts" \
+  || die "phase15.4 missing: the probe params echo"
 cd "$WORK/src"
 
 # ── 3. npm install ──────────────────────────────────────────────────────────
@@ -462,7 +494,15 @@ chk "holoo 15.3 statement timeout knob" "grep -rq 'MEDPAD_HOLOO_STATEMENT_TIMEOU
 chk "holoo 15.3 report probes in test"  "grep -rq 'no-sample-sarfasl' .next/server --include='*.js' && grep -rq 'Report/GetSarfasl' .next/server --include='*.js' && grep -rq 'Report/GetKardexSarfasl' .next/server --include='*.js'"
 chk "holoo 15.3 honest kardex skip"     "grep -rq 'کد سرفصل نمونه‌ای' .next/server --include='*.js'"
 chk "holoo 15.3 boot token drop"        "grep -rq 'holoo.token' .next/server --include='*.js'"
-echo "   hardening: PASS=$P FAIL=$F / 76"
+# phase 15.4 (Task 78 — the zero-sync diagnosis): the skip evidence, the
+# honest no-work run verdict, the case-insensitive mapping and the probe
+# params echo must ship in the built server/client chunks (string literals
+# survive minification; comments do NOT — hence literal-based checks)
+chk "holoo 15.4 sync timeout knob"      "grep -rq 'MEDPAD_HOLOO_SYNC_TIMEOUT_MS' .next/server --include='*.js'"
+chk "holoo 15.4 payment pacing knob"    "grep -rq 'MEDPAD_HOLOO_PAYMENT_DELAY_MS' .next/server --include='*.js'"
+chk "holoo 15.4 skip-evidence text"     "grep -rq 'نام فیلدهای رکورد پاسخ' .next/server --include='*.js'"
+chk "holoo 15.4 all-skipped verdict"    "grep -rq 'هیچ رکوردی پردازش یا ذخیره نشد' .next/server --include='*.js'"
+echo "   hardening: PASS=$P FAIL=$F / 80"
 LAST_HARDENING="$P/$F PASS"
 [ "$F" -eq 0 ] || die "hardening checks failed"
 

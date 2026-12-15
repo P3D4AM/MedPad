@@ -1,0 +1,281 @@
+--- a/src/lib/holoo.ts
++++ b/src/lib/holoo.ts
+@@ -74,6 +74,15 @@
+ }
+ 
+ const DEFAULT_TIMEOUT_MS = 30_000
++/** Sync-request budget (default 30 s — unchanged). MEDPAD_HOLOO_SYNC_TIMEOUT_MS
++ *  exists ONLY so audit tests can exercise the sync's timeout paths in
++ *  seconds instead of 30 s wall-clock; production NEVER sets it (the same
++ *  pattern as MEDPAD_HOLOO_PROBE_TIMEOUT_MS — no production behavior change,
++ *  no blind budget inflation of any real request). */
++export function syncTimeoutMs(): number {
++  const n = Number(process.env.MEDPAD_HOLOO_SYNC_TIMEOUT_MS)
++  return Number.isFinite(n) && n > 0 ? n : DEFAULT_TIMEOUT_MS
++}
+ /** Read-only probe timeout (connection-test exploration). Separately
+  *  configurable via MEDPAD_HOLOO_PROBE_TIMEOUT_MS — the sync timeout is
+  *  NEVER touched by this knob (Task 12.5: no global timeout inflation). */
+@@ -104,6 +113,23 @@
+   for (const k of keys) {
+     if (obj[k] !== undefined && obj[k] !== null && obj[k] !== '') return obj[k]
+   }
++  // ── Phase 15.4 — case-insensitive fallback for the record FIELD NAMES.
++  // The LIVE service demonstrably mixes casings across endpoints (the
++  // wrappers themselves arrive as "Customer" vs "product" vs "report"), and
++  // the per-record field names of the owner's deployment were never captured
++  // field-by-field. Only the NAME's casing is tolerated — never values, and
++  // never fabricated data: a field that is absent under every casing stays
++  // absent (the sync's skip-evidence then reports the REAL field names).
++  const lower = new Map<string, unknown>()
++  for (const [k, v] of Object.entries(obj)) {
++    if (v === undefined || v === null || v === '') continue
++    const lk = k.toLowerCase()
++    if (!lower.has(lk)) lower.set(lk, v)
++  }
++  for (const k of keys) {
++    const v = lower.get(k.toLowerCase())
++    if (v !== undefined) return v
++  }
+   return undefined
+ }
+ 
+@@ -182,6 +208,11 @@
+   wrapper?: string | null
+   count?: number
+   firstRecordKeys?: string[]
++  /** Phase 15.4 — the QUERY parameters the probe actually sent (echoed for
++   *  evidence, e.g. Kardex code/count; account codes are non-sensitive —
++   *  they already travel in the request URL). Present only when params were
++   *  sent; never contains credentials. */
++  params?: Record<string, string | number>
+   /** classified failure (HolooErrorKind) when ok=false */
+   errorKind?: string
+   /** Phase 14 — passive pagination evidence (present on successful probes) */
+@@ -195,7 +226,8 @@
+ 
+   constructor(cfg: HolooConfig, opts?: { timeoutMs?: number }) {
+     this.cfg = cfg
+-    this.timeoutMs = opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS
++    // default = the sync budget (30 s; env knob is audit-test-only)
++    this.timeoutMs = opts?.timeoutMs ?? syncTimeoutMs()
+   }
+ 
+   private assertConfigured(): void {
+--- a/src/lib/holoo-sync.ts
++++ b/src/lib/holoo-sync.ts
+@@ -117,6 +117,14 @@
+ 
+ /** Payment requests are PER-CUSTOMER — be polite between them. */
+ const PAYMENT_DELAY_MS = 200
++/** Per-customer payment pacing (default 200 ms — unchanged). The env knob
++ *  MEDPAD_HOLOO_PAYMENT_DELAY_MS exists ONLY so the audit suite can run a
++ *  live-scale (2,300-customer) payments loop without crawling; production
++ *  NEVER sets it. Pacing itself is unchanged on every real deployment. */
++function paymentDelayMs(): number {
++  const n = Number(process.env.MEDPAD_HOLOO_PAYMENT_DELAY_MS)
++  return Number.isFinite(n) && n >= 0 ? n : PAYMENT_DELAY_MS
++}
+ /** Hard cap of per-customer payment fetches in ONE run (initial sync of a
+  *  very large book must not hammer the service for hours). */
+ const PAYMENT_MAX_CUSTOMERS = 5000
+@@ -253,15 +261,81 @@
+   }
+ }
+ 
++// ── Phase 15.4 — skip evidence (the zero-sync blind spot) ──────────────
++// A record that was RECEIVED but carried no usable business key is counted
++// in `skipped` — and pre-15.4 that was the END of the story: a section
++// could report «موفق» (success) while storing NOTHING, with no reason
++// anywhere on the screen. The owner's live evidence (2300 customers
++// received, 0 stored, checked=0) is exactly that state. Now:
++//   SOME records skipped → the section is honestly «ناقص» (partial) and the
++//     note says how many and WHICH key was missing;
++//   ALL received records skipped → the section did nothing useful with a
++//     NON-empty response → «ناموفق» (error) and the note carries the REAL
++//     field names of the response's first record (names only, never values)
++//     so the live mapping mismatch is visible on the very next run.
++function skipEvidenceNote(
++  sourceFa: string,
++  keyFa: string,
++  skipped: number,
++  firstRecordKeys: string[],
++): string {
++  const fields = firstRecordKeys.length
++    ? ` — نام فیلدهای رکورد پاسخ: ${firstRecordKeys.join('، ')}`
++    : ''
++  return `${skipped} رکورد ${sourceFa} کلید یکتای ${keyFa} نداشت و نادیده گرفته شد${fields}`
++}
++
++/** Apply the Phase-15.4 skip verdict to a section AFTER its record loop.
++ *  Returns true when the verdict turned the section 'error' (ALL received
++ *  records skipped — the section did nothing useful with a NON-empty
++ *  response; the note + error carry the REAL response field names so a
++ *  live mapping mismatch is visible on the very next run). SOME records
++ *  skipped → the Phase-14 decision STANDS (a data-quality skip is not an
++ *  error — H12a) but the note now records WHAT was skipped and the
++ *  response's field names (names only — never values). Never touches a
++ *  section whose fetch or extraction already failed. */
++function applySkipVerdict(
++  sec: HolooSectionReport,
++  sourceFa: string,
++  keyFa: string,
++  firstRecordKeys: string[],
++  addError: (e: unknown) => void,
++): boolean {
++  if (sec.skipped <= 0) return false
++  if ((sec.valid ?? 0) > 0 && sec.checked === 0 && sec.skipped >= (sec.valid ?? 0)) {
++    const msg = `هیچ‌یک از ${sec.valid} رکورد ${sourceFa} کلید یکتای ${keyFa} نداشت — هیچ رکوردی پردازش یا ذخیره نشد${
++      firstRecordKeys.length ? ` — نام فیلدهای رکورد پاسخ: ${firstRecordKeys.join('، ')}` : ''
++    }`
++    sec.status = 'error'
++    sec.note = msg
++    addError(msg)
++    return true
++  }
++  sec.note = sec.note ?? skipEvidenceNote(sourceFa, keyFa, sec.skipped, firstRecordKeys)
++  return false
++}
++
+ /** Derive the OVERALL run status from the section statuses:
+  *  every expected section success → success; ≥1 failed section AND ≥1
+- *  useful section → partial; NO useful work at all → error. */
++ *  useful section → partial; NO useful work at all → error.
++ *  Phase 15.4 — «useful» requires the section to have actually DONE
++ *  something: a payments section with ZERO targets (0 ErpCustomer rows in
++ *  the DB — nothing was even attempted) is NOT useful work. Pre-15.4 that
++ *  empty success counted as useful, so a run where customers/products/
++ *  invoices all failed AND payments had no targets was reported «ناقص»
++ *  (partial) while NOTHING was processed or stored — a synthetic success
++ *  flavor the Phase 15.4 instruction bans («از گزارش موفقیت ساختگی یا
++ *  ثبت صفر برای عملیات انجام‌نشده خودداری کن»). Such a run is now the
++ *  honest «ناموفق» (error). */
+ function deriveRunStatus(sections: Sections): 'success' | 'partial' | 'error' {
+-  const sts = Object.values(sections).map((s) => s.status)
+-  const useful = sts.some((s) => s === 'success' || s === 'partial')
+-  const failed = sts.some((s) => s === 'error' || s === 'not_run')
++  const useful = Object.entries(sections).some(
++    ([k, s]) =>
++      (s.status === 'success' || s.status === 'partial') &&
++      (k === 'payments' ? (s.customers ?? 0) > 0 : true),
++  )
++  const failed = Object.values(sections).some((s) => s.status === 'error' || s.status === 'not_run')
+   if (!useful && failed) return 'error'
+-  if (failed || sts.some((s) => s === 'partial')) return 'partial'
++  if (failed || Object.values(sections).some((s) => s.status === 'partial')) return 'partial'
+   return 'success'
+ }
+ 
+@@ -562,7 +636,18 @@
+           sec.recordErrors++
+         }
+       }
+-      if (sec.status !== 'error') sec.status = sec.recordErrors > 0 ? 'partial' : 'success'
++      if (sec.status !== 'error') {
++        // Phase 15.4 — skip evidence FIRST (all-skipped → honest error with
++        // the real response field names; some-skipped → partial + note)
++        const allSkipped = applySkipVerdict(
++          sec,
++          'مشتریان',
++          'ErpCode',
++          customersRaw?.extraction.firstRecordKeys ?? [],
++          addError,
++        )
++        if (!allSkipped && sec.recordErrors > 0) sec.status = 'partial'
++      }
+     }
+     await heartbeat()
+   }
+@@ -636,7 +721,17 @@
+           sec.recordErrors++
+         }
+       }
+-      if (sec.status !== 'error') sec.status = sec.recordErrors > 0 ? 'partial' : 'success'
++      if (sec.status !== 'error') {
++        // Phase 15.4 — skip evidence (same verdict as customers)
++        const allSkipped = applySkipVerdict(
++          sec,
++          'کالاها',
++          'ErpCode',
++          productsRaw?.extraction.firstRecordKeys ?? [],
++          addError,
++        )
++        if (!allSkipped && sec.recordErrors > 0) sec.status = 'partial'
++      }
+     }
+     await heartbeat()
+   }
+@@ -784,7 +879,17 @@
+           sec.recordErrors++
+         }
+       }
+-      if (sec.status !== 'error') sec.status = sec.recordErrors > 0 ? 'partial' : 'success'
++      if (sec.status !== 'error') {
++        // Phase 15.4 — skip evidence (invoice identity = ErpCode or Code)
++        const allSkipped = applySkipVerdict(
++          sec,
++          'فاکتورها',
++          'ErpCode/Code',
++          invoicesRaw?.extraction.firstRecordKeys ?? [],
++          addError,
++        )
++        if (!allSkipped && sec.recordErrors > 0) sec.status = 'partial'
++      }
+     }
+     await heartbeat()
+   }
+@@ -892,7 +997,7 @@
+       }
+       processed++
+       if (processed % HEARTBEAT_EVERY === 0) await heartbeat()
+-      await new Promise((r) => setTimeout(r, PAYMENT_DELAY_MS))
++      await new Promise((r) => setTimeout(r, paymentDelayMs()))
+     }
+     sec.fetchMs = Date.now() - t0
+     // Task 12.1 — unextractable per-customer reports are ONE honest summary
+--- a/src/app/api/admin/holoo/test/route.ts
++++ b/src/app/api/admin/holoo/test/route.ts
+@@ -115,6 +115,18 @@
+           error: 'کد سرفصل نمونه‌ای از دادهٔ Customer به‌دست نیامد — probe کاردکس در این اجرا انجام نشد',
+         }),
+   ])
++  // Phase 15.4 — echo the QUERY parameters the parametric probes actually
++  // sent (the GetCustPay sample code + the Kardex Sarfasl `code`/`count`),
++  // so the owner can cross-check them against the PowerShell reference run
++  // (code=1030026&count=1600 → 718 rows). Account codes are NOT sensitive
++  // (they already travel in the request URL); credentials never appear.
++  for (const p of probes) {
++    if (p.path === 'Report/GetCustPay' && sampleErp) {
++      p.params = { customerErpCode: sampleErp, code: sampleErp }
++    } else if (p.path === 'Report/GetKardexSarfasl' && sampleSarfasl) {
++      p.params = { code: sampleSarfasl, count: KARDEX_DEFAULT_COUNT }
++    }
++  }
+   await writeAudit({
+     action: 'holoo.test',
+     targetType: 'holoo',
+--- a/src/components/panel/HolooTab.tsx
++++ b/src/components/panel/HolooTab.tsx
+@@ -115,6 +115,8 @@
+   wrapper?: string | null
+   count?: number
+   firstRecordKeys?: string[]
++  /** Phase 15.4 — the query params this probe actually sent (evidence) */
++  params?: Record<string, string | number>
+   errorKind?: string
+   pagination?: {
+     detected: boolean
+@@ -463,6 +465,13 @@
+                       <TableCell dir="ltr" className="max-w-44 break-all font-mono text-[10px]">{p.ok ? p.shape : '—'}</TableCell>
+                       <TableCell dir="ltr" className="font-mono text-xs">
+                         {p.ok ? (p.wrapper ?? '—') : '—'}
++                        {p.params && (
++                          <span dir="ltr" className="block text-[10px] text-muted-foreground">
++                            {Object.entries(p.params)
++                              .map(([k, v]) => `${k}=${String(v)}`)
++                              .join('&')}
++                          </span>
++                        )}
+                       </TableCell>
+                       <TableCell className="text-xs">
+                         {p.ok ? (

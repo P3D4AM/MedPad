@@ -21,8 +21,8 @@ android {
         // snapshots. versionCode strictly increased from 19 so it upgrades
         // an existing same-signature install (this APK is signed with the
         // standard Android DEBUG key).
-        versionCode = 28
-        versionName = "1.9.16-dev.5"
+        versionCode = 29
+        versionName = "1.9.16-dev.6"
     }
 
     // ─── Signing (audit phase 2 hardening) ─────────────────────────────

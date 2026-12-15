@@ -170,13 +170,23 @@ const server = http.createServer((req, res) => {
 
   // exact suffix routing (LONGEST first — '/Invoice/Invoice' must not fall
   // into the '/Invoice' handler just because it shares the suffix)
-  if (req.method === 'GET' && path.endsWith('/Invoice/Invoice')) return json(404, { error: 'not found (fallback path)' })
+  // Phase 15.4 — mode-driven fallback path: default stays the documented
+  // 404 polarity (the common suite asserts it); 'timeout' models the
+  // OWNER'S LIVE observation (the unfiltered Invoice/Invoice scan never
+  // answers within the budget — an honest timeout, never "empty data").
+  if (req.method === 'GET' && path.endsWith('/Invoice/Invoice')) {
+    const ii = (state.modes && state.modes['Invoice/Invoice']) || 'real'
+    if (ii === 'timeout') return new Promise(() => {}) // never responds
+    return json(404, { error: 'not found (fallback path)' })
+  }
 
   // Task 12 - per-endpoint envelope modes (default: the OBSERVED live
   // wrappers; 'bare'/'raw'/'nonjson'/'fail'/'paginated'/'capped' drive
   // the H10 extraction edge cases + the Phase 14 isolation/pagination ones)
   const serve = (ep, wrappedKey, data) => {
     const m = (state.modes && state.modes[ep]) || 'real'
+    if (m === 'timeout') return new Promise(() => {}) // Phase 15.4 — the owner's live Product/Invoice behavior: never answers → the client's budget ends in an honest timeout (never "empty data")
+    if (m === 'http404') return json(404, { error: `not found (MOCK live parity for ${ep})` }) // Phase 15.4 — the owner's live Invoice 404 (route-level, invalid endpoint)
     if (m === 'nonjson') {
       res.writeHead(200, { 'Content-Type': 'text/html' })
       res.end('<html><body>not json (MOCK)</body></html>')
@@ -216,6 +226,12 @@ const server = http.createServer((req, res) => {
     }
     if (req.method === 'GET' && path.endsWith('/Report/GetCustPay')) {
       await sleep(slowFor('GetCustPay'))
+      // Phase 15.4 — 'emptyobj' models the OWNER'S LIVE observation:
+      // HTTP 200 with an EMPTY JSON object {} (no wrapper, no list). The
+      // extractor classifies it unrecognized — an honest per-customer
+      // failure, NEVER "successfully fetched empty payments".
+      const pm = (state.modes && state.modes.GetCustPay) || 'real'
+      if (pm === 'emptyobj') return json(200, {})
       if (state.failPay) return json(500, { error: 'simulated GetCustPay outage (MOCK)' })
       const code = url.searchParams.get('customerErpCode') ?? url.searchParams.get('code') ?? ''
       // Phase 14 — per-customer failure isolation fixture
