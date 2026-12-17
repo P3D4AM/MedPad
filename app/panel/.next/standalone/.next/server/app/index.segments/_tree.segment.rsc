@@ -1,4 +1,4 @@
-:HL["/_next/static/chunks/3ov3-qnnefx4l.css","style"]
+:HL["/_next/static/chunks/19xe6o-xuwd69.css","style"]
 :HL["/fonts/vazirmatn.css","style"]
 1:[["children",{"s":"__PAGE__","h":160}]]
-0:{"b":"fnynkyhT6oZ6kvUWV4Yi7","t":{"t":{"s":"","h":80,"c":"$Q1"}}}
+0:{"b":"k94S3lgGi39o7i1jbM_E4","t":{"t":{"s":"","h":80,"c":"$Q1"}}}

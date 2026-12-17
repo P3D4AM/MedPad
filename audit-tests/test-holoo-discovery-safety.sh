@@ -55,7 +55,7 @@ echo "keep me (S1/S3a)" > "$PRECIOUS1/marker.txt"
 HL_DISC_WORK="$PARENT1" bash "$DISC" "$PKG" > "$SW/s1.out" 2>&1
 RC1=$?
 if [ "$RC1" -eq 0 ]; then t "S1 full run with a SPACE in HL_DISC_WORK exits 0 (fresh install + boot + 36 checks)"; else f "S1 full run with a SPACE in HL_DISC_WORK exits 0 (got rc=$RC1)"; fi
-if grep -q 'PASS=36 FAIL=0' "$SW/s1.out"; then t "S1 the discovery suite itself is green inside (PASS=36 FAIL=0)"; else f "S1 the discovery suite itself is green inside (see $SW/s1.out)"; fi
+if grep -q 'PASS=40 FAIL=0' "$SW/s1.out"; then t "S1 the discovery suite itself is green inside (PASS=40 FAIL=0)"; else f "S1 the discovery suite itself is green inside (see $SW/s1.out)"; fi
 if [ -z "$(ls -d "$PARENT1"/thldisc.* 2>/dev/null)" ]; then t "S1 cleanup removed its own unique workdir (no thldisc.* left inside the space-parent)"; else f "S1 cleanup removed its own unique workdir (residue left in the space-parent)"; fi
 
 echo "== S3a: pre-existing content survives the SUCCESSFUL run =="
@@ -130,7 +130,7 @@ echo "== S5: normal run without any override =="
 bash "$DISC" "$PKG" > "$SW/s5.out" 2>&1
 RC5=$?
 if [ "$RC5" -eq 0 ]; then t "S5 normal run (no override) exits 0"; else f "S5 normal run (no override) exits 0 (got rc=$RC5)"; fi
-if grep -q 'PASS=36 FAIL=0' "$SW/s5.out"; then t "S5 the discovery suite is green inside (PASS=36 FAIL=0)"; else f "S5 the discovery suite is green inside (see $SW/s5.out)"; fi
+if grep -q 'PASS=40 FAIL=0' "$SW/s5.out"; then t "S5 the discovery suite is green inside (PASS=40 FAIL=0)"; else f "S5 the discovery suite is green inside (see $SW/s5.out)"; fi
 WLINE="$(grep -m1 'WORKDIR:' "$SW/s5.out" | sed 's/^== WORKDIR: //;s/ ==$//')"
 if [ -n "$WLINE" ] && [ "${WLINE#/tmp/thldisc.}" != "$WLINE" ]; then t "S5 the default /tmp parent was used (unique mktemp dir, no fixed path)"; else f "S5 the default /tmp parent was used (got: '$WLINE')"; fi
 if [ -n "$WLINE" ] && [ ! -e "$WLINE" ]; then t "S5 the unique workdir was fully removed after success"; else f "S5 the unique workdir was fully removed after success (still exists: '$WLINE')"; fi

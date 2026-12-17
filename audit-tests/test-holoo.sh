@@ -86,26 +86,29 @@ trap cleanup EXIT
 cat > "$MOCK_STATE" << 'EOF'
 {
   "customers": [
-    {"ErpCode":"bBAPcust0001=","Code":"00001","Name":"داروخانه علی","Mandeh":1250000.5,"Credit":500000,"Mobile":"09151112233","Tel":"05138123456","City":"مشهد","Ostan":"خراسان رضوی","NationalId":"1234567890","IsActive":true},
-    {"ErpCode":"bBAPcust0002=","Code":"00002","Name":"کلینیک مهر","Mandeh":0,"Credit":100000,"City":"مشهد","Ostan":"خراسان رضوی","IsActive":true},
-    {"ErpCode":"bBAPcust0003=","Code":"00003","Name":"آزمایشگاه پویا","Mandeh":98000,"Credit":0,"City":"تهران","Ostan":"تهران","IsBlackList":true}
+    {"ErpCode":"bBAPcust0001=","Code":"00001","Name":"داروخانه علی","Mandeh":1250000.5,"Credit":500000,"Mobile":"09151112233","Tel":"05138123456","City":"مشهد","Ostan":"خراسان رضوی","NationalId":"1234567890","IsActive":true,"BedSarfasl":"1030001","BesSarfasl":"4010046","IsPurchaser":"true","IsSeller":"false"},
+    {"ErpCode":"bBAPcust0002=","Code":"00002","Name":"کلینیک مهر","Mandeh":0,"Credit":100000,"City":"مشهد","Ostan":"خراسان رضوی","IsActive":true,"BedSarfasl":"1030002","IsPurchaser":"true","IsSeller":"false"},
+    {"ErpCode":"bBAPcust0003=","Code":"00003","Name":"آزمایشگاه پویا","Mandeh":98000,"Credit":0,"City":"تهران","Ostan":"تهران","IsBlackList":true,"BedSarfasl":"1030003","IsPurchaser":"true","IsSeller":"false"}
   ],
   "products": [
     {"ErpCode":"bBAPprod0001=","Code":"1001","Name":"دارو الف","Few":"عدد","BuyPrice":1000,"SellPrice":1500,"m_groupname":"مکمل"},
     {"ErpCode":"bBAPprod0002=","Code":"1002","Name":"دارو ب","SellPrice":25000,"m_groupname":"مکمل"}
   ],
   "invoices": [
-    {"ErpCode":"bBAPinv0001=","Code":"10001","CustomerErpCode":"bBAPcust0001=","Date":"1404/08/15","SumPrice":5000000,"SumNaghd":2000000,"Nesiyeh":3000000,"Check":0,"Levy":0,"Scot":50000,"SanadCode":"4501","Type":"F","Time":"10:30:00"},
-    {"ErpCode":"bBAPinv0002=","Code":"10002","CustomerErpCode":"bBAPcust0002=","Date":"2026-09-16","SumPrice":1500000,"SumNaghd":1500000,"Nesiyeh":0,"Scot":0,"SanadCode":"4502","Type":"F","Time":"12:00:00"},
-    {"ErpCode":"bBAPinv0003=","Code":"10003","CustomerErpCode":"bBAPcust0003=","Date":"1404/07/01","SumPrice":98000,"SumNaghd":0,"Nesiyeh":98000,"SanadCode":"4503","Type":"K","Time":"09:15:00"}
+    {"ErpCode":"bBAPinv0001=","Code":"10001","CustomerErpCode":"bBAPcust0001=","Date":"1404/08/15","SumPrice":5000000,"SumNaghd":2000000,"Nesiyeh":3000000,"Check":0,"Levy":0,"Scot":50000,"SanadCode":"4501","Type":"2","Time":"10:30:00"},
+    {"ErpCode":"bBAPinv0002=","Code":"10002","CustomerErpCode":"bBAPcust0002=","Date":"2026-09-16","SumPrice":1500000,"SumNaghd":1500000,"Nesiyeh":0,"Scot":0,"SanadCode":"4502","Type":"2","Time":"12:00:00"},
+    {"ErpCode":"bBAPinv0003=","Code":"10003","CustomerErpCode":"bBAPcust0003=","Date":"1404/07/01","SumPrice":98000,"SumNaghd":0,"Nesiyeh":98000,"SanadCode":"4503","Type":"2","Time":"09:15:00"}
   ],
   "payments": {
-    "bBAPcust0001=": [
+    "1030001": [
       {"Code":"88001","Name":"دریافت نقدی","Price":1000000,"Date":"1404/08/20","Mandeh":1250000.5},
       {"Code":"88002","Name":"چک دریافتی","Price":500000,"Date":"2026-10-01","Mandeh":1250000.5}
     ],
-    "bBAPcust0002=": [
+    "1030002": [
       {"Code":"88003","Name":"دریافت کارتی","Price":250000,"Date":"1404/08/25","Mandeh":0}
+    ],
+    "4010046": [
+      {"Code":"88004","Name":"پرداخت سمت بستانکار","Price":64000,"Date":"2026-11-01","Mandeh":98000}
     ]
   }
 }
@@ -161,9 +164,13 @@ CODE=$(curl -s -b $W/cj -o $W/h_badint.json -w '%{http_code}' -X PUT $BASE/api/a
   -H 'content-type: application/json' -d '{"syncIntervalMin":0}')
 chk "H1 interval 0 rejected (400)" "[ '$CODE' = '400' ]"
 curl -s -b $W/cj -X PUT $BASE/api/admin/holoo/settings -H 'content-type: application/json' \
-  -d "{\"baseUrl\":\"http://127.0.0.1:$MOCK_PORT/TncHoloo/api\",\"dbname\":\"HolooTest\",\"username\":\"holoadmin\",\"password\":\"$HOLOO_PASS\",\"syncIntervalMin\":5}" -o $W/h_set1.json
+  -d "{\"baseUrl\":\"http://127.0.0.1:$MOCK_PORT/TncHoloo/api\",\"dbname\":\"HolooTest\",\"username\":\"holoadmin\",\"password\":\"$HOLOO_PASS\",\"syncIntervalMin\":5,\"invoiceWindowDays\":200,\"invoiceLookbackDays\":800,\"invoiceType\":\"2\"}" -o $W/h_set1.json
 chk "H1 PUT persists (configured=true, isHttp=true)" \
   "py \"import json;d=json.load(open('$W/h_set1.json'))['settings'];exit(0 if d['configured'] and d['isHttp'] and d['syncIntervalMin']==5 else 1)\""
+chk "H1 PUT persists the Phase 15.5 invoice window settings" \
+  "py \"import json;d=json.load(open('$W/h_set1.json'))['settings'];exit(0 if d['invoiceWindowDays']==200 and d['invoiceLookbackDays']==800 and d['invoiceType']=='2' else 1)\""
+chk "H1 out-of-range invoice window rejected (400, Persian)" \
+  "CODE=\$(curl -s -b $W/cj -o $W/h_badinv.json -w '%{http_code}' -X PUT $BASE/api/admin/holoo/settings -H 'content-type: application/json' -d '{\"invoiceWindowDays\":999}'); [ \"\$CODE\" = '400' ] && grep -q 'پنجرهٔ دریافت فاکتور' $W/h_badinv.json"
 chk "H1 GET now shows hasPassword=true" \
   "curl -s -b $W/cj $BASE/api/admin/holoo/settings | py \"import json,sys;d=json.load(sys.stdin)['settings'];exit(0 if d['hasPassword'] and 'password' not in d else 1)\""
 chk "H1 audit row holoo.settings.update" \
@@ -181,26 +188,38 @@ chk "H2 wrong credentials → ok=false with the classified error" \
 curl -s -b $W/cj -X PUT $BASE/api/admin/holoo/settings -H 'content-type: application/json' \
   -d '{"dbname":"HolooTest"}' > /dev/null
 curl -s -b $W/cj -X POST $BASE/api/admin/holoo/test -o $W/h_test_ok.json
-# Phase 15.3: the battery is now 7 probes — Customer/Product/Invoice/GetCustPay
-# readable (4), GetSarfasl readable (5th — a valid EMPTY report list), plus
-# Invoice/Invoice honestly 404 and the Kardex probe honestly SKIPPED (this
-# mock's Customer rows carry no BedSarfasl/BesSarfasl → no sample sarfasl code).
-chk "H2 login ok + 5 readable endpoints probed (Invoice/Invoice honestly 404, Kardex probe honestly skipped)" \
-  "py \"import json;d=json.load(open('$W/h_test_ok.json'));exit(0 if d['ok'] and len([e for e in d['endpoints'] if e['ok']])==5 and len(d['endpoints'])==7 else 1)\""
+# Phase 15.5: the battery is now 9 probes — Customer/Product/Invoice (3) +
+# Invoice/Invoice WINDOWED WITHOUT type (T1-b) + WINDOWED WITH type (T1-c) +
+# GetCustPay with the REAL BedSarfasl (P2 primary) + GetCustPay with the
+# BesSarfasl (P2 alternative side) + GetSarfasl (a valid EMPTY report list)
+# + Kardex with the real harvested Sarfasl code. The customer rows carry
+# BedSarfasl/BesSarfasl, so BOTH P2 sides actually fire.
+chk "H2 login ok + 9 readable endpoints probed (all nine answer — T1-b/T1-c windows, P2 Bed/Bes)" \
+  "py \"import json;d=json.load(open('$W/h_test_ok.json'));exit(0 if d['ok'] and len([e for e in d['endpoints'] if e['ok']])==9 and len(d['endpoints'])==9 else 1)\""
 chk "H2 Customer probe: wrapped object{Customer:array(3)} + wrapper/count/fields" \
   "py \"import json;d=json.load(open('$W/h_test_ok.json'));e=[x for x in d['endpoints'] if x['path']=='Customer'][0];exit(0 if e['shape']=='object{Customer:array(3)}' and e['wrapper']=='Customer' and e['count']==3 and e['kind']=='wrapped' and 'ErpCode' in (e.get('firstRecordKeys') or []) else 1)\""
 chk "H2 Product probe: lowercase wrapper 'product' + count 2 (real-service casing)" \
   "py \"import json;d=json.load(open('$W/h_test_ok.json'));e=[x for x in d['endpoints'] if x['path']=='Product'][0];exit(0 if e['wrapper']=='product' and e['count']==2 and e['kind']=='wrapped' else 1)\""
-chk "H2 Invoice probe: wrapper 'Invoice' + count 3" \
+chk "H2 Invoice probe: wrapper 'Invoice' + count 3 (the dead Gen-1 route only probed for evidence)" \
   "py \"import json;d=json.load(open('$W/h_test_ok.json'));e=[x for x in d['endpoints'] if x['path']=='Invoice'][0];exit(0 if e['wrapper']=='Invoice' and e['count']==3 else 1)\""
-chk "H2 Invoice/Invoice probe honestly 404 (fallback documented)" \
-  "py \"import json;d=json.load(open('$W/h_test_ok.json'));e=[x for x in d['endpoints'] if x['path']=='Invoice/Invoice'][0];exit(0 if not e['ok'] and '404' in (e.get('error') or '') else 1)\""
-chk "H2 GetCustPay probe: real sample code, wrapped object{report:array(2)}" \
-  "py \"import json;d=json.load(open('$W/h_test_ok.json'));e=[x for x in d['endpoints'] if x['path']=='Report/GetCustPay'][0];exit(0 if e['ok'] and e['shape']=='object{report:array(2)}' and e['wrapper']=='report' and e['count']==2 else 1)\""
+chk "H2 Invoice/Invoice T1-b (window, NO type): wrapper 'invoice', params echoed, valid empty window" \
+  "py \"import json;d=json.load(open('$W/h_test_ok.json'));es=[x for x in d['endpoints'] if x['path']=='Invoice/Invoice'];e=es[0];exit(0 if e['ok'] and e['wrapper']=='invoice' and e['count']==0 and e.get('params',{}).get('date.from') and e.get('params',{}).get('date.to') and 'type' not in (e.get('params') or {}) else 1)\""
+chk "H2 Invoice/Invoice T1-c (window + type=2): params echo the type code" \
+  "py \"import json;d=json.load(open('$W/h_test_ok.json'));es=[x for x in d['endpoints'] if x['path']=='Invoice/Invoice'];e=es[1];exit(0 if e['ok'] and (e.get('params') or {}).get('type')=='2' and e.get('params',{}).get('date.from') else 1)\""
+chk "H2 the 7-day probe windows carry no fixtures (valid empty — NOT an error)" \
+  "py \"import json;d=json.load(open('$W/h_test_ok.json'));es=[x for x in d['endpoints'] if x['path']=='Invoice/Invoice'];exit(0 if es[0]['count']==0 and es[1]['count']==0 else 1)\""
+chk "H2 GetCustPay P2-Bed probe: code=1030001 (the REAL Sarfasl), wrapped object{report:array(2)}" \
+  "py \"import json;d=json.load(open('$W/h_test_ok.json'));e=[x for x in d['endpoints'] if x['path']=='Report/GetCustPay'][0];exit(0 if e['ok'] and e['shape']=='object{report:array(2)}' and e['wrapper']=='report' and e['count']==2 and (e.get('params') or {}).get('code')=='1030001' else 1)\""
+chk "H2 GetCustPay P2-Bes probe: code=4010046 (the alternative side answers too)" \
+  "py \"import json;d=json.load(open('$W/h_test_ok.json'));e=[x for x in d['endpoints'] if x['path']=='Report/GetCustPay'][1];exit(0 if e['ok'] and e['wrapper']=='report' and e['count']==1 and (e.get('params') or {}).get('code')=='4010046' else 1)\""
+chk "H2 Kardex probe now fires with the real harvested code + count (Phase 15.5)" \
+  "py \"import json;d=json.load(open('$W/h_test_ok.json'));e=[x for x in d['endpoints'] if x['path']=='Report/GetKardexSarfasl'][0];exit(0 if e['ok'] and (e.get('params') or {}).get('code')=='1030001' and (e.get('params') or {}).get('count')==1600 else 1)\""
 chk "H2 every probe carries elapsedMs + timeoutMs diagnostics (Task 12.2)" \
   "py \"import json;d=json.load(open('$W/h_test_ok.json'));exit(0 if all(e.get('elapsedMs',-1)>=0 and e.get('timeoutMs',0)>0 for e in d['endpoints']) else 1)\""
-chk "H2 probe wire carried BOTH parameter spellings (code + customerErpCode)" \
-  "grep -q 'Report/GetCustPay?customerErpCode=bBAPcust0001%3D&code=bBAPcust0001%3D' $MOCK_LOG"
+chk "H2 GetCustPay wire carried ONLY the documented code parameter (customerErpCode is GONE)" \
+  "grep -q 'Report/GetCustPay?code=1030001' $MOCK_LOG && ! grep -q 'customerErpCode' $MOCK_LOG"
+chk "H2 Invoice/Invoice wire carried the FILTERED window (date params, never paramless)" \
+  "grep -q 'Invoice/Invoice?date.from=' $MOCK_LOG && grep -q 'Invoice/Invoice?type=2' $MOCK_LOG && ! grep -q 'Invoice/Invoice? auth' $MOCK_LOG"
 HOLOO_PASS_B64=$(python3 -c "import base64;print(base64.b64encode('$HOLOO_PASS'.encode()).decode())")
 chk "H2 mock saw the password as BASE64 (never plain)" "grep -q 'pass=$HOLOO_PASS_B64' $MOCK_LOG"
 chk "H2 mock log has NO plain password" "! grep -q '$HOLOO_PASS' $MOCK_LOG"
@@ -264,8 +283,14 @@ chk "H3 MedPad Customer.active stays TRUE for the blacklisted one" \
   "py \"import sqlite3;c=sqlite3.connect('$DB');exit(0 if c.execute(\\\"SELECT c.active FROM Customer c JOIN ErpCustomer e ON c.erpCode=e.erpCode WHERE e.erpCode='bBAPcust0003='\\\").fetchone()[0]==1 else 1)\""
 chk "H3 every MedPad customer is now Holoo-linked (3 total, 0 unlinked)" \
   "py \"import sqlite3;c=sqlite3.connect('$DB');total=c.execute('SELECT COUNT(*) FROM Customer').fetchone()[0];nulls=c.execute('SELECT COUNT(*) FROM Customer WHERE erpCode IS NULL').fetchone()[0];exit(0 if total==3 and nulls==0 else 1)\""
-chk "H3 every sync GetCustPay fetch carried BOTH parameter spellings" \
-  "TOTAL=\$(grep -c 'Report/GetCustPay?customerErpCode=' $MOCK_LOG); SINGLE=\$(grep -c 'Report/GetCustPay?customerErpCode=[^&]* auth' $MOCK_LOG); [ \"\$TOTAL\" -ge 4 ] && [ \"\$SINGLE\" -eq 0 ]"
+chk "H3 every sync GetCustPay fetch carried ONLY the documented Sarfasl code parameter" \
+  "TOTAL=\$(grep -c 'Report/GetCustPay?code=10' $MOCK_LOG); [ \"\$TOTAL\" -ge 3 ] && ! grep -q customerErpCode $MOCK_LOG"
+chk "H3 the sync requested ONE GetCustPay per UNIQUE Sarfasl (3 customers → 3 sync requests + 2 battery probes = 5)" \
+  "TOTAL=\$(grep -c 'Report/GetCustPay?code=' $MOCK_LOG); [ \"\$TOTAL\" -eq 5 ]"
+chk "H3 no paramless Invoice/Invoice request was ever sent (the full-scan is banned)" \
+  "! grep -q 'Invoice/Invoice? auth' $MOCK_LOG"
+chk "H3 the invoice fetch was windowed + typed on the wire" \
+  "grep -q 'Invoice/Invoice?type=2&date.from=' $MOCK_LOG"
 
 # ── H4: app APIs carry the erp blocks ────────────────────────────────
 echo "== H4: app APIs =="
@@ -312,7 +337,7 @@ for c in st['customers']:
     if c['ErpCode'] == 'bBAPcust0002=':
         c['Mandeh'] = 777000
         c['Credit'] = 222000
-for pay in st['payments'].get('bBAPcust0002=', []):
+for pay in st['payments'].get('1030002', []):
     pay['Mandeh'] = 777000
 st['customers'] = [c for c in st['customers'] if c['ErpCode'] != 'bBAPcust0003=']
 for i in st['invoices']:
@@ -724,14 +749,16 @@ chk "H11b customers + invoices + payments sections SUCCESS" \
 chk "H11b prior ErpProduct data SURVIVES (2, no deletes)" \
   "py \"import sqlite3;c=sqlite3.connect('$DB');exit(0 if c.execute('SELECT COUNT(*) FROM ErpProduct').fetchone()[0]==2 else 1)\""
 
-# H11c — Invoice endpoint fails with 500 (NOT 404 — the fallback path must
-# not trigger); the other sources continue
+# H11c — Invoice endpoint fails with 500 (Phase 15.5: the sync reads the
+# DOCUMENTED Invoice/Invoice route — that is the one that must fail; the
+# dead /Invoice route is no longer called by the sync at all); the other
+# sources continue
 KNOWN=$(holoo_logs_ids)
 python3 - "$MOCK_STATE" << 'PEOF'
 import json, sys
 p = sys.argv[1]
 st = json.load(open(p))
-st['modes'] = {'Invoice': 'fail'}
+st['modes'] = {'Invoice': 'fail', 'Invoice/Invoice': 'fail'}
 json.dump(st, open(p, 'w'), ensure_ascii=False, indent=1)
 PEOF
 holoo_wait_new_run "$W/h11c_status" "$KNOWN" manual
@@ -749,7 +776,7 @@ python3 - "$MOCK_STATE" << 'PEOF'
 import json, sys
 p = sys.argv[1]
 st = json.load(open(p))
-st['modes'] = {'Customer': 'fail', 'Product': 'fail', 'Invoice': 'fail'}
+st['modes'] = {'Customer': 'fail', 'Product': 'fail', 'Invoice': 'fail', 'Invoice/Invoice': 'fail'}
 st['failPay'] = True
 json.dump(st, open(p, 'w'), ensure_ascii=False, indent=1)
 PEOF
@@ -772,7 +799,7 @@ p = sys.argv[1]
 st = json.load(open(p))
 st.pop('modes', None)
 st.pop('failPay', None)
-st['failPayFor'] = ['bBAPcust0002=']
+st['failPayFor'] = ['1030002']
 json.dump(st, open(p, 'w'), ensure_ascii=False, indent=1)
 PEOF
 holoo_wait_new_run "$W/h11e_status" "$KNOWN" manual
@@ -824,7 +851,7 @@ p = sys.argv[1]
 st = json.load(open(p))
 st.pop('modes', None)
 st.pop('rawCustomer', None)
-st['payments']['bBAPcust0001='] = [
+st['payments']['1030001'] = [
   {'Code': '88001', 'Name': 'دریافت نقدی', 'Price': 100000, 'Date': '1404/08/20', 'Mandeh': 111000},
   {'Code': '88001', 'Name': 'دریافت نقدی', 'Price': 200000, 'Date': '1404/08/21', 'Mandeh': 222000},
 ]
@@ -845,12 +872,15 @@ chk "H12c totals == sum of sections for every counter" \
 # H12d — record-level isolation inside the invoice section: an invoice for
 # an UNKNOWN customer errors (recordErrors), the FOLLOWING invoices process
 KNOWN=$(holoo_logs_ids)
+# Phase 15.5 — one 7-day window for this scenario: the raw body is served
+# once, so the single-pass counters (recordErrors=1, created=2) are exact
+curl -s -b $W/cj -X PUT $BASE/api/admin/holoo/settings -H 'content-type: application/json'   -d '{"invoiceWindowDays":7,"invoiceLookbackDays":7}' > /dev/null
 python3 - "$MOCK_STATE" << 'PEOF'
 import json, sys
 p = sys.argv[1]
 st = json.load(open(p))
-st['modes'] = {'Invoice': 'raw'}
-st['rawInvoice'] = {'Invoice': [
+st['modes'] = {'Invoice/Invoice': 'raw'}
+st['rawInvoice'] = {'invoice': [
   {'ErpCode': 'bBAPinvU1=', 'Code': '99991', 'CustomerErpCode': 'UNKNOWN-CUST-1', 'Date': '1404/08/15', 'SumPrice': 1},
   {'ErpCode': 'bBAPinvU2=', 'Code': '99992', 'CustomerErpCode': 'bBAPcust0001=', 'Date': '1404/08/16', 'SumPrice': 7000},
   {'ErpCode': 'bBAPinvU3=', 'Code': '99993', 'CustomerErpCode': 'bBAPcust0002=', 'Date': '1404/08/17', 'SumPrice': 8000},
@@ -858,6 +888,7 @@ st['rawInvoice'] = {'Invoice': [
 json.dump(st, open(p, 'w'), ensure_ascii=False, indent=1)
 PEOF
 holoo_wait_new_run "$W/h12d_status" "$KNOWN" manual
+curl -s -b $W/cj -X PUT $BASE/api/admin/holoo/settings -H 'content-type: application/json'   -d '{"invoiceWindowDays":200,"invoiceLookbackDays":800}' > /dev/null
 chk "H12d invoices section PARTIAL with recordErrors=1 (the unlinked invoice)" \
   "py \"import json;s=json.load(open('$W/h12d_status.json'))['sync']['lastRun']['sections']['invoices'];exit(0 if s['status']=='partial' and s['recordErrors']==1 and s['skipped']==0 else 1)\""
 chk "H12d the invoices AFTER the failing one still processed (created=2)" \
@@ -980,7 +1011,7 @@ python3 - "$MOCK_STATE" << 'PEOF'
 import json, sys
 p = sys.argv[1]
 st = json.load(open(p))
-st['slow'] = {'Customer': 3000, 'Product': 2000, 'Invoice': 2000, 'GetCustPay': 400}
+st['slow'] = {'Customer': 3000, 'Product': 2000, 'Invoice/Invoice': 2000, 'GetCustPay': 400}
 json.dump(st, open(p, 'w'), ensure_ascii=False, indent=1)
 PEOF
 KNOWN=$(holoo_logs_ids)
@@ -1061,17 +1092,21 @@ PEOF
 # ── H16: honest error accounting (cap 20 + totals, stage 1/2) ──────────
 echo "== H16: error accounting =="
 KNOWN=$(holoo_logs_ids)
+# Phase 15.5 — one 7-day window again: the raw body is served ONCE so the
+# 25-error cap accounting stays exact
+curl -s -b $W/cj -X PUT $BASE/api/admin/holoo/settings -H 'content-type: application/json'   -d '{"invoiceWindowDays":7,"invoiceLookbackDays":7}' > /dev/null
 python3 - "$MOCK_STATE" << 'PEOF'
 import json, sys
 p = sys.argv[1]
 st = json.load(open(p))
 inv = [{'ErpCode': f'bBAPcap{i:02d}=', 'Code': f'777{i:02d}', 'CustomerErpCode': f'UNKNOWN-{i}', 'Date': '1404/08/15', 'SumPrice': i} for i in range(1, 26)]
 inv.append({'ErpCode': 'bBAPcapOK=', 'Code': '77799', 'CustomerErpCode': 'bBAPcust0001=', 'Date': '1404/08/18', 'SumPrice': 9000})
-st['modes'] = {'Invoice': 'raw'}
-st['rawInvoice'] = {'Invoice': inv}
+st['modes'] = {'Invoice/Invoice': 'raw'}
+st['rawInvoice'] = {'invoice': inv}
 json.dump(st, open(p, 'w'), ensure_ascii=False, indent=1)
 PEOF
 holoo_wait_new_run "$W/h16_status" "$KNOWN" manual
+curl -s -b $W/cj -X PUT $BASE/api/admin/holoo/settings -H 'content-type: application/json'   -d '{"invoiceWindowDays":200,"invoiceLookbackDays":800}' > /dev/null
 chk "H16 25 record errors → errorsTotal=25 (all counted, none swallowed)" \
   "py \"import json;d=json.load(open('$W/h16_status.json'))['sync']['lastRun'];exit(0 if d['errorsTotal']==25 else 1)\""
 chk "H16 the stored list is capped at 20 and 5 dropped are visible" \

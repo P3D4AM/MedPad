@@ -270,10 +270,18 @@ chk "Z4 products section: error + timeout classified in errors" \
   "py \"import json;d=json.load(open('$W/z_status.json'))['sync']['lastRun'];exit(0 if d['sections']['products']['status']=='error' and any('[timeout]' in e for e in d['errors']) else 1)\""
 chk "Z4 products failure did NOT block customers (isolation proof)" \
   "py \"import sqlite3;c=sqlite3.connect('$DB');exit(0 if c.execute('SELECT COUNT(*) FROM ErpCustomer').fetchone()[0]==2298 else 1)\""
-chk "Z4 invoices section: error (404 → fallback timeout) — never «موفق» or empty" \
+chk "Z4 invoices section: error (every window timed out on the live-slow polarity) — never «موفق» or empty" \
   "py \"import json;s=json.load(open('$W/z_status.json'))['sync']['lastRun']['sections']['invoices'];exit(0 if s['status']=='error' and s['created']==0 else 1)\""
-chk "Z4 payments section: every report was {} → error, NEVER «پرداخت موفق خالی»" \
-  "py \"import json;s=json.load(open('$W/z_status.json'))['sync']['lastRun']['sections']['payments'];exit(0 if s['status']=='error' and s['customers']==2298 and (s.get('fetchErrors') or 0)==0 else 1)\""
+chk "Z4 invoice windows recorded independently (13 windows, all timeouts, per-window fetchMs)" \
+  "py \"import json;s=json.load(open('$W/z_status.json'))['sync']['lastRun']['sections']['invoices'];w=s.get('windows') or [];exit(0 if len(w)==13 and all(x['status']=='error' and x['errorKind']=='timeout' for x in w) else 1)\""
+chk "Z4 the invoice wire was FILTERED (windows + type; the paramless full-scan is GONE)" \
+  "grep -q 'Invoice/Invoice?type=2&date.from=' $MOCK_LOG && ! grep -q 'Invoice/Invoice? auth' $MOCK_LOG"
+chk "Z4 payments section: every report was {} → error, NEVER «پرداخت موفق خالی» (2296 sarfasl targets; the 2 lowercase customers have NO sarfasl — honestly skipped, never requested)" \
+  "py \"import json;s=json.load(open('$W/z_status.json'))['sync']['lastRun']['sections']['payments'];exit(0 if s['status']=='error' and s['customers']==2296 and (s.get('noSarfasl') or 0)==2 and (s.get('fetchErrors') or 0)==0 else 1)\""
+chk "Z4 payments requests were DEDUPED by unique Sarfasl (91 unique codes, not 2296 requests — no duplicate requests)" \
+  "TOTAL=\$(grep -c 'Report/GetCustPay?code=10' $MOCK_LOG); [ \"\$TOTAL\" -eq 91 ]"
+chk "Z4 no request was ever sent for the sarfasl-less customers (no bBAP-style code on the wire)" \
+  "! grep -q 'Report/GetCustPay?code=bBAP' $MOCK_LOG && ! grep -q customerErpCode $MOCK_LOG"
 chk "Z4 GetCustPay {} summary error present (unextractable, not success-empty)" \
   "py \"import json;d=json.load(open('$W/z_status.json'))['sync']['lastRun'];exit(0 if any('GetCustPay ساختار شناسایی‌شده نداشت' in e for e in d['errors']) else 1)\""
 chk "Z4 no ErpPayment rows (the {} never fabricated payments)" \
@@ -332,8 +340,10 @@ chk "Z7 Invoice probe: 404 route-level (invalid endpoint — never success)" \
   "py \"import json;d=json.load(open('$W/z_test.json'));e=[x for x in d['endpoints'] if x['path']=='Invoice'][0];exit(0 if (not e['ok']) and e.get('status')==404 else 1)\""
 chk "Z7 Invoice/Invoice probe: honest timeout" \
   "py \"import json;d=json.load(open('$W/z_test.json'));e=[x for x in d['endpoints'] if x['path']=='Invoice/Invoice'][0];exit(0 if (not e['ok']) and e.get('errorKind')=='timeout' else 1)\""
-chk "Z7 GetCustPay probe: 200 + {} (unrecognized — never «موفق خالی») + params echoed" \
-  "py \"import json;d=json.load(open('$W/z_test.json'));e=[x for x in d['endpoints'] if x['path']=='Report/GetCustPay'][0];p=e.get('params') or {};exit(0 if e['ok'] and e.get('kind')=='unrecognized' and p.get('code') and p.get('customerErpCode') else 1)\""
+chk "Z7 GetCustPay P2-Bed probe: 200 + {} (unrecognized — never «موفق خالی») + the REAL Sarfasl code param echoed" \
+  "py \"import json;d=json.load(open('$W/z_test.json'));e=[x for x in d['endpoints'] if x['path']=='Report/GetCustPay'][0];p=e.get('params') or {};exit(0 if e['ok'] and e.get('kind')=='unrecognized' and p.get('code')=='1030212' and 'customerErpCode' not in p else 1)\""
+chk "Z7 GetCustPay P2-Bes probe: the alternative side fired (code=4010046) + the Invoice/Invoice probes were FILTERED windows" \
+  "grep -q 'Report/GetCustPay?code=4010046' $MOCK_LOG && grep -q 'Invoice/Invoice?date.from=' $MOCK_LOG"
 chk "Z7 GetSarfasl probe: wrapper «report»" \
   "py \"import json;d=json.load(open('$W/z_test.json'));e=[x for x in d['endpoints'] if x['path']=='Report/GetSarfasl'][0];exit(0 if e['ok'] and e['wrapper']=='report' else 1)\""
 chk "Z7 Kardex probe: 14 rows (live parity) + REAL code/count params recorded" \

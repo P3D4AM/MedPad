@@ -120,7 +120,25 @@
 #           MEDPAD_HOLOO_SYNC_TIMEOUT_MS + MEDPAD_HOLOO_PAYMENT_DELAY_MS
 #           (defaults unchanged: 30s/200ms) — let audit-tests exercise
 #           timeout paths and live-scale loops in seconds; production
-#           never sets them — last)
+#           never sets them — last) →
+#           phase15-5-holoo-invoice-payment (Task 79 / Phase 15.5, Dec 2026:
+#           the DOCUMENTED invoice+payment read contracts. Invoices:
+#           GET /Invoice/Invoice?type&date.from&date.to over CONSECUTIVE
+#           bounded windows (config holoo.invoiceWindowDays/LookbackDays/
+#           Type — defaults 30/365/2) with per-window independent reports
+#           (windows[] in the section JSON); the paramless full-scan (the
+#           owner's live 30 s timeout) and the dead GET /Invoice attempt
+#           are GONE from the sync. Payments: GetCustPay sends ONLY the
+#           documented `code` = the customer's REAL Sarfasl (Bed/Bes chosen
+#           by the documented counterparty-type flags, captured into
+#           ErpCustomer.isPurchaser/isSeller/isVaseteh/custType at
+#           customer-sync time); ONE request per UNIQUE Sarfasl (shared
+#           accounts deduped; Sarfasl-less customers are never requested —
+#           noSarfasl evidence counter); the undocumented customerErpCode
+#           parameter is removed. The connection battery grows to 9 probes:
+#           T1-b (7-day window, no type) + T1-c (window+type) invoice
+#           probes and the P2 Bed/Bes Sarfasl pair — the owner's live
+#           experiments, one click — last)
 #
 # This script performs the WHOLE reproducible pipeline and verifies it:
 #   1. fresh extraction of the base source (git archive)
@@ -156,7 +174,7 @@ set -euo pipefail
 REPO_ROOT="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 WORK="${2:-$REPO_ROOT/panel-build}"
 BASE_REF="bd9c80b:medpad-full-1.9/inst-stage/panel-src"
-CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity phase15-4-holoo-zero-sync"
+CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity phase15-4-holoo-zero-sync phase15-5-holoo-invoice-payment"
 
 # RESUME mode (sandbox convenience): with MEDPAD_BUILD_RESUME=1 an existing
 # $WORK/src with node_modules (from an interrupted run — e.g. a sandbox that
@@ -187,7 +205,7 @@ fi
 if [ "$RESUME" = "1" ]; then
   say "2/9 RESUME — patch chain already applied (verified by the marker below)"
 else
-  say "2/9 applying 28-patch chain"
+  say "2/9 applying 29-patch chain"
   cd "$WORK/src"
   for p in $CHAIN; do
     patchfile="$REPO_ROOT/patches/panel-src-$p.patch"
@@ -214,9 +232,12 @@ fi
 [ -f "$WORK/src/src/lib/holoo.ts" ] || die "patch chain did not produce src/lib/holoo.ts"
 [ -f "$WORK/src/src/lib/holoo-sync.ts" ] || die "patch chain did not produce src/lib/holoo-sync.ts"
 [ -f "$WORK/src/src/components/panel/HolooTab.tsx" ] || die "patch chain did not produce HolooTab.tsx"
-# phase 10 markers (Holoo hardening — dual GetCustPay param + partial status)
-grep -q "customerErpCode: erpCode, code: erpCode" "$WORK/src/src/lib/holoo-sync.ts" \
-  || die "phase10 missing: GetCustPay dual parameter"
+# phase 10 markers (Holoo hardening — partial status + lastSuccess; the
+# dual GetCustPay param marker is RETIRED: Phase 15.5 (Task 79) removed the
+# undocumented customerErpCode spelling — GetCustPay now sends ONLY the
+# documented `code` = the real Sarfasl. The marker follows the feature.)
+grep -q "code: sarfasl" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase10/15.5 missing: GetCustPay documented code parameter"
 # phase 10's partial-status vocabulary now lives in the Phase-14 section
 # derivation (deriveRunStatus — success/partial/error from the per-source
 # statuses; the marker follows the feature, not the old line)
@@ -337,8 +358,25 @@ grep -q "applySkipVerdict" "$WORK/src/src/lib/holoo-sync.ts" \
   || die "phase15.4 missing: the skip verdict (all-skipped → honest error)"
 grep -q "نام فیلدهای رکورد پاسخ" "$WORK/src/src/lib/holoo-sync.ts" \
   || die "phase15.4 missing: the response field-name evidence"
-grep -q "p.params = { customerErpCode: sampleErp, code: sampleErp }" "$WORK/src/src/app/api/admin/holoo/test/route.ts" \
-  || die "phase15.4 missing: the probe params echo"
+# (the phase15.4 probe-echo marker moved: the GetCustPay probe now sends
+#  the documented Sarfasl code — see the 15.5 markers below)
+grep -q "MEDPAD_HOLOO_INVOICE_PROBE_TIMEOUT_MS" "$WORK/src/src/app/api/admin/holoo/test/route.ts" \
+  || die "phase15.4 missing: the invoice diagnostic timeout in the test route"
+# phase 15.5 (Task 79 — the documented invoice/payment read contracts)
+grep -q "invoiceWindows" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.5 missing: the invoice window generator"
+grep -q "type: cfg.invoiceType" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.5 missing: the typed+windowed invoice read"
+grep -q "chooseSarfasl" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.5 missing: the Bed/Bes Sarfasl choice"
+grep -q "customerErpCode: erpCode, code: erpCode" "$WORK/src/src/lib/holoo-sync.ts" \
+  && die "phase15.5 VIOLATION: the old dual GetCustPay parameter survived"
+grep -q "invoiceWindowDays" "$WORK/src/src/lib/holoo-config.ts" \
+  || die "phase15.5 missing: the invoice window settings"
+grep -q "ERP_CUSTOMER_PHASE155_DDL" "$WORK/src/src/instrumentation.ts" \
+  || die "phase15.5 missing: the ErpCustomer type-flag ALTERs"
+grep -q "isPurchaser" "$WORK/src/prisma/schema.prisma" \
+  || die "phase15.5 missing: the counterparty flags in the schema"
 cd "$WORK/src"
 
 # ── 3. npm install ──────────────────────────────────────────────────────────

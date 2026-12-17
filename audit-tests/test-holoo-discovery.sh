@@ -215,11 +215,13 @@ chk "D0 sync stays disabled in this suite (no background runs)" \
 # ── probe round 1: documented contracts + live-scale parity ──────────
 echo "== D1+D2+D4: probe round 1 (documented shapes + live-scale lists) =="
 curl -s -b "$W/cj" -X POST "$BASE/api/admin/holoo/test" -o "$W/probe1.json"
-# Phase 15.3: the connection battery gained the two VERIFIED Report probes
-# (GetSarfasl + GetKardexSarfasl) — 7 probes total on this mock (6 ok,
-# Invoice/Invoice the honest 404).
-chk "D0 probe round 1 ok (login + 7 endpoints)" \
-  "py \"import json;d=json.load(open('$W/probe1.json'));exit(0 if d['ok'] and len(d['endpoints'])==7 else 1)\""
+# Phase 15.5: the battery is 9 probes now — the 5 readable routes + the two
+# FILTERED Invoice/Invoice probes (T1-b window-only, T1-c window+type) +
+# the GetCustPay Bed/Bes Sarfasl pair (P2). On this common mock the
+# Invoice/Invoice mode is 'real' with an EMPTY invoice list → the windowed
+# probes see a VALID EMPTY window (ok, count 0) — never an error.
+chk "D0 probe round 1 ok (login + 9 endpoints)" \
+  "py \"import json;d=json.load(open('$W/probe1.json'));exit(0 if d['ok'] and len(d['endpoints'])==9 else 1)\""
 
 echo "== D1: documented invoice contract extraction =="
 chk "D1 Invoice: 200 + wrapped {invoice:array(1)}" \
@@ -228,16 +230,24 @@ chk "D1 Invoice: wrapper 'invoice' + count 1" \
   "py \"import json;d=json.load(open('$W/probe1.json'));e=[x for x in d['endpoints'] if x['path']=='Invoice'][0];exit(0 if e['wrapper']=='invoice' and e['count']==1 else 1)\""
 chk "D1 Invoice: documented fields visible in the probe's 12-key diagnostic window" \
   "py \"import json;d=json.load(open('$W/probe1.json'));e=[x for x in d['endpoints'] if x['path']=='Invoice'][0];k=e.get('firstRecordKeys') or [];need=['Code','Type','SanadCode','CustomerName','CustomerErpCode','Date','Time','SumNaghd','SumNesiyeh','SumDiscount','SumCheck','SumLevy'];exit(0 if k[:12]==need else 1)\""
-chk "D1 Invoice/Invoice: mock models the fallback as an honest 404 (live shows timeout — see doc §۴.۲)" \
-  "py \"import json;d=json.load(open('$W/probe1.json'));e=[x for x in d['endpoints'] if x['path']=='Invoice/Invoice'][0];exit(0 if (not e['ok']) and e.get('errorKind')=='http' and e.get('status')==404 else 1)\""
+chk "D1 Invoice/Invoice T1-b: FILTERED window probe → valid EMPTY window (ok, count 0, params date.from/date.to)" \
+  "py \"import json;d=json.load(open('$W/probe1.json'));e=[x for x in d['endpoints'] if x['path']=='Invoice/Invoice'][0];exit(0 if e['ok'] and e['count']==0 and (e.get('params') or {}).get('date.from') and 'type' not in (e.get('params') or {}) else 1)\""
+chk "D1 Invoice/Invoice T1-c: window + type param on the wire (kiarad read code)" \
+  "py \"import json;d=json.load(open('$W/probe1.json'));es=[x for x in d['endpoints'] if x['path']=='Invoice/Invoice'];e=es[1];exit(0 if e['ok'] and (e.get('params') or {}).get('type')=='2' else 1)\""
+chk "D1 the wire NEVER carries a paramless Invoice/Invoice request (full-scan banned)" \
+  "! grep -q 'Invoice/Invoice? auth' '$MOCK_LOG'"
 
 echo "== D2: documented GetCustPay contract extraction =="
 chk "D2 GetCustPay: 200 + wrapped {report:array(1)}" \
   "py \"import json;d=json.load(open('$W/probe1.json'));e=[x for x in d['endpoints'] if x['path']=='Report/GetCustPay'][0];exit(0 if e['ok'] and e['status']==200 and e['shape']=='object{report:array(1)}' and e['kind']=='wrapped' else 1)\""
 chk "D2 GetCustPay: wrapper 'report' + documented fields (Code/Name/Price/Date/Mandeh)" \
   "py \"import json;d=json.load(open('$W/probe1.json'));e=[x for x in d['endpoints'] if x['path']=='Report/GetCustPay'][0];k=e.get('firstRecordKeys') or [];exit(0 if e['wrapper']=='report' and e['count']==1 and all(x in k for x in ['Code','Name','Price','Date','Mandeh']) else 1)\""
-chk "D2 the wire today still carries BOTH spellings with the ErpCode value (doc §۴.۳ evidence)" \
-  "grep -q 'Report/GetCustPay?customerErpCode=bBAPd00001%3D&code=bBAPd00001%3D' '$MOCK_LOG'"
+chk "D2 the wire carries the DOCUMENTED code parameter with the REAL Sarfasl value (BedSarfasl 1030001 — Phase 15.5)" \
+  "grep -q 'Report/GetCustPay?code=1030001' '$MOCK_LOG'"
+chk "D2 the P2-alternative Bes-side probe also fired (code=4010001, the BesSarfasl sample)" \
+  "grep -q 'Report/GetCustPay?code=4010001' '$MOCK_LOG'"
+chk "D2 the undocumented customerErpCode parameter is GONE from the wire" \
+  "! grep -q customerErpCode '$MOCK_LOG'"
 
 echo "== D4: live-scale parity (2294/414, wrappers, no pagination signals) =="
 chk "D4 Customer: count exactly 2294 with live wrapper 'Customer'" \
@@ -411,10 +421,12 @@ chk "D7 dedicated live-polarity mock up (401 without token)" "curl -s -o /dev/nu
 curl -s -b "$W/cj" -X PUT "$BASE/api/admin/holoo/settings" -H 'content-type: application/json' \
   -d "{\"baseUrl\":\"http://127.0.0.1:$DISC_PORT/TncHoloo/api\",\"dbname\":\"HolooTest\",\"username\":\"holoadmin\",\"password\":\"$HOLOO_PASS\",\"syncIntervalMin\":5}" -o "$W/h_set2.json"
 curl -s -b "$W/cj" -X POST "$BASE/api/admin/holoo/test" -o "$W/probe5.json"
-# Phase 15.3: 7 probes here too; this dedicated mock does not model the two
-# Report endpoints → they report honest 404s (the route never hides that).
-chk "D7 probe round on the live-polarity mock ok (login + 7 endpoints)" \
-  "py \"import json;d=json.load(open('$W/probe5.json'));exit(0 if d['ok'] and len(d['endpoints'])==7 else 1)\""
+# Phase 15.5: 9 probes here too; the Invoice/Invoice probes are now the
+# FILTERED windows (this mock serves the documented body regardless of the
+# date params — extractor compatibility is what D7 proves) and GetCustPay
+# probes fire with the harvested Bed/Bes Sarfasl samples.
+chk "D7 probe round on the live-polarity mock ok (login + 9 endpoints)" \
+  "py \"import json;d=json.load(open('$W/probe5.json'));exit(0 if d['ok'] and len(d['endpoints'])==9 else 1)\""
 echo "== D7: documented contract extracted from the CURRENT read path =="
 chk "D7 Invoice/Invoice (the CURRENT MedPad read path): 200 + object{invoice:array(1)} + kind=wrapped" \
   "py \"import json;d=json.load(open('$W/probe5.json'));e=[x for x in d['endpoints'] if x['path']=='Invoice/Invoice'][0];exit(0 if e['ok'] and e['status']==200 and e['shape']=='object{invoice:array(1)}' and e['kind']=='wrapped' else 1)\""

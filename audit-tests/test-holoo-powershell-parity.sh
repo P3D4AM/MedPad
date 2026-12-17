@@ -77,20 +77,21 @@ import json
 state = {
   'tokenStyle': 'bare',
   'customers': [
-    {'ErpCode':'bPSWcust0001=','Code':'00001','Name':'داروخانه پاریته یک','Mandeh':0,'Credit':0,'BedSarfasl':'1030001','BesSarfasl':'1030009','City':'مشهد','Ostan':'خراسان رضوی','IsActive':True},
-    {'ErpCode':'bPSWcust0002=','Code':'00002','Name':'کلینیک پاریته دو','Mandeh':0,'Credit':0,'BesSarfasl':'1030002','City':'مشهد','Ostan':'خراسان رضوی','IsActive':True},
+    {'ErpCode':'bPSWcust0001=','Code':'00001','Name':'داروخانه پاریته یک','Mandeh':0,'Credit':0,'BedSarfasl':'1030001','BesSarfasl':'1030009','City':'مشهد','Ostan':'خراسان رضوی','IsActive':True,'IsPurchaser':'true','IsSeller':'false'},
+    {'ErpCode':'bPSWcust0002=','Code':'00002','Name':'کلینیک پاریته دو','Mandeh':0,'Credit':0,'BesSarfasl':'1030002','City':'مشهد','Ostan':'خراسان رضوی','IsActive':True,'IsPurchaser':'true','IsSeller':'false'},
     {'ErpCode':'bPSWcust0003=','Code':'00003','Name':'آزمایشگاه بدون سرفصل','Mandeh':0,'Credit':0,'City':'تهران','Ostan':'تهران','IsBlackList':True}
   ],
   'products': [
     {'ErpCode':'bPSWprod0001=','Code':'1001','Name':'دارو پاریته','Few':'عدد','BuyPrice':1000,'SellPrice':1500,'m_groupname':'مکمل'}
   ],
   'invoices': [
-    {'ErpCode':'bPSWinv0001=','Code':'70001','CustomerErpCode':'bPSWcust0001=','Date':'2026-09-16','SumPrice':1500000,'SumNaghd':1500000,'Nesiyeh':0,'Scot':0,'SanadCode':'7701','Type':'F','Time':'12:00:00'}
+    {'ErpCode':'bPSWinv0001=','Code':'70001','CustomerErpCode':'bPSWcust0001=','Date':'2026-09-16','SumPrice':1500000,'SumNaghd':1500000,'Nesiyeh':0,'Scot':0,'SanadCode':'7701','Type':'2','Time':'12:00:00'}
   ],
   'payments': {
-    'bPSWcust0001=': [
+    '1030001': [
       {'Code':'88001','Name':'دریافت نقدی','Price':1000000,'Date':'1404/08/20','Mandeh':1250000.5}
-    ]
+    ],
+    '1030002': []
   },
   'sarfasl': [
     {'Code':'1030001','Name':'حساب جاری مشتریان','Price':320000},
@@ -271,16 +272,16 @@ fi
 # ── G7: the connection test reproduces the golden battery ─────────────
 echo "== G7: connection-test battery =="
 curl -s -b $W/cj -X POST $BASE/api/admin/holoo/test -o $W/g7.json
-chk "G7 battery is 7 probes now (the golden five + the two Report endpoints)" \
-  "py \"import json;d=json.load(open('$W/g7.json'));exit(0 if d['ok'] and len(d['endpoints'])==7 else 1)\""
+chk "G7 battery is 9 probes now (Phase 15.5: + windowed T1-b/T1-c invoice probes + GetCustPay Bed/Bes P2 pair)" \
+  "py \"import json;d=json.load(open('$W/g7.json'));exit(0 if d['ok'] and len(d['endpoints'])==9 else 1)\""
 chk "G7 GetSarfasl probe readable (wrapper report)" \
   "py \"import json;d=json.load(open('$W/g7.json'));e=[x for x in d['endpoints'] if x['path']=='Report/GetSarfasl'][0];exit(0 if e['ok'] and e['wrapper']=='report' else 1)\""
 chk "G7 GetKardexSarfasl probe ok (fixture → 718 records)" \
   "py \"import json;d=json.load(open('$W/g7.json'));e=[x for x in d['endpoints'] if x['path']=='Report/GetKardexSarfasl'][0];exit(0 if e['ok'] and e['count']==718 else 1)\""
 chk "G7 Kardex probe used the DATA-HARVESTED Sarfasl code + count=1600" \
   "grep -q 'Report/GetKardexSarfasl?code=1030001&count=1600' $MOCK_LOG"
-chk "G7 Invoice/Invoice still honestly 404 (unchanged probe)" \
-  "py \"import json;d=json.load(open('$W/g7.json'));e=[x for x in d['endpoints'] if x['path']=='Invoice/Invoice'][0];exit(0 if not e['ok'] and '404' in (e.get('error') or '') else 1)\""
+chk "G7 Invoice/Invoice probes are now FILTERED windows (T1-b + T1-c; never paramless)" \
+  "py \"import json;d=json.load(open('$W/g7.json'));es=[x for x in d['endpoints'] if x['path']=='Invoice/Invoice'];exit(0 if es[0]['ok'] and (es[0].get('params') or {}).get('date.from') and (es[1].get('params') or {}).get('type')=='2' else 1)\""
 chk "G7 every probe carries elapsedMs + timeoutMs" \
   "py \"import json;d=json.load(open('$W/g7.json'));exit(0 if all(e.get('elapsedMs',-1)>=0 and e.get('timeoutMs',0)>0 for e in d['endpoints']) else 1)\""
 
@@ -362,8 +363,12 @@ chk "G10 ErpCustomer count intact (3)" \
   "py \"import sqlite3;c=sqlite3.connect('$DB');n=c.execute('SELECT COUNT(*) FROM ErpCustomer').fetchone()[0];exit(0 if n==3 else 1)\""
 chk "G10 ErpPayment count intact (1)" \
   "py \"import sqlite3;c=sqlite3.connect('$DB');n=c.execute('SELECT COUNT(*) FROM ErpPayment').fetchone()[0];exit(0 if n==1 else 1)\""
-chk "G10 GetCustPay still carries BOTH documented spellings" \
-  "grep -q 'Report/GetCustPay?customerErpCode=bPSWcust0001%3D&code=bPSWcust0001%3D' $MOCK_LOG"
+chk "G10 GetCustPay carries ONLY the documented Sarfasl code parameter (Phase 15.5)" \
+  "grep -q 'Report/GetCustPay?code=1030001' $MOCK_LOG && ! grep -q customerErpCode $MOCK_LOG"
+chk "G10 the customer WITHOUT a Sarfasl was never requested (noSarfasl — no wasted request)" \
+  "! grep -q 'Report/GetCustPay?code=bBAP' $MOCK_LOG"
+chk "G10 no paramless Invoice/Invoice request (the full-scan is banned) + windowed+typed wire" \
+  "! grep -q 'Invoice/Invoice? auth' $MOCK_LOG && grep -q 'Invoice/Invoice?type=2&date.from=' $MOCK_LOG"
 chk "G10 ALL traffic read-only (no POST beyond Login in the mock log)" \
   "! grep -q 'POST /TncHoloo' $MOCK_LOG"
 chk "G10 no plain password in the mock log" "! grep -q '$HOLOO_PASS' $MOCK_LOG"

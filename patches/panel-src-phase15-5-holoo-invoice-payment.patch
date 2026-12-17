@@ -1,0 +1,1201 @@
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -669,6 +669,16 @@
+   // relationship), besSarfasl = سرفصل بستانکار (credit-linked fallback).
+   bedSarfasl   String?
+   besSarfasl   String?
++  // ── Phase 15.5 (Task 79) — the documented counterparty-type flags of
++  // the /Customer response (PDF §Customer). They drive the GetCustPay
++  // Bed/Bes Sarfasl choice (isPurchaser → debit-side first …). custType is
++  // captured as EVIDENCE ONLY — its 0/1 semantics are undocumented and it
++  // never decides anything. Nullable; legacy rows keep NULL until the
++  // next customers sync repopulates them.
++  isPurchaser  Boolean?
++  isSeller     Boolean?
++  isVaseteh    Boolean?
++  custType     String?
+   // Holoo-reported inactivity ONLY (absence from a response never flips
+   // this — see the no-delete policy above). MedPad's Customer.active is a
+   // SEPARATE operational flag the sync never touches.
+--- a/src/app/api/admin/holoo/test/route.ts
++++ b/src/app/api/admin/holoo/test/route.ts
+@@ -56,52 +56,109 @@
+     })
+     return NextResponse.json({ ok: false, error: holooSafeError(e), login: { ok: false }, endpoints: [] })
+   }
+-  // A REAL sample code makes the per-customer GetCustPay probe meaningful
+-  // (a paramless probe can only prove routing, not data). BOTH documented
+-  // parameter spellings (`code` per the owner spec, `customerErpCode` per the
+-  // public TncHoloo clients) travel with the same value — the probe shows
+-  // which shape the REAL service answers.
+-  let sampleErp: string | undefined
+-  // Phase 15.3 — a REAL accounting Sarfasl code harvested from the live
+-  // Customer data (first row carrying one; BedSarfasl first — the debit
+-  // relationship is the normal customer account). NEVER hardcoded.
+-  let sampleSarfasl: string | undefined
++  // ── Phase 15.5 — the sample codes come from the DOCUMENTED contract:
++  // GetCustPay takes `code` = کد سرفصل, and the counterparty's Sarfasl
++  // codes arrive in the /Customer response itself. The battery therefore
++  // probes BOTH sides (Bed = the debit account — the normal customer
++  // relationship; Bes = the credit account) — the owner's P2 experiment,
++  // one click: whichever side returns a real `report` row set settles the
++  // Bed/Bes question on the real service. Values are harvested from the
++  // LIVE customer rows (first row carrying each); NEVER hardcoded.
++  let sampleBedSarfasl: string | undefined
++  let sampleBesSarfasl: string | undefined
+   try {
+     const cust = await client.get('Customer')
+-    const first = cust.items[0]
+-    if (first) {
+-      sampleErp =
+-        fStr(first, ['ErpCode', 'erpCode', 'Erpcode']) ?? fStr(first, ['Code', 'code']) ?? undefined
+-    }
+     for (const rec of cust.items) {
+-      sampleSarfasl =
+-        fStr(rec, ['BedSarfasl', 'bedSarfasl']) ?? fStr(rec, ['BesSarfasl', 'besSarfasl']) ?? undefined
+-      if (sampleSarfasl) break
++      if (!sampleBedSarfasl) {
++        sampleBedSarfasl = fStr(rec, ['BedSarfasl', 'bedSarfasl']) ?? undefined
++      }
++      if (!sampleBesSarfasl) {
++        sampleBesSarfasl = fStr(rec, ['BesSarfasl', 'besSarfasl']) ?? undefined
++      }
++      if (sampleBedSarfasl && sampleBesSarfasl) break
+     }
+   } catch {
+     /* the Customer probe below reports that failure honestly */
+   }
++  // ── Phase 15.5 — the invoice probes are FILTERED (the discovery doc's
++  // T1-b/T1-c designs): a bounded 7-day window (T1-b: WITHOUT type — no
++  // type-code assumption is smuggled in) and the same window WITH the
++  // configured type read-code (T1-c — comparing the two answers T3). A
++  // paramless Invoice/Invoice probe (the full-table scan that timed out
++  // live at 30 s) is deliberately NOT sent.
++  const probeWindowFrom = new Date(Date.now() - 6 * 86_400_000).toISOString().slice(0, 10)
++  const probeWindowTo = new Date().toISOString().slice(0, 10)
+   // read-only exploration (each probe has its own short timeout + never throws).
+   // Task 12.5: Invoice/Invoice gets its OWN separately-configurable diagnostic
+   // timeout (MEDPAD_HOLOO_INVOICE_PROBE_TIMEOUT_MS, default 30 s ≈ the sync
+   // budget) — the live service timed out on it at the short probe budget, and
+   // the evidence (status/elapsed/classification) must show whether it answers
+   // within the sync window at all. No other probe and no sync timeout changes.
+-  const probes = await Promise.all([
++  const [
++    pCustomer,
++    pProduct,
++    pInvoice,
++    pInvoiceWindow,
++    pInvoiceWindowType,
++    pPayBed,
++    pPayBes,
++    pSarfasl,
++    pKardex,
++  ] = await Promise.all([
+     client.probe('Customer'),
+     client.probe('Product'),
++    // the dead Gen-1 route — kept as EVIDENCE of the live route-level 404
+     client.probe('Invoice'),
+-    client.probe('Invoice/Invoice', undefined, { timeoutMs: invoiceProbeTimeoutMs() }),
+-    client.probe('Report/GetCustPay', sampleErp ? { customerErpCode: sampleErp, code: sampleErp } : undefined),
++    // Phase 15.5 — T1-b: the SAME 7-day window WITHOUT type (no type-code
++    // assumption); T1-c: the window WITH the configured type read-code.
++    client.probe(
++      'Invoice/Invoice',
++      { 'date.from': probeWindowFrom, 'date.to': probeWindowTo },
++      { timeoutMs: invoiceProbeTimeoutMs() },
++    ),
++    client.probe(
++      'Invoice/Invoice',
++      { type: cfg.invoiceType, 'date.from': probeWindowFrom, 'date.to': probeWindowTo },
++      { timeoutMs: invoiceProbeTimeoutMs() },
++    ),
++    // Phase 15.5 — P2 primary: GetCustPay with the REAL Sarfasl code
++    // (documented `code` parameter ONLY — customerErpCode is gone)
++    sampleBedSarfasl
++      ? client.probe('Report/GetCustPay', { code: sampleBedSarfasl })
++      : Promise.resolve<HolooEndpointProbe>({
++          path: 'Report/GetCustPay',
++          ok: false,
++          status: 0,
++          elapsedMs: 0,
++          timeoutMs: probeTimeoutMs(),
++          shape: '-',
++          errorKind: 'no-sample-sarfasl',
++          error: 'کد سرفصل (BedSarfasl) نمونه‌ای از دادهٔ Customer به‌دست نیامد — probe پرداخت در این اجرا انجام نشد',
++        }),
++    // Phase 15.5 — P2 alternative side: the BesSarfasl probe runs ONLY when
++    // it differs from the Bed sample (the same account would be a duplicate
++    // request — removed by construction)
++    sampleBesSarfasl && sampleBesSarfasl !== sampleBedSarfasl
++      ? client.probe('Report/GetCustPay', { code: sampleBesSarfasl })
++      : Promise.resolve<HolooEndpointProbe>({
++          path: 'Report/GetCustPay',
++          ok: false,
++          status: 0,
++          elapsedMs: 0,
++          timeoutMs: probeTimeoutMs(),
++          shape: '-',
++          errorKind: 'no-alt-sarfasl',
++          error: 'سرفصل بستانکار متفاوتی در دادهٔ Customer یافت نشد — probe سمت Bes در این اجرا انجام نشد',
++        }),
+     // Phase 15.3 — the two VERIFIED statement endpoints (the golden
+     // PowerShell battery) under the statement budget (the proven Kardex
+     // window). No sample Sarfasl code → the Kardex probe is reported as
+     // honestly skipped instead of firing a meaningless paramless request.
+     client.probe('Report/GetSarfasl', undefined, { timeoutMs: statementTimeoutMs() }),
+-    sampleSarfasl
++    (sampleBedSarfasl || sampleBesSarfasl)
+       ? client.probe(
+           'Report/GetKardexSarfasl',
+-          { code: sampleSarfasl, count: KARDEX_DEFAULT_COUNT },
++          { code: sampleBedSarfasl ?? sampleBesSarfasl, count: KARDEX_DEFAULT_COUNT },
+           { timeoutMs: statementTimeoutMs() },
+         )
+       : Promise.resolve<HolooEndpointProbe>({
+@@ -120,12 +177,34 @@
+   // so the owner can cross-check them against the PowerShell reference run
+   // (code=1030026&count=1600 → 718 rows). Account codes are NOT sensitive
+   // (they already travel in the request URL); credentials never appear.
+-  for (const p of probes) {
+-    if (p.path === 'Report/GetCustPay' && sampleErp) {
+-      p.params = { customerErpCode: sampleErp, code: sampleErp }
+-    } else if (p.path === 'Report/GetKardexSarfasl' && sampleSarfasl) {
+-      p.params = { code: sampleSarfasl, count: KARDEX_DEFAULT_COUNT }
+-    }
++  const probes: HolooEndpointProbe[] = [
++    pCustomer,
++    pProduct,
++    pInvoice,
++    pInvoiceWindow,
++    pInvoiceWindowType,
++    pPayBed,
++    pPayBes,
++    pSarfasl,
++    pKardex,
++  ]
++  // ── Phase 15.4/15.5 — echo the QUERY parameters each parametric probe
++  // actually sent (the owner cross-checks them against the PowerShell
++  // reference). Account codes are NOT sensitive (they already travel in
++  // the request URL); credentials never appear.
++  pInvoiceWindow.params = { 'date.from': probeWindowFrom, 'date.to': probeWindowTo }
++  pInvoiceWindowType.params = {
++    type: cfg.invoiceType,
++    'date.from': probeWindowFrom,
++    'date.to': probeWindowTo,
++  }
++  if (sampleBedSarfasl) pPayBed.params = { code: sampleBedSarfasl }
++  if (sampleBesSarfasl && sampleBesSarfasl !== sampleBedSarfasl) {
++    pPayBes.params = { code: sampleBesSarfasl }
++  }
++  const kardexCode = sampleBedSarfasl ?? sampleBesSarfasl
++  if (kardexCode) {
++    pKardex.params = { code: kardexCode, count: KARDEX_DEFAULT_COUNT }
+   }
+   await writeAudit({
+     action: 'holoo.test',
+--- a/src/components/panel/HolooTab.tsx
++++ b/src/components/panel/HolooTab.tsx
+@@ -29,6 +29,12 @@
+   dbname: string
+   username: string
+   syncIntervalMin: number
++  /** Phase 15.5 — invoice read window (days) */
++  invoiceWindowDays: number
++  /** Phase 15.5 — invoice lookback (days) */
++  invoiceLookbackDays: number
++  /** Phase 15.5 — the invoice `type` read code (default '2' = فروش) */
++  invoiceType: string
+   hasPassword: boolean
+   configured: boolean
+   isHttp: boolean
+@@ -62,6 +68,21 @@
+   }
+   customers?: number
+   fetchErrors?: number
++  /** Phase 15.5 — invoice windows (one entry per consecutive date window) */
++  windows?: Array<{
++    from: string
++    to: string
++    status: 'success' | 'error'
++    httpStatus: number | null
++    received: number | null
++    valid: number
++    fetchMs: number
++    errorKind?: string
++  }>
++  /** Phase 15.5 — payments: Sarfasl-side selection + no-code evidence */
++  sarfaslBed?: number
++  sarfaslBes?: number
++  noSarfasl?: number
+ }
+ 
+ interface SyncLogView {
+@@ -193,7 +214,17 @@
+   const { toast } = useToast()
+   const [settings, setSettings] = useState<HolooSettingsPublic | null>(null)
+   const [sync, setSync] = useState<SyncState | null>(null)
+-  const [form, setForm] = useState({ baseUrl: '', dbname: '', username: '', password: '', syncIntervalMin: 3, enabled: false })
++  const [form, setForm] = useState({
++    baseUrl: '',
++    dbname: '',
++    username: '',
++    password: '',
++    syncIntervalMin: 3,
++    invoiceWindowDays: 30,
++    invoiceLookbackDays: 365,
++    invoiceType: '2',
++    enabled: false,
++  })
+   const [saving, setSaving] = useState(false)
+   const [testing, setTesting] = useState(false)
+   const [syncing, setSyncing] = useState(false)
+@@ -220,6 +251,9 @@
+                 username: j.settings.username,
+                 password: '',
+                 syncIntervalMin: j.settings.syncIntervalMin,
++                invoiceWindowDays: j.settings.invoiceWindowDays ?? 30,
++                invoiceLookbackDays: j.settings.invoiceLookbackDays ?? 365,
++                invoiceType: j.settings.invoiceType ?? '2',
+                 enabled: j.settings.enabled,
+               }
+             : f,
+@@ -247,6 +281,9 @@
+         dbname: form.dbname,
+         username: form.username,
+         syncIntervalMin: form.syncIntervalMin,
++        invoiceWindowDays: form.invoiceWindowDays,
++        invoiceLookbackDays: form.invoiceLookbackDays,
++        invoiceType: form.invoiceType,
+       }
+       if (form.password) body.password = form.password
+       const r = await fetch('/api/admin/holoo/settings', {
+@@ -403,6 +440,48 @@
+                 onChange={(e) => setForm((f) => ({ ...f, syncIntervalMin: Number(e.target.value) }))}
+               />
+             </div>
++            {/* ── Phase 15.5 — the invoice read-window settings. The sync
++                NEVER sends a paramless Invoice/Invoice request (that is the
++                full-table scan which timed out live); these bound it. */}
++            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
++              <div className="space-y-1.5">
++                <Label htmlFor="holoo-inv-window">پنجرهٔ فاکتور (روز، ۱ تا ۳۶۶)</Label>
++                <Input
++                  id="holoo-inv-window"
++                  type="number"
++                  min={1}
++                  max={366}
++                  value={form.invoiceWindowDays}
++                  onChange={(e) => setForm((f) => ({ ...f, invoiceWindowDays: Number(e.target.value) }))}
++                />
++              </div>
++              <div className="space-y-1.5">
++                <Label htmlFor="holoo-inv-lookback">بازگشت فاکتور (روز، ۷ تا ۳۶۵۰)</Label>
++                <Input
++                  id="holoo-inv-lookback"
++                  type="number"
++                  min={7}
++                  max={3650}
++                  value={form.invoiceLookbackDays}
++                  onChange={(e) => setForm((f) => ({ ...f, invoiceLookbackDays: Number(e.target.value) }))}
++                />
++              </div>
++              <div className="space-y-1.5">
++                <Label htmlFor="holoo-inv-type">کد نوع فاکتور (خواندن، ۱ تا ۶)</Label>
++                <Input
++                  id="holoo-inv-type"
++                  type="number"
++                  min={1}
++                  max={6}
++                  value={form.invoiceType}
++                  onChange={(e) => setForm((f) => ({ ...f, invoiceType: e.target.value.trim() }))}
++                />
++              </div>
++            </div>
++            <p className="text-xs text-muted-foreground">
++              فاکتورها همیشه در بازه‌های متوالی {faNum(form.invoiceWindowDays)}-روزه از {faNum(form.invoiceLookbackDays)} روز اخیر با کد
++              نوع {form.invoiceType} خوانده می‌شوند (پیش‌فرض ۲ = فروش) — درخواست بدون فیلتر ارسال نمی‌شود.
++            </p>
+             <div className="flex items-center justify-between rounded-lg border p-3">
+               <div className="space-y-0.5">
+                 <Label htmlFor="holoo-enabled">سینک خودکار</Label>
+@@ -590,6 +669,28 @@
+                         <div className="flex flex-col gap-0.5">
+                           <SectionStatusBadge status={s.status} />
+                           {s.note && <span className="max-w-56 text-[10px] leading-4 text-muted-foreground">{s.note}</span>}
++                          {key === 'invoices' && s.windows && s.windows.length > 0 && (
++                            <details className="max-w-64">
++                              <summary className="cursor-pointer text-[10px] text-muted-foreground">
++                                {faNum(s.windows.filter((w) => w.status === 'success').length)} بازه موفق از {faNum(s.windows.length)} بازه — جزئیات
++                              </summary>
++                              <ul className="mt-1 space-y-0.5" dir="ltr">
++                                {s.windows.map((w, i) => (
++                                  <li key={i} className={w.status === 'error' ? 'text-red-700 dark:text-red-400' : 'text-muted-foreground'}>
++                                    {w.from}..{w.to} · {w.status === 'error' ? `خطا (${w.errorKind ?? '؟'})` : `${faNum(w.valid)} رکورد`} · {faNum(w.fetchMs)}ms
++                                  </li>
++                                ))}
++                              </ul>
++                            </details>
++                          )}
++                          {key === 'payments' && s.noSarfasl !== undefined && s.noSarfasl > 0 && (
++                            <span className="max-w-64 text-[10px] leading-4 text-muted-foreground">
++                              {faNum(s.noSarfasl)} مشتری بدون کد سرفصل — درخواستی برایشان ارسال نشد
++                              {s.sarfaslBed !== undefined || s.sarfaslBes !== undefined
++                                ? ` (سرفصل: ${faNum(s.sarfaslBed ?? 0)} بدهکار / ${faNum(s.sarfaslBes ?? 0)} بستانکار)`
++                                : ''}
++                            </span>
++                          )}
+                         </div>
+                       </TableCell>
+                       <TableCell className="text-xs">{faNum(s.received)}</TableCell>
+--- a/src/instrumentation.ts
++++ b/src/instrumentation.ts
+@@ -411,6 +411,10 @@
+     "email" TEXT,
+     "bedSarfasl" TEXT,
+     "besSarfasl" TEXT,
++    "isPurchaser" BOOLEAN,
++    "isSeller" BOOLEAN,
++    "isVaseteh" BOOLEAN,
++    "custType" TEXT,
+     "active" BOOLEAN NOT NULL DEFAULT true,
+     "contentHash" TEXT NOT NULL,
+     "lastSyncedAt" DATETIME NOT NULL,
+@@ -424,6 +428,17 @@
+   'ALTER TABLE "ErpCustomer" ADD COLUMN "bedSarfasl" TEXT',
+   'ALTER TABLE "ErpCustomer" ADD COLUMN "besSarfasl" TEXT',
+ ]
++// Phase 15.5 (Task 79) — the documented counterparty-type flags on
++// EXISTING installs (additive nullable ALTERs; fresh installs get them in
++// the DDL above; legacy rows keep NULL until the next customers sync —
++// the payments section then selects the GetCustPay Sarfasl side from
++// them; custType is captured as evidence only, never a selector).
++const ERP_CUSTOMER_PHASE155_DDL = [
++  'ALTER TABLE "ErpCustomer" ADD COLUMN "isPurchaser" BOOLEAN',
++  'ALTER TABLE "ErpCustomer" ADD COLUMN "isSeller" BOOLEAN',
++  'ALTER TABLE "ErpCustomer" ADD COLUMN "isVaseteh" BOOLEAN',
++  'ALTER TABLE "ErpCustomer" ADD COLUMN "custType" TEXT',
++]
+ const ERP_CUSTOMER_UNIQUE_DDL =
+   'CREATE UNIQUE INDEX IF NOT EXISTS "ErpCustomer_erpCode_key" ON "ErpCustomer"("erpCode")'
+ const ERP_CUSTOMER_ACTIVE_INDEX_DDL =
+@@ -549,7 +564,7 @@
+   // index is created (a violating legacy row would otherwise fail the
+   // index creation loudly); both are idempotent, so every boot just
+   // re-applies them as no-ops.
+-  for (const sql of [...MIGRATIONS, AUDIT_TABLE_DDL, PLANNED_VISIT_DDL, PLANNED_VISIT_INDEX_DDL, NOTIF_EVENTKEY_DDL, NOTIF_EVENTKEY_INDEX_DDL, PANEL_NOTIFICATION_DDL, PANEL_NOTIFICATION_INDEX_DDL, ASSIGNMENT_REQUEST_DDL, ASSIGNMENT_REQUEST_PENDING_INDEX_DDL, ...CUSTOMER_CITY_DDL, CHECKIN_NOTE_VERSION_DDL, CHECKIN_NOTE_VERSION_INDEX_DDL, LOCATION_PING_DDL, LOCATION_PING_LOCALID_INDEX_DDL, LOCATION_PING_ROUTE_INDEX_DDL, TRACK_STATUS_DDL, VISIT_ONE_OPEN_RECONCILE_DDL, VISIT_ONE_OPEN_INDEX_DDL, OP_EVENT_DDL, OP_EVENT_EMP_IDX_DDL, OP_EVENT_TYPE_IDX_DDL, OP_EVENT_TIME_IDX_DDL, OP_EVENT_REQUEST_ID_INDEX_DDL, VOICE_FILE_DDL, VOICE_FILE_PATH_INDEX_DDL, VOICE_FILE_CHECKIN_INDEX_DDL, VOICE_FILE_BACKFILL_SQL, ...CUSTOMER_360_DDL, CUSTOMER_APPLOCALID_INDEX_DDL, CUSTOMER_LINK_DDL, CUSTOMER_LINK_UNIQUE_DDL, CUSTOMER_LINK_PHYSICIAN_INDEX_DDL, PURCHASE_DDL, PURCHASE_CUSTOMER_DATE_INDEX_DDL, PURCHASE_EXTERNALID_INDEX_DDL, PURCHASE_EXTERNALID_UNIQUE_DDL, PURCHASE_ITEM_DDL, PURCHASE_ITEM_INDEX_DDL, ...TRACK_STATUS_ACK_DDL, PUSH_SUBSCRIPTION_DDL, ...HOLOO_CUSTOMER_DDL, HOLOO_CUSTOMER_ERPCODE_INDEX_DDL, ERP_CUSTOMER_DDL, ...ERP_CUSTOMER_PHASE152_DDL, ERP_CUSTOMER_UNIQUE_DDL, ERP_CUSTOMER_ACTIVE_INDEX_DDL, ERP_PRODUCT_DDL, ERP_PRODUCT_UNIQUE_DDL, ERP_PAYMENT_DDL, ERP_PAYMENT_UNIQUE_DDL, ERP_PAYMENT_CUSTOMER_INDEX_DDL, HOLOO_SYNC_LOG_DDL, HOLOO_SYNC_LOG_TIME_INDEX_DDL, ...HOLOO_SYNC_LOG_PHASE14_DDL, HOLOO_SYNC_LOG_STALE_DDL, ...GEO_CUSTOMER_DDL, GEO_CUSTOMER_NH_INDEX_DDL, GEO_CUSTOMER_ST_INDEX_DDL, GEO_AREA_DDL, GEO_AREA_UNIQUE_DDL, GEO_AREA_CODE_UNIQUE_DDL, GEO_AREA_TYPE_INDEX_DDL, GEO_AREA_PARENT_INDEX_DDL]) {
++  for (const sql of [...MIGRATIONS, AUDIT_TABLE_DDL, PLANNED_VISIT_DDL, PLANNED_VISIT_INDEX_DDL, NOTIF_EVENTKEY_DDL, NOTIF_EVENTKEY_INDEX_DDL, PANEL_NOTIFICATION_DDL, PANEL_NOTIFICATION_INDEX_DDL, ASSIGNMENT_REQUEST_DDL, ASSIGNMENT_REQUEST_PENDING_INDEX_DDL, ...CUSTOMER_CITY_DDL, CHECKIN_NOTE_VERSION_DDL, CHECKIN_NOTE_VERSION_INDEX_DDL, LOCATION_PING_DDL, LOCATION_PING_LOCALID_INDEX_DDL, LOCATION_PING_ROUTE_INDEX_DDL, TRACK_STATUS_DDL, VISIT_ONE_OPEN_RECONCILE_DDL, VISIT_ONE_OPEN_INDEX_DDL, OP_EVENT_DDL, OP_EVENT_EMP_IDX_DDL, OP_EVENT_TYPE_IDX_DDL, OP_EVENT_TIME_IDX_DDL, OP_EVENT_REQUEST_ID_INDEX_DDL, VOICE_FILE_DDL, VOICE_FILE_PATH_INDEX_DDL, VOICE_FILE_CHECKIN_INDEX_DDL, VOICE_FILE_BACKFILL_SQL, ...CUSTOMER_360_DDL, CUSTOMER_APPLOCALID_INDEX_DDL, CUSTOMER_LINK_DDL, CUSTOMER_LINK_UNIQUE_DDL, CUSTOMER_LINK_PHYSICIAN_INDEX_DDL, PURCHASE_DDL, PURCHASE_CUSTOMER_DATE_INDEX_DDL, PURCHASE_EXTERNALID_INDEX_DDL, PURCHASE_EXTERNALID_UNIQUE_DDL, PURCHASE_ITEM_DDL, PURCHASE_ITEM_INDEX_DDL, ...TRACK_STATUS_ACK_DDL, PUSH_SUBSCRIPTION_DDL, ...HOLOO_CUSTOMER_DDL, HOLOO_CUSTOMER_ERPCODE_INDEX_DDL, ERP_CUSTOMER_DDL, ...ERP_CUSTOMER_PHASE152_DDL, ...ERP_CUSTOMER_PHASE155_DDL, ERP_CUSTOMER_UNIQUE_DDL, ERP_CUSTOMER_ACTIVE_INDEX_DDL, ERP_PRODUCT_DDL, ERP_PRODUCT_UNIQUE_DDL, ERP_PAYMENT_DDL, ERP_PAYMENT_UNIQUE_DDL, ERP_PAYMENT_CUSTOMER_INDEX_DDL, HOLOO_SYNC_LOG_DDL, HOLOO_SYNC_LOG_TIME_INDEX_DDL, ...HOLOO_SYNC_LOG_PHASE14_DDL, HOLOO_SYNC_LOG_STALE_DDL, ...GEO_CUSTOMER_DDL, GEO_CUSTOMER_NH_INDEX_DDL, GEO_CUSTOMER_ST_INDEX_DDL, GEO_AREA_DDL, GEO_AREA_UNIQUE_DDL, GEO_AREA_CODE_UNIQUE_DDL, GEO_AREA_TYPE_INDEX_DDL, GEO_AREA_PARENT_INDEX_DDL]) {
+     try {
+       await db.$executeRawUnsafe(sql)
+       applied++
+--- a/src/lib/holoo-config.ts
++++ b/src/lib/holoo-config.ts
+@@ -48,12 +48,46 @@
+   intervalMin: 'holoo.syncIntervalMin',
+   token: 'holoo.token', // enc1: envelope (renewable cache — re-login on any failure)
+   tokenAt: 'holoo.tokenAt',
++  // ── Phase 15.5 (Task 79) — the invoice READ window settings. The
++  // documented read contract is GET /Invoice/Invoice with `type` +
++  // `date.from`/`date.to` filters (a paramless call scans EVERY invoice of
++  // every year/type and times out — the owner's live evidence). These
++  // tunables bound that request WITHOUT ever touching the request budget
++  // (no timeout inflation: the remedy for a slow window is a SMALLER
++  // window, exactly the discovery doc's T2 guidance).
++  invWindowDays: 'holoo.invoiceWindowDays',
++  invLookbackDays: 'holoo.invoiceLookbackDays',
++  invType: 'holoo.invoiceType',
+ } as const
+ 
+ export const HOLOO_INTERVAL_MIN = 1
+ export const HOLOO_INTERVAL_MAX = 1440
+ export const HOLOO_INTERVAL_DEFAULT = 3
+ 
++// invoice window bounds (Phase 15.5): defaults 30-day windows over a
++// 365-day lookback → 13 consecutive non-overlapping windows. The kiarad
++// PRODUCTION reference uses 90-day windows — but with a 120 s budget; our
++// fixed 30 s budget makes the conservative 30-day default the honest
++// starting point (a too-wide window times out; the admin narrows it via
++// settings — the documented remedy, not a budget increase).
++export const HOLOO_INV_WINDOW_MIN = 1
++export const HOLOO_INV_WINDOW_MAX = 366
++export const HOLOO_INV_WINDOW_DEFAULT = 30
++export const HOLOO_INV_LOOKBACK_MIN = 7
++export const HOLOO_INV_LOOKBACK_MAX = 3650
++export const HOLOO_INV_LOOKBACK_DEFAULT = 365
++/** The invoice `type` READ code (kiarad read-contract table: ۱=خرید ·
++ *  ۲=فروش · ۳=برگشت از خرید · ۴=برگشت از فروش · ۵=پیش‌فاکتور · ۶=سفارش).
++ *  DEFAULT 2 = فروش (sale) — MedPad's customer 360 mirrors what customers
++ *  BUY, i.e. the sales invoices in which they are the CustomerErpCode.
++ *  ⚠ The official PDF's own example contradicts itself on the read codes
++ *  (text «خرید(1)» vs query `type=2`) — the code is therefore CONFIGURABLE
++ *  and the live-test battery's T1-b/T1-c/T3 experiments settle it on the
++ *  real service. NEVER changed without that confirmation (phase rule). */
++export const HOLOO_INV_TYPE_DEFAULT = '2'
++export const HOLOO_INV_TYPE_MIN = 1
++export const HOLOO_INV_TYPE_MAX = 6
++
+ /** Full server-side config (includes the recoverable password wire value). */
+ export interface HolooConfig {
+   enabled: boolean
+@@ -67,6 +101,14 @@
+    *  be migrated). The stored value is NEVER wiped because of this. */
+   passwordError: string | null
+   syncIntervalMin: number
++  /** Phase 15.5 — invoice read window size in days (1..366, default 30). */
++  invoiceWindowDays: number
++  /** Phase 15.5 — total invoice lookback in days (7..3650, default 365). */
++  invoiceLookbackDays: number
++  /** Phase 15.5 — the invoice `type` READ code sent with every window
++   *  (kiarad read table; default '2' = فروش). Configurable because the
++   *  PDF example self-contradicts — see HOLOO_INV_TYPE_DEFAULT. */
++  invoiceType: string
+   /** informational: the configured URL is plain HTTP (no TLS) */
+   isHttp: boolean
+ }
+@@ -78,6 +120,9 @@
+   dbname: string
+   username: string
+   syncIntervalMin: number
++  invoiceWindowDays: number
++  invoiceLookbackDays: number
++  invoiceType: string
+   hasPassword: boolean
+   configured: boolean
+   isHttp: boolean
+@@ -165,12 +210,15 @@
+ 
+ /** Read the full config (safe defaults for missing/corrupt rows). */
+ export async function getHolooConfig(): Promise<HolooConfig> {
+-  const [enabled, baseUrl, dbname, username, intervalMin, pw] = await Promise.all([
++  const [enabled, baseUrl, dbname, username, intervalMin, invWindow, invLookback, invType, pw] = await Promise.all([
+     readKey(KEYS.enabled),
+     readKey(KEYS.baseUrl),
+     readKey(KEYS.dbname),
+     readKey(KEYS.username),
+     readKey(KEYS.intervalMin),
++    readKey(KEYS.invWindowDays),
++    readKey(KEYS.invLookbackDays),
++    readKey(KEYS.invType),
+     readPassword(),
+   ])
+   const rawInterval = Number(intervalMin)
+@@ -178,6 +226,26 @@
+     Number.isFinite(rawInterval) && rawInterval >= HOLOO_INTERVAL_MIN && rawInterval <= HOLOO_INTERVAL_MAX
+       ? Math.trunc(rawInterval)
+       : HOLOO_INTERVAL_DEFAULT
++  // Phase 15.5 — same safe-default discipline for the invoice window
++  // settings: a missing/garbage row falls back to the documented default,
++  // never to an unbounded (paramless) invoice scan.
++  const rawWindow = Number(invWindow)
++  const invoiceWindowDays =
++    Number.isFinite(rawWindow) && rawWindow >= HOLOO_INV_WINDOW_MIN && rawWindow <= HOLOO_INV_WINDOW_MAX
++      ? Math.trunc(rawWindow)
++      : HOLOO_INV_WINDOW_DEFAULT
++  const rawLookback = Number(invLookback)
++  const invoiceLookbackDays =
++    Number.isFinite(rawLookback) && rawLookback >= HOLOO_INV_LOOKBACK_MIN && rawLookback <= HOLOO_INV_LOOKBACK_MAX
++      ? Math.trunc(rawLookback)
++      : HOLOO_INV_LOOKBACK_DEFAULT
++  const rawType = invType.trim()
++  const typeNum = Number(rawType)
++  const invoiceType =
++    rawType !== '' && Number.isFinite(typeNum) && Math.trunc(typeNum) === typeNum &&
++      typeNum >= HOLOO_INV_TYPE_MIN && typeNum <= HOLOO_INV_TYPE_MAX
++      ? rawType
++      : HOLOO_INV_TYPE_DEFAULT
+   const normalizedBase = baseUrl.trim().replace(/\/+$/, '')
+   return {
+     enabled: enabled === '1',
+@@ -187,6 +255,9 @@
+     passwordWire: pw.wire,
+     passwordError: pw.error,
+     syncIntervalMin,
++    invoiceWindowDays,
++    invoiceLookbackDays,
++    invoiceType,
+     isHttp: /^http:\/\//i.test(normalizedBase),
+   }
+ }
+@@ -204,6 +275,9 @@
+     dbname: c.dbname,
+     username: c.username,
+     syncIntervalMin: c.syncIntervalMin,
++    invoiceWindowDays: c.invoiceWindowDays,
++    invoiceLookbackDays: c.invoiceLookbackDays,
++    invoiceType: c.invoiceType,
+     hasPassword: !!(c.passwordWire || c.passwordError),
+     configured: isConfigured(c),
+     isHttp: c.isHttp,
+@@ -219,6 +293,12 @@
+   /** PLAIN password from the admin (write-only). Empty/undefined = keep current. */
+   password?: unknown
+   syncIntervalMin?: unknown
++  /** Phase 15.5 — invoice read window (days). Undefined = keep current. */
++  invoiceWindowDays?: unknown
++  /** Phase 15.5 — invoice lookback (days). Undefined = keep current. */
++  invoiceLookbackDays?: unknown
++  /** Phase 15.5 — the invoice `type` read code. Undefined = keep current. */
++  invoiceType?: unknown
+ }
+ 
+ /** Validate + persist a settings patch. Throws Persian errors; returns the
+@@ -270,6 +350,28 @@
+     }
+     next.syncIntervalMin = n
+   }
++  if (patch.invoiceWindowDays !== undefined) {
++    const n = typeof patch.invoiceWindowDays === 'string' ? Number(String(patch.invoiceWindowDays).trim()) : Number(patch.invoiceWindowDays)
++    if (!Number.isFinite(n) || Math.trunc(n) !== n || n < HOLOO_INV_WINDOW_MIN || n > HOLOO_INV_WINDOW_MAX) {
++      throw new Error(`پنجرهٔ دریافت فاکتور باید عددی صحیح بین ${HOLOO_INV_WINDOW_MIN} و ${HOLOO_INV_WINDOW_MAX} روز باشد`)
++    }
++    next.invoiceWindowDays = n
++  }
++  if (patch.invoiceLookbackDays !== undefined) {
++    const n = typeof patch.invoiceLookbackDays === 'string' ? Number(String(patch.invoiceLookbackDays).trim()) : Number(patch.invoiceLookbackDays)
++    if (!Number.isFinite(n) || Math.trunc(n) !== n || n < HOLOO_INV_LOOKBACK_MIN || n > HOLOO_INV_LOOKBACK_MAX) {
++      throw new Error(`بازهٔ بازگشت فاکتور باید عددی صحیح بین ${HOLOO_INV_LOOKBACK_MIN} و ${HOLOO_INV_LOOKBACK_MAX} روز باشد`)
++    }
++    next.invoiceLookbackDays = n
++  }
++  if (patch.invoiceType !== undefined) {
++    const s = typeof patch.invoiceType === 'number' ? String(patch.invoiceType) : String(patch.invoiceType ?? '').trim()
++    const n = Number(s)
++    if (s === '' || !Number.isFinite(n) || Math.trunc(n) !== n || n < HOLOO_INV_TYPE_MIN || n > HOLOO_INV_TYPE_MAX) {
++      throw new Error(`کد نوع فاکتور باید عددی صحیح بین ${HOLOO_INV_TYPE_MIN} و ${HOLOO_INV_TYPE_MAX} باشد (کدهای خواندن: ۲=فروش)`)
++    }
++    next.invoiceType = s
++  }
+ 
+   // The stored password is written ONLY when a new password was provided:
+   //  * new password      → fresh AES-256-GCM envelope (creates the key file)
+@@ -290,6 +392,9 @@
+   await writeKey(KEYS.username, next.username)
+   await writeKey(KEYS.password, storedPassword)
+   await writeKey(KEYS.intervalMin, String(next.syncIntervalMin))
++  await writeKey(KEYS.invWindowDays, String(next.invoiceWindowDays))
++  await writeKey(KEYS.invLookbackDays, String(next.invoiceLookbackDays))
++  await writeKey(KEYS.invType, next.invoiceType)
+   if (credentialsChanged) await clearHolooToken()
+   return next
+ }
+--- a/src/lib/holoo-sync.ts
++++ b/src/lib/holoo-sync.ts
+@@ -23,12 +23,16 @@
+  *
+  * MODE (per the phase-0 risk decision, sanctioned by the owner's
+  * instruction): PERIODIC FULL COMPARISON with contentHash. Every run pulls
+- * the complete Customer / Product / Invoice lists and upserts idempotently
+- * by the stable external key (ErpCode). The API's date.from/date.to
+- * filters are NOT trusted for change detection (they may filter by
+- * document date, not last-modified) — they stay unused until their
+- * semantics are verified against the real service (the /test probe
+- * reports what the service actually returns).
++ * the complete Customer / Product lists and upserts idempotently by the
++ * stable external key (ErpCode). The API's date.from/date.to filters are
++ * NOT trusted for change detection (they may filter by document date, not
++ * last-modified) — change detection stays contentHash-based.
++ * Phase 15.5 — the invoice read is nevertheless DATE-WINDOWED on the wire
++ * (GET /Invoice/Invoice?type&date.from&date.to over consecutive windows):
++ * the windowing bounds the REQUEST (the paramless call is a full-table
++ * report that times out — live evidence), NOT the comparison; every window
++ * is still fully compared and upserted. Payments read per-Sarfasl with
++ * the documented `code` parameter (Phase 15.5).
+  *
+  * OWNERSHIP: only the Erp* tables (Holoo-owned accounting data) and the
+  * bridging fields (Customer.erpCode on link/create, Purchase/PurchaseItem
+@@ -92,6 +96,16 @@
+ // firstRecordKeys shows what the real service returns.
+ const K_BED_SARFASL = ['BedSarfasl', 'bedSarfasl', 'Bed_Sarfasl', 'bed_sarfasl', 'BedSarfaslCode', 'bedSarfaslCode']
+ const K_BES_SARFASL = ['BesSarfasl', 'besSarfasl', 'Bes_Sarfasl', 'bes_sarfasl', 'BesSarfaslCode', 'besSarfaslCode']
++// ── Phase 15.5 (Task 79) — the counterparty-type flags of the /Customer
++// response (all documented in the official PDF §Customer): they drive the
++// Bed/Bes Sarfasl choice for GetCustPay. CustType is captured as evidence
++// only — its 0/1 semantics are NOT documented (the PDF names it «نوع
++// بدهکاری/بستانکاری» without saying which value is which), so it NEVER
++// decides the selection; only the explicitly-documented flags do.
++const K_IS_PURCHASER = ['IsPurchaser', 'isPurchaser', 'Purchaser', 'purchaser']
++const K_IS_SELLER = ['IsSeller', 'isSeller', 'Seller', 'seller']
++const K_IS_VASETEH = ['IsVaseteh', 'isVaseteh', 'Vaseteh', 'vaseteh']
++const K_CUST_TYPE = ['CustType', 'custType', 'cust_type']
+ 
+ const P_ERP = ['ErpCode', 'erpCode', 'Erpcode']
+ const P_CODE = ['Code', 'code', 'a_Code']
+@@ -131,6 +145,82 @@
+ /** Heartbeat cadence inside the payments loop (liveness evidence). */
+ const HEARTBEAT_EVERY = 20
+ 
++// ── Phase 15.5 (Task 79) — invoice date windows ─────────────────────
++// The DOCUMENTED read contract (official PDF «لیست فاکتورها» + the kiarad
++// read contract on the newer route): GET /Invoice/Invoice with `type` +
++// `date.from` + `date.to`. A paramless call makes the service build the
++// report over EVERY invoice of EVERY year — the exact cause of the owner's
++// live 30 s timeout. The sync therefore ALWAYS sends a bounded window;
++// the windows are CONSECUTIVE (no gap, no overlap: window i's `to` is the
++// day before window i+1's `from`, both inclusive on the wire).
++const DAY_MS = 86_400_000
++
++/** YYYY-MM-DD (UTC) — the wire date format the kiarad production script
++ *  sends for `date.from`/`date.to`. */
++function isoDay(d: Date): string {
++  return d.toISOString().slice(0, 10)
++}
++
++/** Consecutive invoice windows over [today − lookback, today]: every
++ *  window covers `windowDays` days, the LAST one is clamped to today. The
++ *  oldest window comes FIRST (chronological processing). A window's
++ *  `from` is ALWAYS the day after the previous window's `to` — overlap and
++ *  gaps are structurally impossible. Exported for unit-style assertions in
++ *  the audit suites (window arithmetic never drifts). */
++export function invoiceWindows(
++  today: Date,
++  lookbackDays: number,
++  windowDays: number,
++): Array<{ from: string; to: string }> {
++  const startOfToday = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate())
++  const first = startOfToday - (lookbackDays - 1) * DAY_MS // inclusive oldest day
++  const out: Array<{ from: string; to: string }> = []
++  for (let wFrom = first; wFrom <= startOfToday; wFrom += windowDays * DAY_MS) {
++    const wTo = Math.min(wFrom + (windowDays - 1) * DAY_MS, startOfToday)
++    out.push({ from: isoDay(new Date(wFrom)), to: isoDay(new Date(wTo)) })
++    if (wTo === startOfToday) break // clamped — the battery is complete
++  }
++  return out
++}
++
++// ── Phase 15.5 (Task 79) — the Sarfasl choice for GetCustPay ─────────
++// The documented GetCustPay parameter is `code` = کد سرفصل (official PDF:
++// `?code=1030003`) — NEVER the customer ErpCode. The counterparty's real
++// Sarfasl codes arrive in the /Customer response itself (BedSarfasl =
++// سرفصل بدهکاری, BesSarfasl = سرفصل بستانکاری). Which side is THE account
++// of a given counterparty depends on its type (documented flags):
++//   purchaser (خریدار) → debit account first (Bed) — the customer-as-debtor
++//   relationship, MedPad's normal case (fall back to Bes when Bed is empty)
++//   seller/provider (فروشنده) → credit account first (Bes), Bed fallback
++//   vaseteh / unknown / both flags → Bed first (the customer-360 semantics
++//     mirror RECEIVABLES), Bes fallback
++// CustType is deliberately NOT a selector (its 0/1 mapping is undocumented).
++// The choice + counters are echoed in the section report (evidence, not
++// guesswork hidden in code); the live battery's P2 probes (Bed side + Bes
++// side) settle the real-service behavior on the owner's deployment.
++export interface SarfaslChoice {
++  sarfasl: string | null
++  side: 'bed' | 'bes' | null
++}
++export function chooseSarfasl(
++  bedSarfasl: string | null,
++  besSarfasl: string | null,
++  isPurchaser: boolean,
++  isSeller: boolean,
++): SarfaslChoice {
++  const bed = bedSarfasl?.trim() || null
++  const bes = besSarfasl?.trim() || null
++  const bedFirst = isPurchaser || !isSeller // purchaser OR vaseteh/unknown → debit-side first
++  if (bedFirst) {
++    if (bed) return { sarfasl: bed, side: 'bed' }
++    if (bes) return { sarfasl: bes, side: 'bes' }
++  } else {
++    if (bes) return { sarfasl: bes, side: 'bes' }
++    if (bed) return { sarfasl: bed, side: 'bed' }
++  }
++  return { sarfasl: null, side: null }
++}
++
+ // ── Jalali/Gregorian/epoch tolerant date parsing ─────────────────────
+ export function parseHolooDate(v: unknown, fallback: Date): Date {
+   if (v === null || v === undefined) return fallback
+@@ -237,6 +327,32 @@
+   customers?: number
+   /** payments-only: per-customer report fetches that failed */
+   fetchErrors?: number
++  /** ── Phase 15.5 — the invoice window battery. One entry per consecutive
++   *  date window actually queried (bounded: ≤ 60 entries — the note carries
++   *  the total when more). Each window's result is INDEPENDENT: a failed
++   *  window never touches already-stored rows. Only present for the
++   *  invoices section. */
++  windows?: HolooInvoiceWindowReport[]
++  /** ── Phase 15.5 — payments-only evidence counters: how the Sarfasl
++   *  targets were chosen ( Bed-first vs Bes-first per the documented
++   *  counterparty-type rule) and how many ErpCustomer rows could NOT be
++   *  queried at all (no usable Sarfasl — an honest skip, never a request). */
++  sarfaslBed?: number
++  sarfaslBes?: number
++  noSarfasl?: number
++}
++
++/** Phase 15.5 — one invoice date window's independent result. */
++export interface HolooInvoiceWindowReport {
++  from: string
++  to: string
++  status: 'success' | 'error'
++  httpStatus: number | null
++  received: number | null
++  valid: number
++  fetchMs: number
++  /** safe classified error kind ('timeout' | 'http' | …) when failed */
++  errorKind?: string
+ }
+ 
+ type Sections = Record<'customers' | 'products' | 'invoices' | 'payments', HolooSectionReport>
+@@ -573,6 +689,14 @@
+           })()
+           const mandeh = fNum(rec, K_MANDEH) ?? 0
+           const credit = fNum(rec, K_CREDIT) ?? 0
++          // ── Phase 15.5 — the documented counterparty-type flags + CustType
++          // evidence (drive the GetCustPay Bed/Bes choice; captured at
++          // customer-sync time so the payments section can select WITHOUT
++          // another /Customer pass).
++          const isPurchaser = fBool(rec, K_IS_PURCHASER, false)
++          const isSeller = fBool(rec, K_IS_SELLER, false)
++          const isVaseteh = fBool(rec, K_IS_VASETEH, false)
++          const custType = fStr(rec, K_CUST_TYPE)
+           const data = {
+             erpCode,
+             code: fStr(rec, K_CODE),
+@@ -581,6 +705,10 @@
+             credit,
+             bedSarfasl: fStr(rec, K_BED_SARFASL),
+             besSarfasl: fStr(rec, K_BES_SARFASL),
++            isPurchaser,
++            isSeller,
++            isVaseteh,
++            custType,
+             nationalId: fStr(rec, K_NATIONAL),
+             economicId: fStr(rec, K_ECONOMIC),
+             tel: fStr(rec, K_TEL),
+@@ -740,45 +868,37 @@
+   //    PurchaseItem + holooJson provenance (the documented Customer-360
+   //    adapter contract). Line items are NOT claimed until a per-item
+   //    endpoint is proven on the real service (see /test probe).
+-  //    Phase 14: section-scoped failure (404 fallback kept); a failed
+-  //    invoice section makes the INCREMENTAL payments section not_run.
++  //    ── Phase 15.5 (Task 79): the DOCUMENTED read contract —
++  //    GET /Invoice/Invoice?type={T}&date.from=…&date.to=… over CONSECUTIVE
++  //    bounded windows (config: windowDays/lookbackDays/type — see
++  //    holoo-config). The paramless full-scan request — the exact cause of
++  //    the owner's live ~30 s invoice timeout (the service builds the
++  //    report over EVERY invoice of EVERY year) — is GONE from the sync,
++  //    and so is the dead `GET /Invoice` first attempt (route-level 404 on
++  //    this deployment: conclusive live evidence; calling it every run was
++  //    an unnecessary request).
++  //    Every window's result is recorded INDEPENDENTLY (sec.windows); a
++  //    failed window NEVER touches already-stored rows (this section only
++  //    ever upserts — no delete path exists), and re-fetching the same
++  //    invoice (idempotent externalId + per-run seenKeys) never duplicates.
++  //    Phase 14 (kept): section-scoped failure; a failed invoice section
++  //    makes the INCREMENTAL payments section not_run.
+   {
+     const sec = sections.invoices
+     const t0 = Date.now()
+-    let invoicesRaw: HolooListResult | null = null
+-    try {
+-      try {
+-        invoicesRaw = await client.get('Invoice')
+-      } catch (e) {
+-        if (e instanceof HolooError && e.kind === 'http' && e.status === 404) {
+-          invoicesRaw = await client.get('Invoice/Invoice') // documented fallback path
+-          sec.note = 'مسیر جایگزین Invoice/Invoice پاسخ داد'
+-        } else {
+-          throw e
+-        }
+-      }
+-      sec.fetchMs = Date.now() - t0
+-      sec.httpStatus = invoicesRaw.status
+-      sec.received = invoicesRaw.extraction.receivedCount
+-      sec.valid = invoicesRaw.extraction.count
+-      sec.pagination = invoicesRaw.extraction.pagination
+-      if (invoicesRaw.extraction.kind === 'unrecognized') {
+-        sec.status = 'error'
+-        sec.note = 'ساختار پاسخ شناسایی نشد'
+-        addError(unrecognizedResponseError('Invoice', invoicesRaw))
+-      }
+-    } catch (e) {
+-      sec.fetchMs = Date.now() - t0
+-      sec.status = 'error'
+-      sec.note = 'دریافت فاکتورها از سرویس هلو ناموفق بود'
+-      const he = e instanceof HolooError ? e : null
+-      sec.httpStatus = he?.status ?? null
+-      addError(e)
+-    }
+-    if (invoicesRaw) {
++    const windows = invoiceWindows(new Date(), cfg.invoiceLookbackDays, cfg.invoiceWindowDays)
++    const windowsReport: HolooInvoiceWindowReport[] = []
++    // one shared key set across ALL windows: an invoice surfacing in two
++    // windows (an edge-date overlap on the service side) is ONE upsert —
++    // counted once as duplicate, never stored twice
++    const seenKeys = new Set<string>()
++    let anyWindowOk = false
++    let failedWindows = 0
++    let firstRecordKeys: string[] = []
++
++    const processInvoiceRecords = async (items: Record<string, unknown>[]): Promise<void> => {
+       const fallbackDate = new Date()
+-      const seenKeys = new Set<string>()
+-      for (const rec of invoicesRaw.items) {
++      for (const rec of items) {
+         try {
+           const erpCode = fStr(rec, I_ERP)
+           const invoiceNo = fStr(rec, I_CODE)
+@@ -879,23 +999,107 @@
+           sec.recordErrors++
+         }
+       }
++    }
++
++    for (const w of windows) {
++      const wt0 = Date.now()
++      let wRaw: HolooListResult | null = null
++      let wErr: HolooError | null = null
++      try {
++        // the DOCUMENTED filtered read: type + a bounded date window.
++        // Never paramless — an unfiltered request is a full-table report
++        // (the live timeout) and is banned from the normal sync.
++        wRaw = await client.get('Invoice/Invoice', {
++          type: cfg.invoiceType,
++          'date.from': w.from,
++          'date.to': w.to,
++        })
++      } catch (e) {
++        wErr = e instanceof HolooError ? e : null
++        addError(e)
++      }
++      const wrep: HolooInvoiceWindowReport = {
++        from: w.from,
++        to: w.to,
++        status: 'error',
++        httpStatus: wRaw ? wRaw.status : (wErr?.status ?? null),
++        received: wRaw ? wRaw.extraction.receivedCount : null,
++        valid: wRaw ? wRaw.extraction.count : 0,
++        fetchMs: Date.now() - wt0,
++        errorKind: wErr ? wErr.kind : undefined,
++      }
++      if (wRaw) {
++        sec.received = (sec.received ?? 0) + (wRaw.extraction.receivedCount ?? 0)
++        sec.valid = (sec.valid ?? 0) + wRaw.extraction.count
++        if (!firstRecordKeys.length) firstRecordKeys = wRaw.extraction.firstRecordKeys
++        if (wRaw.extraction.pagination?.detected && !sec.pagination?.detected) {
++          sec.pagination = wRaw.extraction.pagination
++        }
++        if (wRaw.extraction.kind === 'unrecognized') {
++          // an unextractable window is an honest per-window error (keys only)
++          addError(unrecognizedResponseError(`Invoice/Invoice بازهٔ ${w.from}..${w.to}`, wRaw))
++          wrep.errorKind = 'invalid-response'
++        } else {
++          wrep.status = 'success'
++          anyWindowOk = true
++          await processInvoiceRecords(wRaw.items)
++        }
++      }
++      if (wrep.status === 'error') failedWindows++
++      windowsReport.push(wrep)
++    }
++
++    sec.fetchMs = Date.now() - t0
++    sec.httpStatus = windowsReport.find((x) => x.httpStatus !== null)?.httpStatus ?? null
++    sec.windows = windowsReport.slice(0, 60)
++    const windowsTotal = windowsReport.length
++
++    if (windowsTotal === 0) {
++      // unreachable with validated settings (lookback ≥ 7) — still honest
++      sec.status = 'success'
++      sec.note = 'بازه‌ای برای دریافت فاکتور ساخته نشد'
++    } else if (!anyWindowOk) {
++      sec.status = 'error'
++      sec.note = `دریافت فاکتورها در هر ${windowsTotal} بازهٔ ${windowsReport[0]?.from}..${windowsReport[windowsTotal - 1]?.to} ناموفق بود (type=${cfg.invoiceType})`
++    } else if (failedWindows > 0) {
++      sec.status = 'partial'
++      sec.note = `${failedWindows} از ${windowsTotal} بازهٔ فاکتور ناموفق بود — دادهٔ بازه‌های موفق و رکوردهای پیشین حفظ شد`
++      if (sec.recordErrors > 0) sec.note = `${sec.note}؛ ${sec.recordErrors} خطای رکورد`
++    } else {
++      // all windows fetched cleanly — the Phase 15.4 skip verdict still
++      // applies over the AGGREGATE section counters
++      const allSkipped = applySkipVerdict(
++        sec,
++        'فاکتورها',
++        'ErpCode/Code',
++        firstRecordKeys,
++        addError,
++      )
++      if (!allSkipped && sec.recordErrors > 0) sec.status = 'partial'
+       if (sec.status !== 'error') {
+-        // Phase 15.4 — skip evidence (invoice identity = ErpCode or Code)
+-        const allSkipped = applySkipVerdict(
+-          sec,
+-          'فاکتورها',
+-          'ErpCode/Code',
+-          invoicesRaw?.extraction.firstRecordKeys ?? [],
+-          addError,
+-        )
+-        if (!allSkipped && sec.recordErrors > 0) sec.status = 'partial'
++        sec.note = sec.note ?? `${windowsTotal} بازهٔ متوالی ${windowsReport[0]?.from}..${windowsReport[windowsTotal - 1]?.to} با type=${cfg.invoiceType} دریافت شد`
+       }
+     }
+     await heartbeat()
+   }
+ 
+-  // 4) PAYMENTS (Report/GetCustPay — PER-CUSTOMER requests) + balance
+-  //    refresh. Initial/manual: every customer (polite pacing, capped).
++  // 4) PAYMENTS (Report/GetCustPay — the documented per-SARFASL report) +
++  //    balance refresh.
++  //    ── Phase 15.5 (Task 79): the DOCUMENTED contract — the ONLY wire
++  //    parameter is `code` = کد سرفصل (official PDF: `?code=1030003`).
++  //    The pre-15.5 sync sent the customer's ErpCode (a Base64-like row id)
++  //    in BOTH `code` and the UNDOCUMENTED `customerErpCode` — every one of
++  //    the owner's 2,298 live requests answered 200 + `{}` (no such
++  //    Sarfasl) and the run burned ~729 s pacing requests that could never
++  //    match. The Sarfasl is the counterparty's ACCOUNT code and arrives in
++  //    the /Customer response itself (BedSarfasl/BesSarfasl — captured by
++  //    the customers section since Phase 15.2); the side choice follows the
++  //    documented counterparty-type flags (chooseSarfasl above).
++  //    Requests: ONE per UNIQUE Sarfasl (two customers sharing an account
++  //    are ONE request — duplicate requests are removed by construction),
++  //    and NONE for customers with no usable Sarfasl (a guaranteed-empty
++  //    request is an unnecessary request — counted honestly in noSarfasl
++  //    instead of being fired).
+   //    Incremental: only customers whose invoices changed in THIS run —
+   //    when the INVOICE SECTION FAILED the change set is unknowable, so
+   //    this section is honestly `not_run` (never a fake success).
+@@ -908,36 +1112,76 @@
+       return
+     }
+     const t0 = Date.now()
+-    let targets: string[]
+     let capped = false
++    // target rows (Sarfasl codes + type flags come from the customers
++    // mirror — captured at customer-sync time; no extra /Customer pass)
++    let rows: Array<{
++      erpCode: string
++      bedSarfasl: string | null
++      besSarfasl: string | null
++      isPurchaser: boolean | null
++      isSeller: boolean | null
++    }>
+     if (kind === 'incremental') {
+-      targets = [...customersWithInvoiceChange]
+-      if (targets.length === 0) sec.note = 'در این اجرای افزایشی فاکتور تغییری نکرد — پرداختی برای همگام‌سازی نبود'
++      const changed = [...customersWithInvoiceChange]
++      rows = changed.length
++        ? await db.erpCustomer.findMany({
++            where: { erpCode: { in: changed } },
++            select: { erpCode: true, bedSarfasl: true, besSarfasl: true, isPurchaser: true, isSeller: true },
++          })
++        : []
++      if (rows.length === 0) sec.note = 'در این اجرای افزایشی فاکتور تغییری نکرد — پرداختی برای همگام‌سازی نبود'
+     } else {
+       const [all, totalCustomers] = await Promise.all([
+         db.erpCustomer.findMany({
+-          select: { erpCode: true },
++          select: { erpCode: true, bedSarfasl: true, besSarfasl: true, isPurchaser: true, isSeller: true },
+           orderBy: { createdAt: 'asc' },
+           take: PAYMENT_MAX_CUSTOMERS,
+         }),
+         db.erpCustomer.count(),
+       ])
+-      targets = all.map((a) => a.erpCode)
+-      if (totalCustomers > targets.length) {
++      rows = all
++      if (totalCustomers > rows.length) {
+         capped = true
+-        sec.note = `سقف ${PAYMENT_MAX_CUSTOMERS} مشتری برای پرداخت‌های هر اجرا — ${totalCustomers - targets.length} مشتری در این اجرا بررسی نشد`
++        sec.note = `سقف ${PAYMENT_MAX_CUSTOMERS} مشتری برای پرداخت‌های هر اجرا — ${totalCustomers - rows.length} مشتری در این اجرا بررسی نشد`
++      }
++    }
++    // ── resolve the Sarfasl per customer + dedupe the request set
++    const sarfaslToCustomers = new Map<string, string[]>()
++    for (const row of rows) {
++      // nullable columns (legacy rows) → the documented default is FALSE
++      // (a counterparty is not assumed to be a purchaser/seller)
++      const choice = chooseSarfasl(
++        row.bedSarfasl,
++        row.besSarfasl,
++        row.isPurchaser ?? false,
++        row.isSeller ?? false,
++      )
++      if (!choice.sarfasl || !choice.side) {
++        sec.noSarfasl = (sec.noSarfasl ?? 0) + 1
++        continue
+       }
++      if (choice.side === 'bed') sec.sarfaslBed = (sec.sarfaslBed ?? 0) + 1
++      else sec.sarfaslBes = (sec.sarfaslBes ?? 0) + 1
++      const arr = sarfaslToCustomers.get(choice.sarfasl) ?? []
++      arr.push(row.erpCode)
++      sarfaslToCustomers.set(choice.sarfasl, arr)
++    }
++    const uniqueSarfasls = [...sarfaslToCustomers.keys()]
++    // sec.customers = customers whose payment report was ACTUALLY attempted
++    // (the Phase-15.4 rule stays honest: customers>0 ⟺ real work happened)
++    sec.customers = [...sarfaslToCustomers.values()].reduce((a, v) => a + v.length, 0)
++    if ((sec.noSarfasl ?? 0) > 0) {
++      sec.note = sec.note ?? `${sec.noSarfasl} مشتری بدون کد سرفصل (BedSarfasl/BesSarfasl) قابل گزارش نبود — برای آن‌ها درخواستی ارسال نشد`
+     }
+-    sec.customers = targets.length
+-    let unrecognizedPay = 0 // Task 12.1 — unextractable per-customer reports
++    let unrecognizedPay = 0 // unextractable per-Sarfasl reports (Task 12.1)
+     let processed = 0
+-    for (const erpCode of targets) {
++    for (const sarfasl of uniqueSarfasls) {
+       try {
+-        // BOTH documented parameter spellings travel with the SAME value — the
+-        // owner's integration spec §4 names the parameter `code`, the public
+-        // TncHoloo clients send `customerErpCode`. Whichever the real service
+-        // recognizes yields the same result; the other is ignored.
+-        const pay = await client.get('Report/GetCustPay', { customerErpCode: erpCode, code: erpCode })
++        // the DOCUMENTED request: ONLY `code` = the Sarfasl account code.
++        // `customerErpCode` (undocumented, pre-15.5) is GONE — a
++        // non-contract parameter is not sent on a guess.
++        const pay = await client.get('Report/GetCustPay', { code: sarfasl })
+         if (pay.extraction.kind === 'unrecognized') unrecognizedPay++
+         if (sec.httpStatus === null) sec.httpStatus = pay.status
+         sec.received = (sec.received ?? 0) + (pay.extraction.receivedCount ?? 0)
+@@ -945,52 +1189,55 @@
+         if (pay.extraction.pagination?.detected && !sec.pagination?.detected) {
+           sec.pagination = pay.extraction.pagination
+         }
+-        const fallbackDate = new Date()
+-        let latestMandeh: number | null = null
+-        const seenKeys = new Set<string>()
+-        for (const rec of pay.items) {
+-          const code =
+-            fStr(rec, PAY_CODE) ??
+-            `pay-${holooContentHash({ c: erpCode, r: rec }).slice(0, 16)}`
+-          if (seenKeys.has(code)) sec.duplicates++
+-          seenKeys.add(code)
+-          sec.checked++
+-          const hash = holooContentHash(rec)
+-          const price = fNum(rec, PAY_PRICE) ?? 0
+-          const date = parseHolooDate(fStr(rec, PAY_DATE) ?? rec['Date'], fallbackDate)
+-          const mandeh = fNum(rec, PAY_MANDEH)
+-          if (mandeh !== null) latestMandeh = mandeh
+-          const data = {
+-            customerErpCode: erpCode,
+-            code,
+-            name: fStr(rec, PAY_NAME),
+-            price,
+-            date,
+-            mandeh,
+-            contentHash: hash,
+-            lastSyncedAt: new Date(),
++        // the report belongs to EVERY customer sharing this Sarfasl
++        for (const erpCode of sarfaslToCustomers.get(sarfasl) ?? []) {
++          const fallbackDate = new Date()
++          let latestMandeh: number | null = null
++          const seenKeys = new Set<string>()
++          for (const rec of pay.items) {
++            const code =
++              fStr(rec, PAY_CODE) ??
++              `pay-${holooContentHash({ c: erpCode, r: rec }).slice(0, 16)}`
++            if (seenKeys.has(code)) sec.duplicates++
++            seenKeys.add(code)
++            sec.checked++
++            const hash = holooContentHash(rec)
++            const price = fNum(rec, PAY_PRICE) ?? 0
++            const date = parseHolooDate(fStr(rec, PAY_DATE) ?? rec['Date'], fallbackDate)
++            const mandeh = fNum(rec, PAY_MANDEH)
++            if (mandeh !== null) latestMandeh = mandeh
++            const data = {
++              customerErpCode: erpCode,
++              code,
++              name: fStr(rec, PAY_NAME),
++              price,
++              date,
++              mandeh,
++              contentHash: hash,
++              lastSyncedAt: new Date(),
++            }
++            const existing = await db.erpPayment.findUnique({
++              where: { customerErpCode_code: { customerErpCode: erpCode, code } },
++            })
++            if (!existing) {
++              await db.erpPayment.create({ data })
++              sec.created++
++            } else if (existing.contentHash !== hash) {
++              await db.erpPayment.update({ where: { id: existing.id }, data })
++              sec.updated++
++            } else {
++              await db.erpPayment.update({ where: { id: existing.id }, data: { lastSyncedAt: new Date() } })
++              sec.unchanged++
++            }
+           }
+-          const existing = await db.erpPayment.findUnique({
+-            where: { customerErpCode_code: { customerErpCode: erpCode, code } },
+-          })
+-          if (!existing) {
+-            await db.erpPayment.create({ data })
+-            sec.created++
+-          } else if (existing.contentHash !== hash) {
+-            await db.erpPayment.update({ where: { id: existing.id }, data })
+-            sec.updated++
+-          } else {
+-            await db.erpPayment.update({ where: { id: existing.id }, data: { lastSyncedAt: new Date() } })
+-            sec.unchanged++
++          // refresh the customer's balance from the report (authoritative)
++          if (latestMandeh !== null) {
++            await db.erpCustomer.update({
++              where: { erpCode },
++              data: { mandeh: latestMandeh, lastSyncedAt: new Date() },
++            })
+           }
+         }
+-        // refresh the customer's balance from the report (authoritative)
+-        if (latestMandeh !== null) {
+-          await db.erpCustomer.update({
+-            where: { erpCode },
+-            data: { mandeh: latestMandeh, lastSyncedAt: new Date() },
+-          })
+-        }
+       } catch (e) {
+         addError(e)
+         sec.fetchErrors = (sec.fetchErrors ?? 0) + 1
+@@ -1000,17 +1247,19 @@
+       await new Promise((r) => setTimeout(r, paymentDelayMs()))
+     }
+     sec.fetchMs = Date.now() - t0
+-    // Task 12.1 — unextractable per-customer reports are ONE honest summary
++    // Task 12.1 — unextractable per-Sarfasl reports are ONE honest summary
+     // error (per-report spam would drown the 20-error cap)
+     if (unrecognizedPay > 0) {
+-      addError(`پاسخ ${unrecognizedPay} گزارش GetCustPay ساختار شناسایی‌شده نداشت — پرداخت/مانده آن مشتریان این بار استخراج نشد`)
++      addError(`پاسخ ${unrecognizedPay} گزارش GetCustPay ساختار شناسایی‌شده نداشت — پرداخت/مانده آن حساب‌ها این بار استخراج نشد`)
+     }
+-    // Phase 14 — payments section status: EVERY target report failing means
+-    // the section did NOTHING useful (error); SOME failing = partial
++    // Phase 14/15.5 — payments section status: EVERY requested report
++    // failing means the section did NOTHING useful (error); SOME failing =
++    // partial. Customers without a Sarfasl never became requests — they are
++    // honest noSarfasl evidence, not failures, not successes.
+     const failedFetches = (sec.fetchErrors ?? 0) + unrecognizedPay
+-    if (targets.length > 0 && failedFetches >= targets.length) {
++    if (uniqueSarfasls.length > 0 && failedFetches >= uniqueSarfasls.length) {
+       sec.status = 'error'
+-      sec.note = 'گزارش پرداخت هیچ‌یک از مشتریان این اجرا دریافت نشد'
++      sec.note = `گزارش پرداخت هیچ‌یک از ${uniqueSarfasls.length} سرفصل این اجرا دریافت نشد`
+     } else {
+       sec.status = failedFetches > 0 ? 'partial' : 'success'
+     }
+@@ -1233,6 +1482,28 @@
+         pagination: r.pagination ?? undefined,
+         customers: typeof r.customers === 'number' ? r.customers : undefined,
+         fetchErrors: typeof r.fetchErrors === 'number' ? r.fetchErrors : undefined,
++        // ── Phase 15.5 fields (defensive: older rows simply lack them)
++        windows: Array.isArray(r.windows)
++          ? r.windows
++              .filter((w) => w && typeof w === 'object')
++              .slice(0, 60)
++              .map((w) => {
++                const win = w as Partial<HolooInvoiceWindowReport>
++                return {
++                  from: typeof win.from === 'string' ? win.from : '',
++                  to: typeof win.to === 'string' ? win.to : '',
++                  status: win.status === 'error' ? ('error' as const) : ('success' as const),
++                  httpStatus: typeof win.httpStatus === 'number' ? win.httpStatus : null,
++                  received: typeof win.received === 'number' ? win.received : null,
++                  valid: typeof win.valid === 'number' ? win.valid : 0,
++                  fetchMs: typeof win.fetchMs === 'number' ? win.fetchMs : 0,
++                  errorKind: typeof win.errorKind === 'string' ? win.errorKind : undefined,
++                }
++              })
++          : undefined,
++        sarfaslBed: typeof r.sarfaslBed === 'number' ? r.sarfaslBed : undefined,
++        sarfaslBes: typeof r.sarfaslBes === 'number' ? r.sarfaslBes : undefined,
++        noSarfasl: typeof r.noSarfasl === 'number' ? r.noSarfasl : undefined,
+       }
+     }
+     return Object.keys(out).length ? out : null

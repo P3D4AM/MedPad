@@ -11,10 +11,16 @@
 //        → {"Login":{"State":"True","Token":"Bearer <tok>","ErrorCode":0,"Error":""}}
 //   GET  {base}/Customer | /Product | /Invoice          (Authorization: the
 //        EXACT Login.Token string — verbatim passthrough, Phase 15.3)
-//   GET  {base}/Report/GetCustPay?customerErpCode=…&code=… (per-customer
-//        payments — BOTH documented parameter spellings are accepted; the
-//        owner spec §4 names `code`, public TncHoloo clients send
-//        `customerErpCode`; same value either way)
+//   GET  {base}/Invoice/Invoice?type&date.from&date.to[&Code] (Phase 15.5 —
+//        the DOCUMENTED filtered invoice read; date windows are inclusive
+//        on both ends; the type filter matches numeric Type codes, records
+//        with a blank/absent Type pass; a paramless call returns the FULL
+//        list — modeling the real service's full-table report that times
+//        out live. 'timeout' mode never responds: the owner's live polarity)
+//   GET  {base}/Report/GetCustPay?code=… (Phase 15.5 — the DOCUMENTED
+//        parameter: `code` = کد سرفصل (Sarfasl account code), keyed in
+//        state.payments; the pre-15.5 UNDOCUMENTED customerErpCode
+//        parameter is no longer consulted)
 //   state.failPay=true → 500 on GetCustPay (exercises the spec-§9 PARTIAL
 //        run: healthy sections keep their data, the run is labeled ناقص)
 //   401 (JSON) when the Authorization header is missing/unknown — exercising
@@ -90,6 +96,56 @@ const readState = () => JSON.parse(readFileSync(stateFile, 'utf8'))
 const log = (line) => appendFileSync(logFile, `${new Date().toISOString()} ${line}\n`)
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// ── Phase 15.5 — Jalali→Gregorian day conversion for the invoice window
+// filter (the panel's fixtures use Jalali dates like 1404/08/15; the wire
+// window axis is Gregorian). Algorithms ported from jalaali-js (the same
+// reference the panel's lib/jalali.ts is built on) — returns a UTC day
+// timestamp, or null when the string is neither Gregorian nor Jalali.
+const jDiv = (a, b) => Math.trunc(a / b)
+const jMod = (a, b) => a - Math.trunc(a / b) * b
+const J_BREAKS = [-61, 9, 38, 199, 426, 686, 756, 818, 1111, 1181, 1210, 1635, 2060, 2097, 2192, 2262, 2324, 2394, 2456, 3178]
+function jalaliDayMs(jy, jm, jd) {
+  const gy = jy + 621
+  let leapJ = -14
+  let jp = J_BREAKS[0]
+  let jump = 0
+  for (let i = 1; i < J_BREAKS.length; i += 1) {
+    const jm2 = J_BREAKS[i]
+    jump = jm2 - jp
+    if (jy < jm2) break
+    leapJ += jDiv(jump, 33) * 8 + jDiv(jMod(jump, 33), 4)
+    jp = jm2
+  }
+  let n = jy - jp
+  leapJ += jDiv(n, 33) * 8 + jDiv(jMod(n, 33) + 3, 4)
+  if (jMod(jump, 33) === 4 && jump - n === 4) leapJ += 1
+  const leapG = jDiv(gy, 4) - jDiv((jDiv(gy, 100) + 1) * 3, 4) - 150
+  const march = 20 + leapJ - leapG
+  if (jump - n < 6) n = n - jump + jDiv(jump + 4, 33) * 33
+  // g2d (Gregorian → Julian Day Number), jalaali-js algorithm
+  const g2d = (g1, gm, gd) => {
+    let d =
+      jDiv((g1 + jDiv(gm - 8, 6) + 100100) * 1461, 4) +
+      jDiv(153 * jMod(gm + 9, 12) + 2, 5) +
+      gd -
+      34840408
+    d = d - jDiv(jDiv(g1 + 100100 + jDiv(gm - 8, 6), 100) * 3, 4) + 752
+    return d
+  }
+  const jdn = g2d(gy, 3, march) + (jm - 1) * 31 - jDiv(jm, 7) * (jm - 7) + jd - 1
+  return (jdn - 2440588) * 86_400_000 // JDN 2440588 = 1970-01-01 UTC
+}
+function dateDayMs(s) {
+  const m = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/.exec(String(s || ''))
+  if (!m) return null
+  const y = Number(m[1])
+  const mo = Number(m[2])
+  const d = Number(m[3])
+  if (y > 1500) return Date.UTC(y, mo - 1, d)
+  if (y >= 1200 && y <= 1500) return jalaliDayMs(y, mo, d)
+  return null
+}
 
 const server = http.createServer((req, res) => {
   const json = (code, obj) => {
@@ -168,18 +224,6 @@ const server = http.createServer((req, res) => {
     return Number.isFinite(ms) && ms > 0 ? ms : 0
   }
 
-  // exact suffix routing (LONGEST first — '/Invoice/Invoice' must not fall
-  // into the '/Invoice' handler just because it shares the suffix)
-  // Phase 15.4 — mode-driven fallback path: default stays the documented
-  // 404 polarity (the common suite asserts it); 'timeout' models the
-  // OWNER'S LIVE observation (the unfiltered Invoice/Invoice scan never
-  // answers within the budget — an honest timeout, never "empty data").
-  if (req.method === 'GET' && path.endsWith('/Invoice/Invoice')) {
-    const ii = (state.modes && state.modes['Invoice/Invoice']) || 'real'
-    if (ii === 'timeout') return new Promise(() => {}) // never responds
-    return json(404, { error: 'not found (fallback path)' })
-  }
-
   // Task 12 - per-endpoint envelope modes (default: the OBSERVED live
   // wrappers; 'bare'/'raw'/'nonjson'/'fail'/'paginated'/'capped' drive
   // the H10 extraction edge cases + the Phase 14 isolation/pagination ones)
@@ -206,6 +250,61 @@ const server = http.createServer((req, res) => {
   }
 
   const handle = async () => {
+    // Phase 15.5 — the DOCUMENTED invoice read route (longest-suffix first:
+    // '/Invoice/Invoice' must not fall into the '/Invoice' handler). Modes:
+    // 'timeout' (never responds — the owner's live full-scan polarity),
+    // 'http404', 'fail' (500), 'nonjson', 'raw' (hand-crafted envelope for
+    // the extraction edge cases), 'real' (the documented filtered read).
+    if (req.method === 'GET' && path.endsWith('/Invoice/Invoice')) {
+      const ii = (state.modes && state.modes['Invoice/Invoice']) || 'real'
+      if (ii === 'timeout') return new Promise(() => {}) // never responds
+      await sleep(slowFor('Invoice/Invoice')) // per-endpoint delay support on the REAL sync route
+      if (ii === 'http404') return json(404, { error: 'not found (MOCK live parity)' })
+      if (ii === 'fail') return json(500, { error: 'simulated Invoice/Invoice outage (MOCK)' })
+      if (ii === 'nonjson') {
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end('<html><body>not json (MOCK)</body></html>')
+        return
+      }
+      if (ii === 'raw') return json(200, state.rawInvoice) // hand-crafted envelope (extraction edge cases)
+      // the DOCUMENTED filtered read — date windows are INCLUSIVE on both
+      // ends (ISO YYYY-MM-DD, like the kiarad production wire); a paramless
+      // call returns the FULL list (the real service's full-table report)
+      const dateFrom = url.searchParams.get('date.from')
+      const dateTo = url.searchParams.get('date.to')
+      const type = url.searchParams.get('type')
+      const code = url.searchParams.get('Code') ?? url.searchParams.get('code')
+      // Phase 15.5 suite fixture: per-WINDOW failure injection — a request
+      // whose `date.from` is listed in state.failInvoiceWindows NEVER responds
+      // (models one slow window while the others answer — window isolation)
+      if (Array.isArray(state.failInvoiceWindows) && dateFrom && state.failInvoiceWindows.includes(dateFrom)) {
+        req.on('error', () => {})
+        res.on('error', () => {})
+        return new Promise(() => {})
+      }
+      let list = Array.isArray(state.invoices) ? state.invoices : []
+      if (code) list = list.filter((r) => String(r && r.Code) === String(code))
+      if (type) {
+        list = list.filter(
+          (r) =>
+            r.Type === undefined || r.Type === null || String(r.Type).trim() === '' ||
+            String(r.Type).trim() === String(type).trim(),
+        )
+      }
+      if (dateFrom || dateTo) {
+        const from = dateDayMs(dateFrom || '0000-01-01')
+        const toDay = dateTo ? dateDayMs(dateTo) : null
+        const to = toDay !== null ? toDay + 86_400_000 - 1 : null // inclusive end
+        list = list.filter((r) => {
+          const d = dateDayMs(r && r.Date)
+          if (d === null) return false
+          if (from !== null && d < from) return false
+          if (to !== null && d > to) return false
+          return true
+        })
+      }
+      return json(200, { invoice: list })
+    }
     if (req.method === 'GET' && path.endsWith('/Customer')) {
       await sleep(slowFor('Customer'))
       const m = (state.modes && state.modes.Customer) || 'real'
@@ -233,7 +332,17 @@ const server = http.createServer((req, res) => {
       const pm = (state.modes && state.modes.GetCustPay) || 'real'
       if (pm === 'emptyobj') return json(200, {})
       if (state.failPay) return json(500, { error: 'simulated GetCustPay outage (MOCK)' })
-      const code = url.searchParams.get('customerErpCode') ?? url.searchParams.get('code') ?? ''
+      // Phase 15.5 — the DOCUMENTED parameter ONLY: `code` = کد سرفصل.
+      // (the pre-15.5 undocumented customerErpCode spelling is no longer
+      // consulted — the wire is now contract-exact)
+      const code = url.searchParams.get('code') ?? ''
+      // Phase 15.5 — per-ACCOUNT {} polarity: the codes listed in
+      // state.emptyPayFor answer 200 + an EMPTY OBJECT (exactly the owner's
+      // live per-account observation) — an unextractable report, never
+      // "successfully empty payments"
+      if (Array.isArray(state.emptyPayFor) && state.emptyPayFor.includes(code)) {
+        return json(200, {})
+      }
       // Phase 14 — per-customer failure isolation fixture
       if (Array.isArray(state.failPayFor) && state.failPayFor.includes(code)) {
         return json(500, { error: `simulated per-customer outage (MOCK) for ${code}` })
