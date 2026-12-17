@@ -16,6 +16,14 @@
 #                              assignment enforcement, token expiry/revocation,
 #                              admin logout auth, employee lifecycle, audio
 #                              authorization, GPS validation)
+#   test-p156-workdir-safety.sh phase 15.6.1 audit fix 1 — the safe
+#                              work-directory handling of the phase-15.6
+#                              suite (mktemp + validated P156_WORK +
+#                              marker-owned cleanup; nothing foreign touched)
+#   test-p1561-upgrade.sh       phase 15.6.1 task 5 — dev.8 → current
+#                              in-place upgrade preserves settings,
+#                              holoo.key, data and the durable incremental
+#                              checkpoints (first post-upgrade run uses them)
 #
 # NOTE: test-process-safety.mjs always imports services.mjs from the REPO
 # (../services.mjs relative to this folder); the pkgDir argument applies to
@@ -25,24 +33,28 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 PKG="${1:-}"
 RC=0
 
-echo "==== [1/9] process safety ===="
+echo "==== [1/11] process safety ===="
 node "$HERE/test-process-safety.mjs" || RC=1
-echo "==== [2/9] wizard security ===="
+echo "==== [2/11] wizard security ===="
 node "$HERE/test-wizard-security.mjs" ${PKG:+"$PKG"} || RC=1
-echo "==== [3/9] realtime security ===="
+echo "==== [3/11] realtime security ===="
 node "$HERE/test-realtime-security.mjs" ${PKG:+"$PKG"} || RC=1
-echo "==== [4/9] full v1.9.12 suite ===="
+echo "==== [4/11] full v1.9.12 suite ===="
 bash "$HERE/test-v1912.sh" ${PKG:+"$PKG"} || RC=1
-echo "==== [5/9] functional core (phase 1 / task 1) ===="
+echo "==== [5/11] functional core (phase 1 / task 1) ===="
 bash "$HERE/test-functional-core.sh" ${PKG:+"$PKG"} || RC=1
-echo "==== [6/9] remediation (phase 1 / task 2) ===="
+echo "==== [6/11] remediation (phase 1 / task 2) ===="
 bash "$HERE/test-remediation.sh" ${PKG:+"$PKG"} || RC=1
-echo "==== [7/9] mission 12 (Nov 2026) ===="
+echo "==== [7/11] mission 12 (Nov 2026) ===="
 bash "$HERE/test-mission12.sh" ${PKG:+"$PKG"} || RC=1
-echo "==== [8/9] customer 360 (phase 1) ===="
+echo "==== [8/11] customer 360 (phase 1) ===="
 bash "$HERE/test-customer360.sh" ${PKG:+"$PKG"} || RC=1
-echo "==== [9/9] settings center (phase 4) ===="
+echo "==== [9/11] settings center (phase 4) ===="
 bash "$HERE/test-settings-center.sh" ${PKG:+"$PKG"} || RC=1
+echo "==== [10/11] p156 workdir safety (phase 15.6.1 audit fix 1) ===="
+bash "$HERE/test-p156-workdir-safety.sh" ${PKG:+"$PKG"} || RC=1
+echo "==== [11/11] p1561 dev.8→current upgrade preservation (phase 15.6.1 task 5) ===="
+bash "$HERE/test-p1561-upgrade.sh" ${PKG:+"$PKG"} || RC=1
 
 echo ""
 if [ "$RC" = "0" ]; then echo "ALL-SUITES-PASS"; else echo "SOME-SUITES-FAILED"; fi

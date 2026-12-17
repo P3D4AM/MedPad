@@ -45,7 +45,11 @@
 # production value changes.
 #
 # Deterministic: fresh install; curl + python3 (sqlite3 via python3).
-# Run:  bash test-holoo-phase156.sh [PKG_DIR]   (P156_WORK=<dir> overrides)
+# Run:  bash test-holoo-phase156.sh [PKG_DIR]
+#   P156_WORK=<dir>  custom work dir — kept ONLY after strict validation
+#   (protected paths abort the run; see the Phase-15.6.1 block below).
+#   Default: a private mktemp -d directory. Cleanup deletes ONLY the
+#   marker-owned work dir — never any other path.
 set -u
 PKG="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 PKG="$(cd "$PKG" 2>/dev/null && pwd)" || { echo "PKG_DIR not found"; exit 1; }
@@ -56,10 +60,77 @@ s()  { echo "[SKIP] $1"; SKIP=$((SKIP+1)); }
 chk() { if eval "$2" >/dev/null 2>&1; then t "$1"; else f "$1"; fi; }
 py() { python3 -c "$1"; }
 
-W="${P156_WORK:-/tmp/p156}"
-rm -rf "$W"; mkdir -p "$W"
+# ── Phase 15.6.1 (audit fix 1): SAFE work-directory handling ─────────────
+# The pre-15.6.1 harness did `rm -rf "${P156_WORK:-/tmp/p156}"` — an
+# arbitrary env value went straight into rm -rf. Now:
+#   * default: a private mktemp -d directory (never shared, never reused)
+#   * custom P156_WORK: kept ONLY after strict validation; anything on the
+#     protected list (/, /tmp, $HOME, system roots, the project tree or
+#     any of its ancestors, whitespace paths, non-directories) HALTS the
+#     run with a clear message BEFORE anything is created or deleted
+#   * a pre-existing custom dir is usable only if provably empty or marked
+#     as owned by an earlier run of THIS suite (.p156-workdir marker with
+#     an owner_pid= line) — foreign non-empty dirs are refused, untouched
+#   * cleanup deletes ONLY that marker-owned directory — never anything else
+W=""
+p156_refuse() {
+  echo >&2
+  echo "[ABORT] $1" >&2
+  echo "[ABORT] اجرای تست متوقف شد؛ هیچ مسیر یا فایلی حذف نشده است. مقدار P156_WORK را به یک پوشهٔ کار ایمن تصحیح کنید (مثلاً مسیری تازه زیر /tmp)." >&2
+  exit 2
+}
+realpath_py() { python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$1"; }
+
+if [ -n "${P156_WORK:-}" ]; then
+  case "$P156_WORK" in
+    *[[:space:]]*) p156_refuse "P156_WORK contains whitespace — unsafe for this harness; refusing ('$P156_WORK')." ;;
+  esac
+  [ -n "${P156_WORK//\/}" ] || p156_refuse "P156_WORK is empty or only slashes — refusing ('$P156_WORK')."
+  CAND="$(realpath_py "$P156_WORK")"
+  for B in "/" "/tmp" "/var" "/var/tmp" "/usr" "/etc" "/home" "/root" "/boot" \
+           "/dev" "/proc" "/sys" "/run" "/opt" "/srv" "/bin" "/sbin" "/lib" \
+           "/lib64" "/mnt" "/media" "$HOME"; do
+    [ "$CAND" = "$B" ] && p156_refuse "P156_WORK resolves to the protected path '$CAND' — never allowed as a deletable work dir."
+  done
+  PKG_REAL="$(realpath_py "$PKG")"
+  case "$CAND" in "$PKG_REAL"|"$PKG_REAL"/*) p156_refuse "P156_WORK '$CAND' is inside the package/project tree — refused." ;; esac
+  A="$PKG_REAL"
+  while [ "$A" != "/" ]; do
+    [ "$CAND" = "$A" ] && p156_refuse "P156_WORK '$CAND' is a parent of the project tree — refused."
+    A="$(dirname "$A")"
+  done
+  if [ -e "$CAND" ] && [ ! -d "$CAND" ]; then
+    p156_refuse "P156_WORK '$CAND' exists and is not a directory — refusing."
+  fi
+  if [ -d "$CAND" ]; then
+    if [ -f "$CAND/.p156-workdir" ] && head -c 10 "$CAND/.p156-workdir" 2>/dev/null | grep -q '^owner_pid='; then
+      rm -rf "$CAND"            # proven ours: marked by an earlier run of this same suite
+    elif [ -z "$(ls -A "$CAND" 2>/dev/null)" ]; then
+      :                          # provably empty → safe to own from now on
+    else
+      p156_refuse "P156_WORK '$CAND' already exists and is NOT empty (and carries no .p156-workdir ownership marker) — this suite refuses to risk foreign data. Pick a fresh path or move it aside yourself."
+    fi
+  fi
+  mkdir -p "$CAND" 2>/dev/null || p156_refuse "cannot create P156_WORK '$CAND' — refusing (nothing was deleted)."
+  W="$CAND"
+else
+  W="$(mktemp -d "${TMPDIR:-/tmp}/medpad-p156.XXXXXXXX")" || p156_refuse "mktemp -d failed — refusing."
+fi
+printf 'owner_pid=%s started=%s\n' "$$" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$W/.p156-workdir" 2>/dev/null \
+  || p156_refuse "cannot write the ownership marker into '$W' — refusing (nothing was deleted)."
+
+cleanup() {
+  # stops the panel and the mock; deletes ONLY the marker-owned work dir
+  [ -n "${W:-}" ] || return 0
+  (cd "$W/inst" 2>/dev/null && node server-manager.mjs stop --quiet > /dev/null 2>&1) || true
+  [ -n "${MOCK_PID:-}" ] && kill "$MOCK_PID" 2>/dev/null
+  if [ -f "$W/.p156-workdir" ]; then rm -rf "$W"; fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM HUP
+
 [ -d "$PKG/app" ] || { echo "package tree not found: $PKG"; exit 1; }
-echo "== PKG: $PKG =="; echo "== WORKDIR: $W =="
+echo "== PKG: $PKG =="; echo "== WORKDIR: $W (owned by this run; removed on exit) =="
 
 PANEL_PORT=3371; RT_PORT=3374; BASE="http://127.0.0.1:$PANEL_PORT"
 MOCK_PORT=8447
@@ -68,12 +139,6 @@ HOLOO_PASS='HolooPass123!'
 DB="$W/inst/panel/db/custom.db"
 MOCK_STATE="$W/holoo-state.json"
 MOCK_LOG="$W/holoo-requests.log"
-
-cleanup() {
-  (cd $W/inst 2>/dev/null && node server-manager.mjs stop --quiet > /dev/null 2>&1) || true
-  [ -n "${MOCK_PID:-}" ] && kill "$MOCK_PID" 2>/dev/null
-}
-trap cleanup EXIT
 
 # ── the fixture: 5 customers / 2 products / 4 invoices / per-Sarfasl
 #    payments. LastChange = the SYNTHETIC change-date the mock filters by
