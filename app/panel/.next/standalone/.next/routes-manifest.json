@@ -220,6 +220,12 @@
       "namedRegex": "^/api/admin/holoo/products(?:/)?$"
     },
     {
+      "page": "/api/admin/holoo/reset-sync-state",
+      "regex": "^/api/admin/holoo/reset\\-sync\\-state(?:/)?$",
+      "routeKeys": {},
+      "namedRegex": "^/api/admin/holoo/reset\\-sync\\-state(?:/)?$"
+    },
+    {
       "page": "/api/admin/holoo/settings",
       "regex": "^/api/admin/holoo/settings(?:/)?$",
       "routeKeys": {},

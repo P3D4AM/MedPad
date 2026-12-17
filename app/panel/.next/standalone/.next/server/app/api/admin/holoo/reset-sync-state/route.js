@@ -1,0 +1,12 @@
+var R=require("../../../../../chunks/[turbopack]_runtime.js")("server/app/api/admin/holoo/reset-sync-state/route.js")
+R.c("server/chunks/[root-of-the-server]__0vd63ty3ahwhh._.js")
+R.c("server/chunks/src_lib_1qh6e67rtl1cr._.js")
+R.c("server/chunks/[root-of-the-server]__0v3n36cech4i9._.js")
+R.c("server/chunks/_11p28k3pf0bj6._.js")
+R.c("server/chunks/src_lib_holoo-config_ts_1egu8t31qrh_q._.js")
+R.c("server/chunks/[root-of-the-server]__1v1-l-83czzsr._.js")
+R.c("server/chunks/src_lib_holoo-sync_ts_0go6ppwg-j73j._.js")
+R.c("server/chunks/src_lib_iran-cities_ts_1oooijdptramy._.js")
+R.c("server/chunks/1oeh_server_app_api_admin_holoo_reset-sync-state_route_actions_05rm09_hjgz81.js")
+R.m(98114)
+module.exports=R.m(98114).exports

@@ -174,7 +174,7 @@ set -euo pipefail
 REPO_ROOT="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 WORK="${2:-$REPO_ROOT/panel-build}"
 BASE_REF="bd9c80b:medpad-full-1.9/inst-stage/panel-src"
-CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity phase15-4-holoo-zero-sync phase15-5-holoo-invoice-payment"
+CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity phase15-4-holoo-zero-sync phase15-5-holoo-invoice-payment phase15-6-incremental-sync"
 
 # RESUME mode (sandbox convenience): with MEDPAD_BUILD_RESUME=1 an existing
 # $WORK/src with node_modules (from an interrupted run — e.g. a sandbox that
@@ -205,7 +205,7 @@ fi
 if [ "$RESUME" = "1" ]; then
   say "2/9 RESUME — patch chain already applied (verified by the marker below)"
 else
-  say "2/9 applying 29-patch chain"
+  say "2/9 applying 30-patch chain"
   cd "$WORK/src"
   for p in $CHAIN; do
     patchfile="$REPO_ROOT/patches/panel-src-$p.patch"
@@ -360,8 +360,13 @@ grep -q "نام فیلدهای رکورد پاسخ" "$WORK/src/src/lib/holoo-syn
   || die "phase15.4 missing: the response field-name evidence"
 # (the phase15.4 probe-echo marker moved: the GetCustPay probe now sends
 #  the documented Sarfasl code — see the 15.5 markers below)
-grep -q "MEDPAD_HOLOO_INVOICE_PROBE_TIMEOUT_MS" "$WORK/src/src/app/api/admin/holoo/test/route.ts" \
+# (the invoice-diagnostic-timeout marker moved with Phase 15.6's battery
+#  rewrite: the route still USES invoiceProbeTimeoutMs() on both invoice
+#  probes — the env knob's name lives in holoo.ts where the knob is read)
+grep -q "invoiceProbeTimeoutMs" "$WORK/src/src/app/api/admin/holoo/test/route.ts" \
   || die "phase15.4 missing: the invoice diagnostic timeout in the test route"
+grep -q "MEDPAD_HOLOO_INVOICE_PROBE_TIMEOUT_MS" "$WORK/src/src/lib/holoo.ts" \
+  || die "phase15.4 missing: the invoice diagnostic timeout knob in the client"
 # phase 15.5 (Task 79 — the documented invoice/payment read contracts)
 grep -q "invoiceWindows" "$WORK/src/src/lib/holoo-sync.ts" \
   || die "phase15.5 missing: the invoice window generator"
@@ -377,6 +382,39 @@ grep -q "ERP_CUSTOMER_PHASE155_DDL" "$WORK/src/src/instrumentation.ts" \
   || die "phase15.5 missing: the ErpCustomer type-flag ALTERs"
 grep -q "isPurchaser" "$WORK/src/prisma/schema.prisma" \
   || die "phase15.5 missing: the counterparty flags in the schema"
+# phase 15.6 (Task 80 / Phase 15.6, Dec 2026 — the INCREMENTAL sync
+# architecture + the Phase-15.5 audit fixes)
+grep -q "HolooSyncState" "$WORK/src/prisma/schema.prisma" \
+  || die "phase15.6 missing: the durable checkpoint table in the schema"
+grep -q "HOLOO_SYNC_STATE_DDL" "$WORK/src/src/instrumentation.ts" \
+  || die "phase15.6 missing: the HolooSyncState boot DDL"
+grep -q "saveHolooSyncCheckpoint" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.6 missing: the checkpoint advance write"
+grep -q "markHolooSyncAttempt" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.6 missing: the attempt-without-advance write"
+grep -q "incrementalWindow" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.6 missing: the windowed incremental read"
+grep -q "fullReconcileDue" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.6 missing: the periodic full-reconciliation gate"
+[ -f "$WORK/src/src/app/api/admin/holoo/reset-sync-state/route.ts" ] \
+  || die "patch chain did not produce the reset-sync-state route"
+grep -q "incrementalEnabled" "$WORK/src/src/lib/holoo-config.ts" \
+  || die "phase15.6 missing: the incremental settings"
+grep -q "overlapDays" "$WORK/src/src/lib/holoo-config.ts" \
+  || die "phase15.6 missing: the overlap setting"
+grep -q "reconcileDays" "$WORK/src/src/lib/holoo-config.ts" \
+  || die "phase15.6 missing: the reconcile setting"
+grep -q "strategy?: 'full' | 'window'" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.6 missing: the per-run strategy disclosure"
+grep -q "bedBesSample" "$WORK/src/src/app/api/admin/holoo/test/route.ts" \
+  || die "phase15.6 missing: the same-customer Bed/Bes sample (audit 2.3)"
+grep -q "window-fallback" "$WORK/src/src/app/api/admin/holoo/test/route.ts" \
+  && die "phase15.6 VIOLATION: sync-only strategy leaked into the test route"
+grep -q "هیچ‌یک از " "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.6 missing: the no-Sarfasl error diagnostic (audit 2.2)"
+grep -q "STRATEGY_FA" "$WORK/src/src/components/panel/HolooTab.tsx" \
+  || die "phase15.6 missing: the Persian strategy labels in the tab"
+
 cd "$WORK/src"
 
 # ── 3. npm install ──────────────────────────────────────────────────────────

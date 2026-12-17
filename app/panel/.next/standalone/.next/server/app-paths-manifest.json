@@ -3,6 +3,7 @@
   "/_not-found/page": "app/_not-found/page.js",
   "/api/admin/events/route": "app/api/admin/events/route.js",
   "/api/admin/holoo/products/route": "app/api/admin/holoo/products/route.js",
+  "/api/admin/holoo/reset-sync-state/route": "app/api/admin/holoo/reset-sync-state/route.js",
   "/api/admin/holoo/settings/route": "app/api/admin/holoo/settings/route.js",
   "/api/admin/holoo/status/route": "app/api/admin/holoo/status/route.js",
   "/api/admin/holoo/sync/route": "app/api/admin/holoo/sync/route.js",

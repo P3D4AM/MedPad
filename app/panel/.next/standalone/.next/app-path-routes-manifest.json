@@ -3,6 +3,7 @@
   "/_not-found/page": "/_not-found",
   "/api/admin/events/route": "/api/admin/events",
   "/api/admin/holoo/products/route": "/api/admin/holoo/products",
+  "/api/admin/holoo/reset-sync-state/route": "/api/admin/holoo/reset-sync-state",
   "/api/admin/holoo/settings/route": "/api/admin/holoo/settings",
   "/api/admin/holoo/status/route": "/api/admin/holoo/status",
   "/api/admin/holoo/sync/route": "/api/admin/holoo/sync",

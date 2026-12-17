@@ -167,8 +167,8 @@ chk "Z2 the evidence is in the run errors too" \
   "py \"import json;d=json.load(open('$W/z_status.json'))['sync']['lastRun'];exit(0 if any('کلید یکتای ErpCode نداشت' in e for e in d['errors']) else 1)\""
 chk "Z2 ErpCustomer rows = 0 (nothing stored despite 200 + wrapper + records)" \
   "py \"import sqlite3;c=sqlite3.connect('$DB');exit(0 if c.execute('SELECT COUNT(*) FROM ErpCustomer').fetchone()[0]==0 else 1)\""
-chk "Z2 payments section: 0 targets (success-without-work — NOT counted useful)" \
-  "py \"import json;s=json.load(open('$W/z_status.json'))['sync']['lastRun']['sections']['payments'];exit(0 if s['status']=='success' and s['customers']==0 else 1)\""
+chk "Z2 payments section: 0 targets — Phase 15.6 honest 'not_run' (a manual run with ZERO stored customers is NEVER 'success'; the pre-15.6 'success-without-work' was the audit's false-success finding)" \
+  "py \"import json;s=json.load(open('$W/z_status.json'))['sync']['lastRun']['sections']['payments'];exit(0 if s['status']=='not_run' and s['customers']==0 else 1)\""
 chk "Z2 products section = error (timeout — the owner's live Product behavior)" \
   "py \"import json;s=json.load(open('$W/z_status.json'))['sync']['lastRun']['sections']['products'];exit(0 if s['status']=='error' else 1)\""
 chk "Z2 invoices section = error (404 → fallback → timeout — the live polarity)" \

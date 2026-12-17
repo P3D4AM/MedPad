@@ -309,13 +309,54 @@ const server = http.createServer((req, res) => {
       await sleep(slowFor('Customer'))
       const m = (state.modes && state.modes.Customer) || 'real'
       if (m === 'fail') return json(500, { error: 'simulated Customer outage (MOCK)' })
-      return serve('Customer', 'Customer', state.customers)
+      // Phase 15.6 — the DOCUMENTED change-date filters (PDF §Customer:
+      // date.from/date.to = بازهٔ تاریخ تغییر اشخاص). The mock filters by a
+      // SYNTHETIC fixture field `LastChange` (the real service's change
+      // date is server-side; the fixture field stands in for it — the
+      // mock is explicitly synthetic). A mode of 'ignoredates' returns
+      // the FULL list regardless of the filters (models a service that
+      // ignores them — the panel's received counters make that visible).
+      if (m === 'ignoredates') return serve('Customer', 'Customer', state.customers)
+      let list = Array.isArray(state.customers) ? state.customers : []
+      const dateFrom = url.searchParams.get('date.from')
+      const dateTo = url.searchParams.get('date.to')
+      if (dateFrom || dateTo) {
+        const from = dateDayMs(dateFrom || '0000-01-01')
+        const toDay = dateTo ? dateDayMs(dateTo) : null
+        const to = toDay !== null ? toDay + 86_400_000 - 1 : null // inclusive end
+        list = list.filter((r) => {
+          const d = dateDayMs(r && (r.LastChange ?? r.Date))
+          if (d === null) return false
+          if (from !== null && d < from) return false
+          if (to !== null && d > to) return false
+          return true
+        })
+      }
+      return serve('Customer', 'Customer', list)
     }
     if (req.method === 'GET' && path.endsWith('/Product')) {
       await sleep(slowFor('Product'))
       const m = (state.modes && state.modes.Product) || 'real'
       if (m === 'fail') return json(500, { error: 'simulated Product outage (MOCK)' })
-      return serve('Product', 'product', state.products)
+      // Phase 15.6 — the DOCUMENTED change-date filters (PDF §Product),
+      // same synthetic LastChange fixture field + 'ignoredates' mode.
+      if (m === 'ignoredates') return serve('Product', 'product', state.products)
+      let list = Array.isArray(state.products) ? state.products : []
+      const dateFrom = url.searchParams.get('date.from')
+      const dateTo = url.searchParams.get('date.to')
+      if (dateFrom || dateTo) {
+        const from = dateDayMs(dateFrom || '0000-01-01')
+        const toDay = dateTo ? dateDayMs(dateTo) : null
+        const to = toDay !== null ? toDay + 86_400_000 - 1 : null
+        list = list.filter((r) => {
+          const d = dateDayMs(r && (r.LastChange ?? r.Date))
+          if (d === null) return false
+          if (from !== null && d < from) return false
+          if (to !== null && d > to) return false
+          return true
+        })
+      }
+      return serve('Product', 'product', list)
     }
     if (req.method === 'GET' && path.endsWith('/Invoice')) {
       await sleep(slowFor('Invoice'))

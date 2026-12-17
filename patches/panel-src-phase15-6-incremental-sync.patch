@@ -1,0 +1,1925 @@
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -750,6 +750,24 @@
+   @@index([startedAt])
+ }
+ 
++/// ── Phase 15.6 (Task 80) — DURABLE per-source incremental-sync state.
++/// ONE row per sync source ('customers' | 'products' | 'invoices' |
++/// 'payments'): `checkpoint` is the source's JSON state (window edges +
++/// last full-reconciliation timestamps), lastSuccessAt advances ONLY after
++/// that source's batch completed and committed, lastAttemptAt records every
++/// try. Survives restarts and upgrades; boot migrations NEVER touch it
++/// (reset is an explicit authorized admin action —
++/// POST /api/admin/holoo/reset-sync-state). A failed source leaves its row
++/// untouched — the checkpoint never advances past a failed or incomplete
++/// batch.
++model HolooSyncState {
++  source        String    @id
++  checkpoint    String?
++  lastSuccessAt DateTime?
++  lastAttemptAt DateTime?
++  updatedAt     DateTime  @updatedAt
++}
++
+ // ── Phase 5 (geo / فاز پنج) — the structured geography tree ─────────────
+ //
+ // ONE self-referencing table for the whole استان←شهر←محدوده←محله←خیابان
+--- a/src/app/api/admin/holoo/settings/route.ts
++++ b/src/app/api/admin/holoo/settings/route.ts
+@@ -37,7 +37,7 @@
+     await writeAudit({
+       action: 'holoo.settings.update',
+       targetType: 'holoo',
+-      detail: `تنظیمات هلو ذخیره شد (baseUrl=${cfg.baseUrl ? 'تنظیم‌شده' : 'خالی'}، dbname=${cfg.dbname || '—'}، interval=${cfg.syncIntervalMin}دق، enabled=${cfg.enabled ? 'روشن' : 'خاموش'}${passwordChanged ? '، رمز تغییر کرد' : ''})`,
++      detail: `تنظیمات هلو ذخیره شد (baseUrl=${cfg.baseUrl ? 'تنظیم‌شده' : 'خالی'}، dbname=${cfg.dbname || '—'}، interval=${cfg.syncIntervalMin}دق، enabled=${cfg.enabled ? 'روشن' : 'خاموش'}، افزایشی=${cfg.incrementalEnabled ? 'روشن' : 'خاموش'} (همپوشانی ${cfg.overlapDays} روز، آشتی‌سازی ${cfg.reconcileDays} روز)${passwordChanged ? '، رمز تغییر کرد' : ''})`,
+     })
+     return NextResponse.json({ ok: true, settings: sanitizeHolooConfig(cfg) })
+   } catch (e) {
+--- a/src/app/api/admin/holoo/sync/route.ts
++++ b/src/app/api/admin/holoo/sync/route.ts
+@@ -12,8 +12,14 @@
+  * The run itself is fire-and-forget: this answers {started:true} and the
+  * panel (and the audit test) follow progress via /api/admin/holoo/status
+  * — a long initial sync must never hold an HTTP request open.
++ *
++ * Phase 15.6 (Task 80) — POST ?kind=incremental triggers the SAME
++ * incremental path the scheduler uses (checkpointed windows, changed-only
++ * payments). It exists so the owner (and the audit suite) can exercise the
++ * incremental code path deterministically — without waiting for the
++ * scheduler tick. Default (no query) stays the full manual run.
+  */
+-export async function POST() {
++export async function POST(req: Request) {
+   if (!(await isAdmin())) {
+     return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
+   }
+@@ -24,6 +30,7 @@
+       { status: 400 },
+     )
+   }
++  const wantIncremental = new URL(req.url).searchParams.get('kind') === 'incremental'
+   // ── Phase 14 (Task 72): this check sits AFTER every await and is ATOMIC
+   // with the fire-and-forget below — there is NO await between the check
+   // and the call, and runHolooSync claims the guard SYNCHRONOUSLY at its
+@@ -33,12 +40,12 @@
+     return NextResponse.json({ ok: false, error: 'یک اجرای سینک هم‌اکنون در جریان است — وضعیت را از همین صفحه دنبال کنید' }, { status: 409 })
+   }
+   // fire-and-forget: the promise resolves into the HolooSyncLog row
+-  void runHolooSync('manual').catch(() => {})
++  void runHolooSync(wantIncremental ? 'incremental' : 'manual').catch(() => {})
+   // audited only when a run really fired (never blocks nor fails the start)
+   void writeAudit({
+-    action: 'holoo.sync.manual',
++    action: wantIncremental ? 'holoo.sync.incremental' : 'holoo.sync.manual',
+     targetType: 'holoo',
+-    detail: 'سینک دستی هلو آغاز شد',
++    detail: wantIncremental ? 'سینک افزایشی هلو آغاز شد' : 'سینک دستی هلو آغاز شد',
+   }).catch(() => {})
+-  return NextResponse.json({ ok: true, started: true })
++  return NextResponse.json({ ok: true, started: true, kind: wantIncremental ? 'incremental' : 'manual' })
+ }
+--- a/src/app/api/admin/holoo/test/route.ts
++++ b/src/app/api/admin/holoo/test/route.ts
+@@ -2,7 +2,7 @@
+ import { isAdmin } from '@/lib/auth'
+ import { writeAudit } from '@/lib/audit'
+ import { getHolooConfig, isConfigured, clearHolooToken } from '@/lib/holoo-config'
+-import { HolooClient, fStr, holooSafeError, invoiceProbeTimeoutMs, probeTimeoutMs, type HolooEndpointProbe } from '@/lib/holoo'
++import { HolooClient, HolooError, fStr, holooSafeError, invoiceProbeTimeoutMs, probeTimeoutMs, type HolooEndpointProbe } from '@/lib/holoo'
+ import { KARDEX_DEFAULT_COUNT, statementTimeoutMs } from '@/lib/holoo-kardex-service'
+ 
+ /**
+@@ -24,6 +24,24 @@
+  *    never a hardcoded sample code) and count = 1600 (the owner's verified
+  *    working value, the KARDEX_DEFAULT_COUNT constant) — and the Login
+  *    budget is the proven script's own 30 s.
++ *    PHASE 15.6 (audit fixes 2.1 + 2.3):
++ *    (a) Customer is fetched EXACTLY ONCE — the same single response
++ *        feeds BOTH the Customer diagnostic probe AND the Bed/Bes Sarfasl
++ *        sample harvest (the pre-15.6 battery fired a full second Customer
++ *        request just to populate a test result);
++ *    (b) the probes run SEQUENTIALLY (controlled execution — one request
++ *        in flight at a time), never as a concurrent burst that could
++ *        overload the Holoo service; each probe keeps its INDEPENDENT
++ *        error report;
++ *    (c) the Bed/Bes Sarfasl probes prefer ONE REAL CUSTOMER that carries
++ *        BOTH BedSarfasl and BesSarfasl (a controlled same-customer
++ *        comparison — the pre-15.6 code could take Bed from one customer
++ *        and Bes from ANOTHER, which is not a controlled comparison).
++ *        The sample customer's identity + both account codes are echoed in
++ *        `bedBesSample`. When NO customer carries both values, the two
++ *        probes still fire (evidence is evidence) but the response
++ *        explicitly reports `sameCustomer:false` — two unrelated customers
++ *        are NOT presented as a controlled comparison.
+  * 3. answers honestly: ok=false + the classified error when anything fails.
+  *
+  * NEVER returns or logs credentials/tokens. No write endpoint is touched.
+@@ -56,30 +74,92 @@
+     })
+     return NextResponse.json({ ok: false, error: holooSafeError(e), login: { ok: false }, endpoints: [] })
+   }
+-  // ── Phase 15.5 — the sample codes come from the DOCUMENTED contract:
+-  // GetCustPay takes `code` = کد سرفصل, and the counterparty's Sarfasl
+-  // codes arrive in the /Customer response itself. The battery therefore
+-  // probes BOTH sides (Bed = the debit account — the normal customer
+-  // relationship; Bes = the credit account) — the owner's P2 experiment,
+-  // one click: whichever side returns a real `report` row set settles the
+-  // Bed/Bes question on the real service. Values are harvested from the
+-  // LIVE customer rows (first row carrying each); NEVER hardcoded.
+-  let sampleBedSarfasl: string | undefined
+-  let sampleBesSarfasl: string | undefined
++
++  // ── Phase 15.6 (audit 2.1) — the ONE Customer fetch ─────────────────
++  // The battery's Customer diagnostic AND the Sarfasl sample harvest both
++  // read THIS single response (probe budget — the same short timeout the
++  // old probe used). A second full Customer request is never sent.
++  const probeCustomerClient = new HolooClient(cfg, { timeoutMs: probeTimeoutMs() })
++  const custStartedAt = Date.now()
++  let custItems: Record<string, unknown>[] = []
++  let pCustomer: HolooEndpointProbe
+   try {
+-    const cust = await client.get('Customer')
+-    for (const rec of cust.items) {
+-      if (!sampleBedSarfasl) {
+-        sampleBedSarfasl = fStr(rec, ['BedSarfasl', 'bedSarfasl']) ?? undefined
+-      }
+-      if (!sampleBesSarfasl) {
+-        sampleBesSarfasl = fStr(rec, ['BesSarfasl', 'besSarfasl']) ?? undefined
+-      }
+-      if (sampleBedSarfasl && sampleBesSarfasl) break
++    const cust = await probeCustomerClient.get('Customer')
++    custItems = cust.items
++    pCustomer = {
++      path: 'Customer',
++      ok: true,
++      status: 200,
++      elapsedMs: Date.now() - custStartedAt,
++      timeoutMs: probeTimeoutMs(),
++      shape: cust.extraction.shape,
++      kind: cust.extraction.kind,
++      wrapper: cust.extraction.wrapper,
++      count: cust.extraction.count,
++      firstRecordKeys: cust.extraction.firstRecordKeys,
++      pagination: cust.extraction.pagination,
++    }
++  } catch (e) {
++    const he = e instanceof HolooError ? e : null
++    pCustomer = {
++      path: 'Customer',
++      ok: false,
++      status: he?.status ?? 0,
++      elapsedMs: Date.now() - custStartedAt,
++      timeoutMs: probeTimeoutMs(),
++      shape: '-',
++      errorKind: he?.kind ?? 'unknown',
++      error: holooSafeError(e),
++    }
++  }
++
++  // ── Phase 15.6 (audit 2.3) — same-customer Bed/Bes selection ─────────
++  // Prefer ONE real customer carrying BOTH BedSarfasl and BesSarfasl (a
++  // controlled comparison on one counterparty); only when no such record
++  // exists fall back to the first Bed and the first Bes — which may belong
++  // to DIFFERENT customers (reported as such — never as a controlled pair).
++  let bedBesSample: {
++    sameCustomer: boolean
++    customerName: string | null
++    customerCode: string | null
++    bedSarfasl: string
++    besSarfasl: string
++    note: string
++  } | null = null
++  let sameCustomer: { name: string | null; code: string | null; bed: string; bes: string } | null = null
++  let firstBed: { name: string | null; code: string | null; bed: string } | null = null
++  let firstBes: { name: string | null; code: string | null; bes: string } | null = null
++  for (const rec of custItems) {
++    const bed = fStr(rec, ['BedSarfasl', 'bedSarfasl'])?.trim() || null
++    const bes = fStr(rec, ['BesSarfasl', 'besSarfasl'])?.trim() || null
++    const name = fStr(rec, ['Name', 'name', 'c_Name', 'C_Name']) ?? null
++    const code = fStr(rec, ['Code', 'code']) ?? null
++    if (!sameCustomer && bed && bes) sameCustomer = { name, code, bed, bes }
++    if (!firstBed && bed) firstBed = { name, code, bed }
++    if (!firstBes && bes) firstBes = { name, code, bes }
++  }
++  const sampleBedSarfasl = sameCustomer?.bed ?? firstBed?.bed ?? undefined
++  const sampleBesSarfasl = sameCustomer?.bes ?? firstBes?.bes ?? undefined
++  if (sameCustomer) {
++    bedBesSample = {
++      sameCustomer: true,
++      customerName: sameCustomer.name,
++      customerCode: sameCustomer.code,
++      bedSarfasl: sameCustomer.bed,
++      besSarfasl: sameCustomer.bes,
++      note: 'مقایسهٔ Bed/Bes روی یک مشتری واحد انجام می‌شود — هر دو سرفصل به همین مشتری تعلق دارد',
++    }
++  } else if (sampleBedSarfasl || sampleBesSarfasl) {
++    bedBesSample = {
++      sameCustomer: false,
++      customerName: firstBed?.name ?? firstBes?.name ?? null,
++      customerCode: firstBed?.code ?? firstBes?.code ?? null,
++      bedSarfasl: sampleBedSarfasl ?? '',
++      besSarfasl: sampleBesSarfasl ?? '',
++      note: 'هیچ رکورد مشتری هم‌زمان BedSarfasl و BesSarfasl نداشت — دو سرفصل از مشتری‌های متفاوت برداشت شد؛ مقایسهٔ کنترل‌شده روی یک مشتری واحد ممکن نبود',
+     }
+-  } catch {
+-    /* the Customer probe below reports that failure honestly */
+   }
++
+   // ── Phase 15.5 — the invoice probes are FILTERED (the discovery doc's
+   // T1-b/T1-c designs): a bounded 7-day window (T1-b: WITHOUT type — no
+   // type-code assumption is smuggled in) and the same window WITH the
+@@ -88,90 +168,78 @@
+   // live at 30 s) is deliberately NOT sent.
+   const probeWindowFrom = new Date(Date.now() - 6 * 86_400_000).toISOString().slice(0, 10)
+   const probeWindowTo = new Date().toISOString().slice(0, 10)
+-  // read-only exploration (each probe has its own short timeout + never throws).
+-  // Task 12.5: Invoice/Invoice gets its OWN separately-configurable diagnostic
+-  // timeout (MEDPAD_HOLOO_INVOICE_PROBE_TIMEOUT_MS, default 30 s ≈ the sync
+-  // budget) — the live service timed out on it at the short probe budget, and
+-  // the evidence (status/elapsed/classification) must show whether it answers
+-  // within the sync window at all. No other probe and no sync timeout changes.
+-  const [
+-    pCustomer,
+-    pProduct,
+-    pInvoice,
+-    pInvoiceWindow,
+-    pInvoiceWindowType,
+-    pPayBed,
+-    pPayBes,
+-    pSarfasl,
+-    pKardex,
+-  ] = await Promise.all([
+-    client.probe('Customer'),
+-    client.probe('Product'),
+-    // the dead Gen-1 route — kept as EVIDENCE of the live route-level 404
+-    client.probe('Invoice'),
+-    // Phase 15.5 — T1-b: the SAME 7-day window WITHOUT type (no type-code
+-    // assumption); T1-c: the window WITH the configured type read-code.
+-    client.probe(
+-      'Invoice/Invoice',
+-      { 'date.from': probeWindowFrom, 'date.to': probeWindowTo },
+-      { timeoutMs: invoiceProbeTimeoutMs() },
+-    ),
+-    client.probe(
+-      'Invoice/Invoice',
+-      { type: cfg.invoiceType, 'date.from': probeWindowFrom, 'date.to': probeWindowTo },
+-      { timeoutMs: invoiceProbeTimeoutMs() },
+-    ),
+-    // Phase 15.5 — P2 primary: GetCustPay with the REAL Sarfasl code
+-    // (documented `code` parameter ONLY — customerErpCode is gone)
+-    sampleBedSarfasl
+-      ? client.probe('Report/GetCustPay', { code: sampleBedSarfasl })
+-      : Promise.resolve<HolooEndpointProbe>({
+-          path: 'Report/GetCustPay',
+-          ok: false,
+-          status: 0,
+-          elapsedMs: 0,
+-          timeoutMs: probeTimeoutMs(),
+-          shape: '-',
+-          errorKind: 'no-sample-sarfasl',
+-          error: 'کد سرفصل (BedSarfasl) نمونه‌ای از دادهٔ Customer به‌دست نیامد — probe پرداخت در این اجرا انجام نشد',
+-        }),
+-    // Phase 15.5 — P2 alternative side: the BesSarfasl probe runs ONLY when
+-    // it differs from the Bed sample (the same account would be a duplicate
+-    // request — removed by construction)
+-    sampleBesSarfasl && sampleBesSarfasl !== sampleBedSarfasl
+-      ? client.probe('Report/GetCustPay', { code: sampleBesSarfasl })
+-      : Promise.resolve<HolooEndpointProbe>({
+-          path: 'Report/GetCustPay',
+-          ok: false,
+-          status: 0,
+-          elapsedMs: 0,
+-          timeoutMs: probeTimeoutMs(),
+-          shape: '-',
+-          errorKind: 'no-alt-sarfasl',
+-          error: 'سرفصل بستانکار متفاوتی در دادهٔ Customer یافت نشد — probe سمت Bes در این اجرا انجام نشد',
+-        }),
+-    // Phase 15.3 — the two VERIFIED statement endpoints (the golden
+-    // PowerShell battery) under the statement budget (the proven Kardex
+-    // window). No sample Sarfasl code → the Kardex probe is reported as
+-    // honestly skipped instead of firing a meaningless paramless request.
+-    client.probe('Report/GetSarfasl', undefined, { timeoutMs: statementTimeoutMs() }),
+-    (sampleBedSarfasl || sampleBesSarfasl)
+-      ? client.probe(
+-          'Report/GetKardexSarfasl',
+-          { code: sampleBedSarfasl ?? sampleBesSarfasl, count: KARDEX_DEFAULT_COUNT },
+-          { timeoutMs: statementTimeoutMs() },
+-        )
+-      : Promise.resolve<HolooEndpointProbe>({
+-          path: 'Report/GetKardexSarfasl',
+-          ok: false,
+-          status: 0,
+-          elapsedMs: 0,
+-          timeoutMs: statementTimeoutMs(),
+-          shape: '-',
+-          errorKind: 'no-sample-sarfasl',
+-          error: 'کد سرفصل نمونه‌ای از دادهٔ Customer به‌دست نیامد — probe کاردکس در این اجرا انجام نشد',
+-        }),
+-  ])
++
++  // ── Phase 15.6 (audit 2.1) — CONTROLLED sequential execution ─────────
++  // One probe in flight at a time (never a concurrent burst that could
++  // overload the Holoo service). Every probe still gets its OWN short
++  // timeout and its INDEPENDENT error report (probe() never throws).
++  const pProduct = await client.probe('Product')
++  // the dead Gen-1 route — kept as EVIDENCE of the live route-level 404
++  const pInvoice = await client.probe('Invoice')
++  // Phase 15.5 — T1-b: the SAME 7-day window WITHOUT type (no type-code
++  // assumption); T1-c: the window WITH the configured type read-code.
++  const pInvoiceWindow = await client.probe(
++    'Invoice/Invoice',
++    { 'date.from': probeWindowFrom, 'date.to': probeWindowTo },
++    { timeoutMs: invoiceProbeTimeoutMs() },
++  )
++  const pInvoiceWindowType = await client.probe(
++    'Invoice/Invoice',
++    { type: cfg.invoiceType, 'date.from': probeWindowFrom, 'date.to': probeWindowTo },
++    { timeoutMs: invoiceProbeTimeoutMs() },
++  )
++  // Phase 15.5/15.6 — P2 primary: GetCustPay with the REAL Sarfasl code
++  // (documented `code` parameter ONLY — customerErpCode is gone). With the
++  // same-customer sample both sides belong to ONE counterparty (audit 2.3).
++  const pPayBed = sampleBedSarfasl
++    ? await client.probe('Report/GetCustPay', { code: sampleBedSarfasl })
++    : ({
++        path: 'Report/GetCustPay',
++        ok: false,
++        status: 0,
++        elapsedMs: 0,
++        timeoutMs: probeTimeoutMs(),
++        shape: '-',
++        errorKind: 'no-sample-sarfasl',
++        error: 'کد سرفصل (BedSarfasl) نمونه‌ای از دادهٔ Customer به‌دست نیامد — probe پرداخت در این اجرا انجام نشد',
++      } satisfies HolooEndpointProbe)
++  // P2 alternative side: the BesSarfasl probe runs ONLY when it differs
++  // from the Bed sample (the same account would be a duplicate request —
++  // removed by construction)
++  const pPayBes = sampleBesSarfasl && sampleBesSarfasl !== sampleBedSarfasl
++    ? await client.probe('Report/GetCustPay', { code: sampleBesSarfasl })
++    : ({
++        path: 'Report/GetCustPay',
++        ok: false,
++        status: 0,
++        elapsedMs: 0,
++        timeoutMs: probeTimeoutMs(),
++        shape: '-',
++        errorKind: 'no-alt-sarfasl',
++        error: 'سرفصل بستانکار متفاوتی در دادهٔ Customer یافت نشد — probe سمت Bes در این اجرا انجام نشد',
++      } satisfies HolooEndpointProbe)
++  // Phase 15.3 — the two VERIFIED statement endpoints (the golden
++  // PowerShell battery) under the statement budget (the proven Kardex
++  // window). No sample Sarfasl code → the Kardex probe is reported as
++  // honestly skipped instead of firing a meaningless paramless request.
++  const pSarfasl = await client.probe('Report/GetSarfasl', undefined, { timeoutMs: statementTimeoutMs() })
++  const pKardex = (sampleBedSarfasl || sampleBesSarfasl)
++    ? await client.probe(
++        'Report/GetKardexSarfasl',
++        { code: sampleBedSarfasl ?? sampleBesSarfasl, count: KARDEX_DEFAULT_COUNT },
++        { timeoutMs: statementTimeoutMs() },
++      )
++    : ({
++        path: 'Report/GetKardexSarfasl',
++        ok: false,
++        status: 0,
++        elapsedMs: 0,
++        timeoutMs: statementTimeoutMs(),
++        shape: '-',
++        errorKind: 'no-sample-sarfasl',
++        error: 'کد سرفصل نمونه‌ای از دادهٔ Customer به‌دست نیامد — probe کاردکس در این اجرا انجام نشد',
++      } satisfies HolooEndpointProbe)
++
+   // Phase 15.4 — echo the QUERY parameters the parametric probes actually
+   // sent (the GetCustPay sample code + the Kardex Sarfasl `code`/`count`),
+   // so the owner can cross-check them against the PowerShell reference run
+@@ -215,6 +283,11 @@
+     ok: true,
+     login: { ok: true },
+     endpoints: probes,
++    // ── Phase 15.6 (audit 2.3) — the Bed/Bes sample evidence: WHO the
++    // sample customer is (identity is not sensitive — it is accounting
++    // data the admin already sees) and BOTH account codes under test.
++    // null = no Sarfasl-bearing customer existed at all.
++    bedBesSample,
+     probeTimeouts: { default: probeTimeoutMs(), invoice: invoiceProbeTimeoutMs() },
+   })
+ }
+--- a/src/components/panel/HolooTab.tsx
++++ b/src/components/panel/HolooTab.tsx
+@@ -35,6 +35,12 @@
+   invoiceLookbackDays: number
+   /** Phase 15.5 — the invoice `type` read code (default '2' = فروش) */
+   invoiceType: string
++  /** Phase 15.6 — incremental sync master switch */
++  incrementalEnabled: boolean
++  /** Phase 15.6 — overlap days at each window edge */
++  overlapDays: number
++  /** Phase 15.6 — periodic full-reconciliation interval (days; 0=off) */
++  reconcileDays: number
+   hasPassword: boolean
+   configured: boolean
+   isHttp: boolean
+@@ -44,6 +50,8 @@
+ interface SectionView {
+   status: 'success' | 'partial' | 'error' | 'not_run'
+   note?: string
++  /** Phase 15.6 — the retrieval strategy of this run */
++  strategy?: 'full' | 'window' | 'window-fallback' | 'full-lookback' | 'incremental-windows' | 'full-accounts' | 'changed-accounts'
+   startedAt: string
+   finishedAt: string | null
+   fetchMs: number | null
+@@ -104,8 +112,23 @@
+   sections: Record<string, SectionView> | null
+ }
+ 
++interface SourceStateView {
++  source: 'customers' | 'products' | 'invoices' | 'payments'
++  lastSuccessAt: string | null
++  lastAttemptAt: string | null
++  checkpoint: {
++    v: 1
++    windowTo?: string
++    lastFullAt?: string
++    lastWindowAt?: string
++    lastReceived?: number
++  } | null
++}
++
+ interface SyncState {
+   running: boolean
++  /** Phase 15.6 — durable per-source incremental state (checkpoints) */
++  sources: SourceStateView[]
+   lastRun: SyncLogView | null
+   lastSuccess: {
+     startedAt: string
+@@ -177,6 +200,16 @@
+   running: { label: 'در جریان', variant: 'secondary' },
+   error: { label: 'خطا', variant: 'destructive' },
+ }
++/** Phase 15.6 — human labels for the retrieval strategy. */
++const STRATEGY_FA: Record<string, string> = {
++  full: 'دریافت کامل',
++  window: 'پنجرهٔ افزایشی',
++  'window-fallback': 'پنجره ← کامل (پشتیبان)',
++  'full-lookback': 'بازه‌های کامل تاریخ',
++  'incremental-windows': 'بازه‌های افزایشی',
++  'full-accounts': 'همهٔ حساب‌ها',
++  'changed-accounts': 'حساب‌های تغییرکرده',
++}
+ /** Phase 14 — per-source labels. */
+ const SECTION_FA: Record<string, string> = {
+   customers: 'مشتریان',
+@@ -223,12 +256,23 @@
+     invoiceWindowDays: 30,
+     invoiceLookbackDays: 365,
+     invoiceType: '2',
++    incrementalEnabled: true,
++    overlapDays: 2,
++    reconcileDays: 7,
+     enabled: false,
+   })
+   const [saving, setSaving] = useState(false)
+   const [testing, setTesting] = useState(false)
+   const [syncing, setSyncing] = useState(false)
+   const [probes, setProbes] = useState<EndpointProbe[] | null>(null)
++  const [bedBesSample, setBedBesSample] = useState<{
++    sameCustomer: boolean
++    customerName: string | null
++    customerCode: string | null
++    bedSarfasl: string
++    besSarfasl: string
++    note: string
++  } | null>(null)
+   const [testError, setTestError] = useState<string | null>(null)
+   const [products, setProducts] = useState<ProductRow[] | null>(null)
+   const [productQuery, setProductQuery] = useState('')
+@@ -254,6 +298,9 @@
+                 invoiceWindowDays: j.settings.invoiceWindowDays ?? 30,
+                 invoiceLookbackDays: j.settings.invoiceLookbackDays ?? 365,
+                 invoiceType: j.settings.invoiceType ?? '2',
++                incrementalEnabled: j.settings.incrementalEnabled ?? true,
++                overlapDays: j.settings.overlapDays ?? 2,
++                reconcileDays: j.settings.reconcileDays ?? 7,
+                 enabled: j.settings.enabled,
+               }
+             : f,
+@@ -284,6 +331,9 @@
+         invoiceWindowDays: form.invoiceWindowDays,
+         invoiceLookbackDays: form.invoiceLookbackDays,
+         invoiceType: form.invoiceType,
++        incrementalEnabled: form.incrementalEnabled,
++        overlapDays: form.overlapDays,
++        reconcileDays: form.reconcileDays,
+       }
+       if (form.password) body.password = form.password
+       const r = await fetch('/api/admin/holoo/settings', {
+@@ -306,6 +356,7 @@
+   const test = async () => {
+     setTesting(true)
+     setProbes(null)
++    setBedBesSample(null)
+     setTestError(null)
+     try {
+       const r = await fetch('/api/admin/holoo/test', { method: 'POST' })
+@@ -316,6 +367,7 @@
+         return
+       }
+       setProbes(j.endpoints || [])
++      setBedBesSample(j.bedBesSample ?? null)
+       toast({ title: 'اتصال به هلو برقرار شد', description: 'نتیجهٔ کاوش Endpointها را ببینید' })
+     } catch (e) {
+       setTestError(e instanceof Error ? e.message : String(e))
+@@ -324,22 +376,58 @@
+     }
+   }
+ 
+-  const runSync = async () => {
++  const runSync = async (incremental = false) => {
+     setSyncing(true)
+     try {
+-      const r = await fetch('/api/admin/holoo/sync', { method: 'POST' })
++      const r = await fetch(`/api/admin/holoo/sync${incremental ? '?kind=incremental' : ''}`, { method: 'POST' })
+       const j = await r.json()
+       if (!r.ok || !j.ok) {
+         toast({ title: 'شروع سینک ممکن نشد', description: j.error || '', variant: 'destructive' })
+         return
+       }
+-      toast({ title: 'سینک دستی آغاز شد', description: 'پیشرفت را از همین صفحه دنبال کنید' })
++      toast({
++        title: incremental ? 'سینک افزایشی آغاز شد' : 'سینک دستی آغاز شد',
++        description: incremental
++          ? 'اجرای افزایشی همان مسیر زمان‌بند است (پنجره‌های ایستگاه‌دار)'
++          : 'اجرای کامل — پیشرفت را از همین صفحه دنبال کنید',
++      })
+       setTimeout(() => void loadStatus(), 1000)
+     } finally {
+       setSyncing(false)
+     }
+   }
+ 
++  /** Phase 15.6 — the AUTHORIZED checkpoint reset (admin-confirmed):
++   *  deletes the durable incremental state ONLY (no business data); the
++   *  next run of each reset source is a FULL fetch again. */
++  const [resetting, setResetting] = useState(false)
++  const resetCheckpoints = async (source?: 'customers' | 'products' | 'invoices' | 'payments') => {
++    if (!window.confirm(
++      source
++        ? `ایستگاه افزایشی منبع «${SECTION_FA[source]}» بازنشانی شود؟ اجرای بعدی همان منبع را کامل دریافت می‌کند (دادهٔ ذخیره‌شده دست نمی‌خورد).`
++        : 'ایستگاه‌های افزایشی همهٔ منابع بازنشانی شوند؟ اجرای بعدی همه‌چیز را کامل دریافت می‌کند (دادهٔ ذخیره‌شده دست نمی‌خورد).',
++    )) return
++    setResetting(true)
++    try {
++      const r = await fetch('/api/admin/holoo/reset-sync-state', {
++        method: 'POST',
++        headers: { 'Content-Type': 'application/json' },
++        body: JSON.stringify(source ? { source } : {}),
++      })
++      const j = await r.json()
++      if (!r.ok || !j.ok) {
++        toast({ title: 'بازنشانی ایستگاه ممکن نشد', description: j.error || '', variant: 'destructive' })
++        return
++      }
++      toast({ title: 'ایستگاه‌های افزایشی بازنشانی شد', description: j.note || '' })
++      await loadStatus()
++    } catch (e) {
++      toast({ title: 'بازنشانی ایستگاه ممکن نشد', description: e instanceof Error ? e.message : String(e), variant: 'destructive' })
++    } finally {
++      setResetting(false)
++    }
++  }
++
+   const loadProducts = async () => {
+     if (products !== null) {
+       setProducts(null)
+@@ -482,6 +570,53 @@
+               فاکتورها همیشه در بازه‌های متوالی {faNum(form.invoiceWindowDays)}-روزه از {faNum(form.invoiceLookbackDays)} روز اخیر با کد
+               نوع {form.invoiceType} خوانده می‌شوند (پیش‌فرض ۲ = فروش) — درخواست بدون فیلتر ارسال نمی‌شود.
+             </p>
++            {/* ── Phase 15.6 — the incremental sync knobs. The overlap
++                re-covers N days at every window edge (dedup makes it
++                safe); the reconcile interval forces a periodic FULL pass
++                per source — the safety net while the change-date filters
++                are not live-verified. */}
++            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
++              <div className="space-y-1.5">
++                <Label htmlFor="holoo-overlap">روزهای همپوشانی پنجره‌ها (۰ تا ۳۰)</Label>
++                <Input
++                  id="holoo-overlap"
++                  type="number"
++                  min={0}
++                  max={30}
++                  value={form.overlapDays}
++                  onChange={(e) => setForm((f) => ({ ...f, overlapDays: Number(e.target.value) }))}
++                />
++              </div>
++              <div className="space-y-1.5">
++                <Label htmlFor="holoo-reconcile">آشتی‌سازی کامل هر چند روز (۰ = غیرفعال)</Label>
++                <Input
++                  id="holoo-reconcile"
++                  type="number"
++                  min={0}
++                  max={90}
++                  value={form.reconcileDays}
++                  onChange={(e) => setForm((f) => ({ ...f, reconcileDays: Number(e.target.value) }))}
++                />
++              </div>
++            </div>
++            <p className="text-xs text-muted-foreground">
++              در سینک افزایشی، هر منبع فقط از «لبهٔ ایستگاه − {faNum(form.overlapDays)} روز» تا امروز را می‌خواند؛ فیلتر تاریخ تغییر مشتری/کالا
++              مستند است و هنوز روی سرویس شما تأیید زنده نشده — به همین دلیل هر {faNum(form.reconcileDays)} روز یک دریافت کامل آشتی‌سازی
++              انجام می‌شود و اگر فیلتر مؤثر نباشد، چیزی از دست نمی‌رود.
++            </p>
++            <div className="flex items-center justify-between rounded-lg border p-3">
++              <div className="space-y-0.5">
++                <Label htmlFor="holoo-incremental">سینک افزایشی (پنجره‌های ایستگاه‌دار)</Label>
++                <p className="text-xs text-muted-foreground">
++                  خاموش = هر اجرا تمام داده را کامل می‌گیرد (رفتار پیش از فاز ۱۵.۶)
++                </p>
++              </div>
++              <Switch
++                id="holoo-incremental"
++                checked={form.incrementalEnabled}
++                onCheckedChange={(v) => setForm((f) => ({ ...f, incrementalEnabled: v }))}
++              />
++            </div>
+             <div className="flex items-center justify-between rounded-lg border p-3">
+               <div className="space-y-0.5">
+                 <Label htmlFor="holoo-enabled">سینک خودکار</Label>
+@@ -497,8 +632,16 @@
+             <Button variant="outline" onClick={test} disabled={testing || !settings.configured}>
+               {testing ? <Loader2 className="ml-2 h-4 w-4 animate-spin" /> : <Plug className="ml-2 h-4 w-4" />} تست اتصال واقعی
+             </Button>
+-            <Button variant="outline" onClick={runSync} disabled={syncing || !settings.configured || sync?.running}>
+-              {sync?.running ? <Loader2 className="ml-2 h-4 w-4 animate-spin" /> : <RefreshCw className="ml-2 h-4 w-4" />} سینک دستی
++            <Button variant="outline" onClick={() => void runSync(false)} disabled={syncing || !settings.configured || sync?.running}>
++              {sync?.running ? <Loader2 className="ml-2 h-4 w-4 animate-spin" /> : <RefreshCw className="ml-2 h-4 w-4" />} سینک دستی (کامل)
++            </Button>
++            <Button
++              variant="outline"
++              onClick={() => void runSync(true)}
++              disabled={syncing || !settings.configured || sync?.running}
++              title="همان مسیر زمان‌بند — پنجره‌های ایستگاه‌دار به‌جای دریافت کامل"
++            >
++              {sync?.running ? <Loader2 className="ml-2 h-4 w-4 animate-spin" /> : <RefreshCw className="ml-2 h-4 w-4" />} سینک افزایشی
+             </Button>
+           </div>
+           {testError && (
+@@ -509,6 +652,25 @@
+           {probes && (
+             <div className="space-y-1.5">
+               <p className="text-xs font-medium text-muted-foreground">کاوش فقط-خواندنی Endpointها (وضعیت واقعی سرویس شما):</p>
++              {bedBesSample && (
++                <div
++                  className={`flex items-start gap-2 rounded-lg border p-2.5 text-xs ${
++                    bedBesSample.sameCustomer
++                      ? 'border-blue-300 bg-blue-50 text-blue-900 dark:border-blue-700 dark:bg-blue-950 dark:text-blue-200'
++                      : 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200'
++                  }`}
++                  dir="rtl"
++                >
++                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
++                  <span>
++                    <b>نمونهٔ Bed/Bes:</b> {bedBesSample.note}
++                    <span dir="ltr" className="mt-0.5 block font-mono text-[10px]">
++                      {bedBesSample.customerName ?? '—'}
++                      {bedBesSample.customerCode ? ` (Code ${bedBesSample.customerCode})` : ''} · Bed {bedBesSample.bedSarfasl || '—'} · Bes {bedBesSample.besSarfasl || '—'}
++                    </span>
++                  </span>
++                </div>
++              )}
+               <Table>
+                 <TableHeader>
+                   <TableRow>
+@@ -648,6 +810,7 @@
+                   <TableRow>
+                     <TableHead>منبع</TableHead>
+                     <TableHead>وضعیت</TableHead>
++                    <TableHead>استراتژی دریافت</TableHead>
+                     <TableHead>دریافتی</TableHead>
+                     <TableHead>معتبر</TableHead>
+                     <TableHead>تکراری</TableHead>
+@@ -693,6 +856,25 @@
+                           )}
+                         </div>
+                       </TableCell>
++                      {/* Phase 15.6 — the retrieval strategy (honest
++                          disclosure: 'دریافت کامل' re-reads everything on
++                          the network; 'پنجرهٔ افزایشی' reads only a bounded
++                          window; the payments strategies per-account). */}
++                      <TableCell className="text-xs">
++                        {s.strategy ? (
++                          <span
++                            className={
++                              s.strategy === 'full' || s.strategy === 'full-lookback' || s.strategy === 'full-accounts' || s.strategy === 'window-fallback'
++                                ? 'text-amber-700 dark:text-amber-400'
++                                : 'text-emerald-700 dark:text-emerald-400'
++                            }
++                          >
++                            {STRATEGY_FA[s.strategy] ?? s.strategy}
++                          </span>
++                        ) : (
++                          '—'
++                        )}
++                      </TableCell>
+                       <TableCell className="text-xs">{faNum(s.received)}</TableCell>
+                       <TableCell className="text-xs">{faNum(s.valid)}</TableCell>
+                       <TableCell className="text-xs">{s.duplicates > 0 ? <span className="text-amber-600 dark:text-amber-400">{faNum(s.duplicates)}</span> : faNum(0)}</TableCell>
+@@ -739,6 +921,71 @@
+             <p className="text-xs text-muted-foreground">هنوز همگام‌سازی موفقی ثبت نشده است.</p>
+           )}
+           {!sync?.lastRun && <p className="text-xs text-muted-foreground">هنوز سینکی اجرا نشده است.</p>}
++          {/* ── Phase 15.6: the durable per-source incremental state ──────
++              checkpoints, last success/attempt per source, and the
++              AUTHORIZED reset (next run = full fetch; no business data
++              touched). */}
++          <div className="space-y-1.5">
++            <div className="flex items-center justify-between gap-2">
++              <p className="text-xs font-medium text-muted-foreground">ایستگاه‌های سینک افزایشی (پایدار — از ری‌استارت/ارتقا زنده می‌ماند):</p>
++              <Button
++                variant="outline"
++                size="sm"
++                onClick={() => void resetCheckpoints()}
++                disabled={resetting || !(sync?.sources ?? []).some((x) => x.checkpoint)}
++              >
++                {resetting ? <Loader2 className="ml-2 h-4 w-4 animate-spin" /> : null}
++                بازنشانی همهٔ ایستگاه‌ها (اجرای بعدی کامل)
++              </Button>
++            </div>
++            {(sync?.sources ?? []).length > 0 ? (
++              <Table>
++                <TableHeader>
++                  <TableRow>
++                    <TableHead>منبع</TableHead>
++                    <TableHead>لبهٔ پنجره تا</TableHead>
++                    <TableHead>آخرین دریافت کامل</TableHead>
++                    <TableHead>آخرین موفقیت</TableHead>
++                    <TableHead>آخرین تلاش</TableHead>
++                    <TableHead>بازنشانی</TableHead>
++                  </TableRow>
++                </TableHeader>
++                <TableBody>
++                  {sync!.sources!.map((src) => (
++                    <TableRow key={src.source}>
++                      <TableCell className="text-xs font-medium">{SECTION_FA[src.source] ?? src.source}</TableCell>
++                      <TableCell dir="ltr" className="text-xs">
++                        {src.checkpoint?.windowTo ?? '—'}
++                      </TableCell>
++                      <TableCell className="text-xs">
++                        {src.checkpoint?.lastFullAt ? faDateTime(src.checkpoint.lastFullAt) : 'هنوز کامل دریافت نشده'}
++                      </TableCell>
++                      <TableCell className="text-xs">{src.lastSuccessAt ? faDateTime(src.lastSuccessAt) : '—'}</TableCell>
++                      <TableCell className="text-xs">{src.lastAttemptAt ? faDateTime(src.lastAttemptAt) : '—'}</TableCell>
++                      <TableCell>
++                        <Button
++                          variant="ghost"
++                          size="sm"
++                          className="h-6 px-2 text-[10px]"
++                          onClick={() => void resetCheckpoints(src.source)}
++                          disabled={resetting || !src.checkpoint}
++                        >
++                          بازنشانی
++                        </Button>
++                      </TableCell>
++                    </TableRow>
++                  ))}
++                </TableBody>
++              </Table>
++            ) : (
++              <p className="text-xs text-muted-foreground">
++                هنوز ایستگاهی ثبت نشده است — اولین اجرای هر منبع کامل دریافت می‌کند و بعد از موفقیت ایستگاه می‌سازد.
++              </p>
++            )}
++            <p className="text-xs text-muted-foreground">
++              ایستگاه فقط بعد از پردازش موفق همان منبع جلو می‌رود؛ اجرا یا منبع ناموفق ایستگاه خود را جلو نمی‌برد و هرگز روی منبع‌های دیگر اثر نمی‌گذارد.
++            </p>
++          </div>
+           {sync?.recentLogs && sync.recentLogs.length > 0 && (
+             <Table>
+               <TableHeader>
+--- a/src/instrumentation.ts
++++ b/src/instrumentation.ts
+@@ -502,6 +502,18 @@
+   'ALTER TABLE "HolooSyncLog" ADD COLUMN "heartbeatAt" DATETIME',
+   'ALTER TABLE "HolooSyncLog" ADD COLUMN "sections" TEXT',
+ ]
++// Phase 15.6 (Task 80) — the DURABLE per-source incremental-sync state
++// (layout = prisma db push output for the phase-15.6 schema; a BRAND-NEW
++// table — CREATE TABLE IF NOT EXISTS is fully idempotent and touches NO
++// existing table). Never reset by boot: an ordinary upgrade keeps every
++// checkpoint; resetting is an explicit admin action.
++const HOLOO_SYNC_STATE_DDL = `CREATE TABLE IF NOT EXISTS "HolooSyncState" (
++    "source" TEXT NOT NULL PRIMARY KEY,
++    "checkpoint" TEXT,
++    "lastSuccessAt" DATETIME,
++    "lastAttemptAt" DATETIME,
++    "updatedAt" DATETIME NOT NULL
++)`
+ // 3) One-time cleanup: a "running" row left behind by a crash/server stop
+ //    (older than 30 min) is marked error so the status view never shows a
+ //    phantom in-flight sync. Idempotent by construction (status filter).
+@@ -564,7 +576,7 @@
+   // index is created (a violating legacy row would otherwise fail the
+   // index creation loudly); both are idempotent, so every boot just
+   // re-applies them as no-ops.
+-  for (const sql of [...MIGRATIONS, AUDIT_TABLE_DDL, PLANNED_VISIT_DDL, PLANNED_VISIT_INDEX_DDL, NOTIF_EVENTKEY_DDL, NOTIF_EVENTKEY_INDEX_DDL, PANEL_NOTIFICATION_DDL, PANEL_NOTIFICATION_INDEX_DDL, ASSIGNMENT_REQUEST_DDL, ASSIGNMENT_REQUEST_PENDING_INDEX_DDL, ...CUSTOMER_CITY_DDL, CHECKIN_NOTE_VERSION_DDL, CHECKIN_NOTE_VERSION_INDEX_DDL, LOCATION_PING_DDL, LOCATION_PING_LOCALID_INDEX_DDL, LOCATION_PING_ROUTE_INDEX_DDL, TRACK_STATUS_DDL, VISIT_ONE_OPEN_RECONCILE_DDL, VISIT_ONE_OPEN_INDEX_DDL, OP_EVENT_DDL, OP_EVENT_EMP_IDX_DDL, OP_EVENT_TYPE_IDX_DDL, OP_EVENT_TIME_IDX_DDL, OP_EVENT_REQUEST_ID_INDEX_DDL, VOICE_FILE_DDL, VOICE_FILE_PATH_INDEX_DDL, VOICE_FILE_CHECKIN_INDEX_DDL, VOICE_FILE_BACKFILL_SQL, ...CUSTOMER_360_DDL, CUSTOMER_APPLOCALID_INDEX_DDL, CUSTOMER_LINK_DDL, CUSTOMER_LINK_UNIQUE_DDL, CUSTOMER_LINK_PHYSICIAN_INDEX_DDL, PURCHASE_DDL, PURCHASE_CUSTOMER_DATE_INDEX_DDL, PURCHASE_EXTERNALID_INDEX_DDL, PURCHASE_EXTERNALID_UNIQUE_DDL, PURCHASE_ITEM_DDL, PURCHASE_ITEM_INDEX_DDL, ...TRACK_STATUS_ACK_DDL, PUSH_SUBSCRIPTION_DDL, ...HOLOO_CUSTOMER_DDL, HOLOO_CUSTOMER_ERPCODE_INDEX_DDL, ERP_CUSTOMER_DDL, ...ERP_CUSTOMER_PHASE152_DDL, ...ERP_CUSTOMER_PHASE155_DDL, ERP_CUSTOMER_UNIQUE_DDL, ERP_CUSTOMER_ACTIVE_INDEX_DDL, ERP_PRODUCT_DDL, ERP_PRODUCT_UNIQUE_DDL, ERP_PAYMENT_DDL, ERP_PAYMENT_UNIQUE_DDL, ERP_PAYMENT_CUSTOMER_INDEX_DDL, HOLOO_SYNC_LOG_DDL, HOLOO_SYNC_LOG_TIME_INDEX_DDL, ...HOLOO_SYNC_LOG_PHASE14_DDL, HOLOO_SYNC_LOG_STALE_DDL, ...GEO_CUSTOMER_DDL, GEO_CUSTOMER_NH_INDEX_DDL, GEO_CUSTOMER_ST_INDEX_DDL, GEO_AREA_DDL, GEO_AREA_UNIQUE_DDL, GEO_AREA_CODE_UNIQUE_DDL, GEO_AREA_TYPE_INDEX_DDL, GEO_AREA_PARENT_INDEX_DDL]) {
++  for (const sql of [...MIGRATIONS, AUDIT_TABLE_DDL, PLANNED_VISIT_DDL, PLANNED_VISIT_INDEX_DDL, NOTIF_EVENTKEY_DDL, NOTIF_EVENTKEY_INDEX_DDL, PANEL_NOTIFICATION_DDL, PANEL_NOTIFICATION_INDEX_DDL, ASSIGNMENT_REQUEST_DDL, ASSIGNMENT_REQUEST_PENDING_INDEX_DDL, ...CUSTOMER_CITY_DDL, CHECKIN_NOTE_VERSION_DDL, CHECKIN_NOTE_VERSION_INDEX_DDL, LOCATION_PING_DDL, LOCATION_PING_LOCALID_INDEX_DDL, LOCATION_PING_ROUTE_INDEX_DDL, TRACK_STATUS_DDL, VISIT_ONE_OPEN_RECONCILE_DDL, VISIT_ONE_OPEN_INDEX_DDL, OP_EVENT_DDL, OP_EVENT_EMP_IDX_DDL, OP_EVENT_TYPE_IDX_DDL, OP_EVENT_TIME_IDX_DDL, OP_EVENT_REQUEST_ID_INDEX_DDL, VOICE_FILE_DDL, VOICE_FILE_PATH_INDEX_DDL, VOICE_FILE_CHECKIN_INDEX_DDL, VOICE_FILE_BACKFILL_SQL, ...CUSTOMER_360_DDL, CUSTOMER_APPLOCALID_INDEX_DDL, CUSTOMER_LINK_DDL, CUSTOMER_LINK_UNIQUE_DDL, CUSTOMER_LINK_PHYSICIAN_INDEX_DDL, PURCHASE_DDL, PURCHASE_CUSTOMER_DATE_INDEX_DDL, PURCHASE_EXTERNALID_INDEX_DDL, PURCHASE_EXTERNALID_UNIQUE_DDL, PURCHASE_ITEM_DDL, PURCHASE_ITEM_INDEX_DDL, ...TRACK_STATUS_ACK_DDL, PUSH_SUBSCRIPTION_DDL, ...HOLOO_CUSTOMER_DDL, HOLOO_CUSTOMER_ERPCODE_INDEX_DDL, ERP_CUSTOMER_DDL, ...ERP_CUSTOMER_PHASE152_DDL, ...ERP_CUSTOMER_PHASE155_DDL, ERP_CUSTOMER_UNIQUE_DDL, ERP_CUSTOMER_ACTIVE_INDEX_DDL, ERP_PRODUCT_DDL, ERP_PRODUCT_UNIQUE_DDL, ERP_PAYMENT_DDL, ERP_PAYMENT_UNIQUE_DDL, ERP_PAYMENT_CUSTOMER_INDEX_DDL, HOLOO_SYNC_LOG_DDL, HOLOO_SYNC_LOG_TIME_INDEX_DDL, ...HOLOO_SYNC_LOG_PHASE14_DDL, HOLOO_SYNC_STATE_DDL, HOLOO_SYNC_LOG_STALE_DDL, ...GEO_CUSTOMER_DDL, GEO_CUSTOMER_NH_INDEX_DDL, GEO_CUSTOMER_ST_INDEX_DDL, GEO_AREA_DDL, GEO_AREA_UNIQUE_DDL, GEO_AREA_CODE_UNIQUE_DDL, GEO_AREA_TYPE_INDEX_DDL, GEO_AREA_PARENT_INDEX_DDL]) {
+     try {
+       await db.$executeRawUnsafe(sql)
+       applied++
+--- a/src/lib/holoo-config.ts
++++ b/src/lib/holoo-config.ts
+@@ -58,6 +58,15 @@
+   invWindowDays: 'holoo.invoiceWindowDays',
+   invLookbackDays: 'holoo.invoiceLookbackDays',
+   invType: 'holoo.invoiceType',
++  // ── Phase 15.6 (Task 80) — incremental sync settings. The overlap
++  // re-covers N days at every window edge (clock skew / boundary
++  // conditions / delayed writes — dedup makes it safe); the reconcile
++  // interval forces a periodic FULL pass per source so a silently
++  // misbehaving change-date filter can never lose data for longer than
++  // that interval (0 = periodic reconciliation disabled — pure windows).
++  incremental: 'holoo.incremental',
++  overlapDays: 'holoo.overlapDays',
++  reconcileDays: 'holoo.reconcileDays',
+ } as const
+ 
+ export const HOLOO_INTERVAL_MIN = 1
+@@ -87,6 +96,19 @@
+ export const HOLOO_INV_TYPE_DEFAULT = '2'
+ export const HOLOO_INV_TYPE_MIN = 1
+ export const HOLOO_INV_TYPE_MAX = 6
++// ── Phase 15.6 (Task 80) — incremental sync bounds. incrementalEnabled
++// default TRUE (the phase's core architecture); the windowed reads stay
++// bounded + checkpointed and every failure path falls back safely. The
++// overlap default 2 days mirrors the discovery guidance on boundary
++// conditions; the full-reconciliation interval defaults to 7 days — the
++// honest safety net while the Customer/Product change-date filters remain
++// DOCUMENTED-but-not-live-verified (the live-test guide settles them).
++export const HOLOO_OVERLAP_MIN = 0
++export const HOLOO_OVERLAP_MAX = 30
++export const HOLOO_OVERLAP_DEFAULT = 2
++export const HOLOO_RECONCILE_MIN = 0
++export const HOLOO_RECONCILE_MAX = 90
++export const HOLOO_RECONCILE_DEFAULT = 7
+ 
+ /** Full server-side config (includes the recoverable password wire value). */
+ export interface HolooConfig {
+@@ -109,6 +131,18 @@
+    *  (kiarad read table; default '2' = فروش). Configurable because the
+    *  PDF example self-contradicts — see HOLOO_INV_TYPE_DEFAULT. */
+   invoiceType: string
++  /** Phase 15.6 — incremental sync master switch (default ON). When OFF,
++   *  every run of every source is a full fetch (the pre-15.6 behavior). */
++  incrementalEnabled: boolean
++  /** Phase 15.6 — overlap days re-covered at each window edge (0..30,
++   *  default 2) — guards clock skew and boundary conditions; dedup by the
++   *  stable external key makes the overlap safe. */
++  overlapDays: number
++  /** Phase 15.6 — periodic FULL reconciliation interval in days (0..90,
++   *  default 7; 0 = disabled). A source older than this at its last full
++   *  pass re-fetches EVERYTHING — the safety net for change-date filters
++   *  that may behave differently on the real service. */
++  reconcileDays: number
+   /** informational: the configured URL is plain HTTP (no TLS) */
+   isHttp: boolean
+ }
+@@ -123,6 +157,9 @@
+   invoiceWindowDays: number
+   invoiceLookbackDays: number
+   invoiceType: string
++  incrementalEnabled: boolean
++  overlapDays: number
++  reconcileDays: number
+   hasPassword: boolean
+   configured: boolean
+   isHttp: boolean
+@@ -210,7 +247,7 @@
+ 
+ /** Read the full config (safe defaults for missing/corrupt rows). */
+ export async function getHolooConfig(): Promise<HolooConfig> {
+-  const [enabled, baseUrl, dbname, username, intervalMin, invWindow, invLookback, invType, pw] = await Promise.all([
++  const [enabled, baseUrl, dbname, username, intervalMin, invWindow, invLookback, invType, incremental, overlapDays, reconcileDays, pw] = await Promise.all([
+     readKey(KEYS.enabled),
+     readKey(KEYS.baseUrl),
+     readKey(KEYS.dbname),
+@@ -219,6 +256,9 @@
+     readKey(KEYS.invWindowDays),
+     readKey(KEYS.invLookbackDays),
+     readKey(KEYS.invType),
++    readKey(KEYS.incremental),
++    readKey(KEYS.overlapDays),
++    readKey(KEYS.reconcileDays),
+     readPassword(),
+   ])
+   const rawInterval = Number(intervalMin)
+@@ -246,6 +286,20 @@
+       typeNum >= HOLOO_INV_TYPE_MIN && typeNum <= HOLOO_INV_TYPE_MAX
+       ? rawType
+       : HOLOO_INV_TYPE_DEFAULT
++  // Phase 15.6 — same safe-default discipline for the incremental knobs
++  const incrementalEnabled = incremental !== '0'
++  const rawOverlap = Number(overlapDays)
++  const safeOverlapDays =
++    Number.isFinite(rawOverlap) && Math.trunc(rawOverlap) === rawOverlap &&
++      rawOverlap >= HOLOO_OVERLAP_MIN && rawOverlap <= HOLOO_OVERLAP_MAX
++      ? Math.trunc(rawOverlap)
++      : HOLOO_OVERLAP_DEFAULT
++  const rawReconcile = Number(reconcileDays)
++  const safeReconcileDays =
++    Number.isFinite(rawReconcile) && Math.trunc(rawReconcile) === rawReconcile &&
++      rawReconcile >= HOLOO_RECONCILE_MIN && rawReconcile <= HOLOO_RECONCILE_MAX
++      ? Math.trunc(rawReconcile)
++      : HOLOO_RECONCILE_DEFAULT
+   const normalizedBase = baseUrl.trim().replace(/\/+$/, '')
+   return {
+     enabled: enabled === '1',
+@@ -258,6 +312,9 @@
+     invoiceWindowDays,
+     invoiceLookbackDays,
+     invoiceType,
++    incrementalEnabled,
++    overlapDays: safeOverlapDays,
++    reconcileDays: safeReconcileDays,
+     isHttp: /^http:\/\//i.test(normalizedBase),
+   }
+ }
+@@ -278,6 +335,9 @@
+     invoiceWindowDays: c.invoiceWindowDays,
+     invoiceLookbackDays: c.invoiceLookbackDays,
+     invoiceType: c.invoiceType,
++    incrementalEnabled: c.incrementalEnabled,
++    overlapDays: c.overlapDays,
++    reconcileDays: c.reconcileDays,
+     hasPassword: !!(c.passwordWire || c.passwordError),
+     configured: isConfigured(c),
+     isHttp: c.isHttp,
+@@ -299,6 +359,12 @@
+   invoiceLookbackDays?: unknown
+   /** Phase 15.5 — the invoice `type` read code. Undefined = keep current. */
+   invoiceType?: unknown
++  /** Phase 15.6 — incremental sync master switch. Undefined = keep current. */
++  incrementalEnabled?: unknown
++  /** Phase 15.6 — overlap days at each window edge. Undefined = keep current. */
++  overlapDays?: unknown
++  /** Phase 15.6 — periodic full-reconciliation interval (days). Undefined = keep current. */
++  reconcileDays?: unknown
+ }
+ 
+ /** Validate + persist a settings patch. Throws Persian errors; returns the
+@@ -372,6 +438,23 @@
+     }
+     next.invoiceType = s
+   }
++  if (patch.incrementalEnabled !== undefined) {
++    next.incrementalEnabled = patch.incrementalEnabled === true || patch.incrementalEnabled === 1 || patch.incrementalEnabled === '1' || patch.incrementalEnabled === 'true'
++  }
++  if (patch.overlapDays !== undefined) {
++    const n = typeof patch.overlapDays === 'string' ? Number(String(patch.overlapDays).trim()) : Number(patch.overlapDays)
++    if (!Number.isFinite(n) || Math.trunc(n) !== n || n < HOLOO_OVERLAP_MIN || n > HOLOO_OVERLAP_MAX) {
++      throw new Error(`روزهای همپوشانی باید عددی صحیح بین ${HOLOO_OVERLAP_MIN} و ${HOLOO_OVERLAP_MAX} باشد`)
++    }
++    next.overlapDays = n
++  }
++  if (patch.reconcileDays !== undefined) {
++    const n = typeof patch.reconcileDays === 'string' ? Number(String(patch.reconcileDays).trim()) : Number(patch.reconcileDays)
++    if (!Number.isFinite(n) || Math.trunc(n) !== n || n < HOLOO_RECONCILE_MIN || n > HOLOO_RECONCILE_MAX) {
++      throw new Error(`بازهٔ آشتی‌سازی کامل باید عددی صحیح بین ${HOLOO_RECONCILE_MIN} و ${HOLOO_RECONCILE_MAX} روز باشد (۰ = غیرفعال)`)
++    }
++    next.reconcileDays = n
++  }
+ 
+   // The stored password is written ONLY when a new password was provided:
+   //  * new password      → fresh AES-256-GCM envelope (creates the key file)
+@@ -395,6 +478,9 @@
+   await writeKey(KEYS.invWindowDays, String(next.invoiceWindowDays))
+   await writeKey(KEYS.invLookbackDays, String(next.invoiceLookbackDays))
+   await writeKey(KEYS.invType, next.invoiceType)
++  await writeKey(KEYS.incremental, next.incrementalEnabled ? '1' : '0')
++  await writeKey(KEYS.overlapDays, String(next.overlapDays))
++  await writeKey(KEYS.reconcileDays, String(next.reconcileDays))
+   if (credentialsChanged) await clearHolooToken()
+   return next
+ }
+--- a/src/lib/holoo-sync.ts
++++ b/src/lib/holoo-sync.ts
+@@ -22,17 +22,29 @@
+  * Holoo integration — the sync orchestrator + scheduler.
+  *
+  * MODE (per the phase-0 risk decision, sanctioned by the owner's
+- * instruction): PERIODIC FULL COMPARISON with contentHash. Every run pulls
+- * the complete Customer / Product lists and upserts idempotently by the
+- * stable external key (ErpCode). The API's date.from/date.to filters are
+- * NOT trusted for change detection (they may filter by document date, not
++ * instruction): PERIODIC COMPARISON with contentHash. Every run pulls
++ * the Customer / Product lists and upserts idempotently by the stable
++ * external key (ErpCode). The API's date.from/date.to filters are NOT
++ * trusted for change detection (they may filter by document date, not
+  * last-modified) — change detection stays contentHash-based.
+- * Phase 15.5 — the invoice read is nevertheless DATE-WINDOWED on the wire
++ * Phase 15.5 — the invoice read is DATE-WINDOWED on the wire
+  * (GET /Invoice/Invoice?type&date.from&date.to over consecutive windows):
+  * the windowing bounds the REQUEST (the paramless call is a full-table
+- * report that times out — live evidence), NOT the comparison; every window
+- * is still fully compared and upserted. Payments read per-Sarfasl with
+- * the documented `code` parameter (Phase 15.5).
++ * report that times out — live evidence), NOT the comparison.
++ * Phase 15.6 (Task 80) — INCREMENTAL SYNC with durable per-source
++ * checkpoints (HolooSyncState): a scheduled run whose source has a
++ * checkpoint reads only a BOUNDED WINDOW (checkpoint edge − overlap →
++ * now) instead of the whole book; manual/initial runs and the periodic
++ * full reconciliation (default every 7 days) still fetch everything. The
++ * Customer/Product change-date filters are DOCUMENTED but NOT live-verified
++ * — that is disclosed honestly in every windowed section report (strategy
++ * 'window') and bounded by the periodic full pass. NOTHING is claimed as
++ * native incremental until the live service proves its filters (the
++ * live-test guide settles it); the wire evidence per run (received counts)
++ * makes filter behavior visible. Payments read per-Sarfasl with the
++ * documented `code` parameter (Phase 15.5); a changed-accounts incremental
++ * run re-reads only the accounts whose invoices changed this run, and the
++ * periodic full reconciliation re-reads every unique Sarfasl.
+  *
+  * OWNERSHIP: only the Erp* tables (Holoo-owned accounting data) and the
+  * bridging fields (Customer.erpCode on link/create, Purchase/PurchaseItem
+@@ -41,31 +53,21 @@
+  *
+  * NO-DELETE: absence from a response is NEVER a delete. `active=false` is
+  * only recorded when the API explicitly reports an inactive/blacklist flag.
++ * (Phase 15.6: Holoo provides NO reliable deletion evidence on any
++ * endpoint in the repo's documentation — so incremental responses never
++ * delete, and full passes only deactivate with an explicit flag.)
+  *
+  * CONCURRENCY (Phase 14 / Task 72): the run guard is claimed
+  * SYNCHRONOUSLY at function entry — no `await` between the check and the
+- * claim, so two concurrent triggers can never both start a run (Node's
+- * single thread makes the check-and-set atomic). Every failure path after
+- * the claim (config read, HolooSyncLog create, the sync itself) releases
+- * the guard via `finally` — the lock can no longer leak. The panel runs as
+- * ONE Node process (Next standalone server); the realtime server never
+- * touches Holoo sync, so an in-process guard is the correct architecture —
+- * a crash mid-run is detected by the boot stale-row cleanup.
++ * claim, so two concurrent triggers can never both start a run. Every
++ * failure path after the claim releases the guard via `finally`. The
++ * single-run guard also serializes every checkpoint write — concurrent
++ * syncs can never corrupt checkpoints.
+  *
+  * SECTION ISOLATION (Phase 14 / Task 72): the four sections (customers,
+  * products, invoices, payments) each produce an INDEPENDENT report with
+- * its own status:
+- *   success — fetched and processed cleanly (a valid EMPTY list is success)
+- *   partial — fetched, but ≥1 record failed to process / per-customer
+- *             payment report failures / unextractable per-customer reports
+- *   error   — the section's data could not be fetched or extracted at all
+- *   not_run — skipped because a dependency failed (e.g. incremental
+- *             payments when the invoice section failed: the change set is
+- *             unknowable). A section that simply had no work (0 targets)
+- *             is success with a note — never `not_run`.
+- * The OVERALL run status is DERIVED from the section statuses:
+- *   all success → success · any failure + any useful work → partial ·
+- *   no useful work at all → error.
++ * its own status; a failing source never blocks the others and never
++ * advances THEIR checkpoints (Phase 15.6).
+  */
+ 
+ // ── tolerant field-name candidates (documented ASSUMPTIONs; the /test
+@@ -174,15 +176,186 @@
+ ): Array<{ from: string; to: string }> {
+   const startOfToday = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate())
+   const first = startOfToday - (lookbackDays - 1) * DAY_MS // inclusive oldest day
++  return windowsBetween(new Date(first), new Date(startOfToday), windowDays)
++}
++
++/** Phase 15.6 — consecutive bounded windows over an ARBITRARY inclusive
++ *  [fromDay, toDay] range (the same no-gap/no-overlap arithmetic the full
++ *  lookback battery uses, now also driving the INCREMENTAL invoice reads:
++ *  [checkpoint − overlap + 1 … today]). Exported for the audit suites. */
++export function windowsBetween(
++  fromDay: Date,
++  toDay: Date,
++  windowDays: number,
++): Array<{ from: string; to: string }> {
++  const from = Date.UTC(fromDay.getUTCFullYear(), fromDay.getUTCMonth(), fromDay.getUTCDate())
++  const to = Date.UTC(toDay.getUTCFullYear(), toDay.getUTCMonth(), toDay.getUTCDate())
+   const out: Array<{ from: string; to: string }> = []
+-  for (let wFrom = first; wFrom <= startOfToday; wFrom += windowDays * DAY_MS) {
+-    const wTo = Math.min(wFrom + (windowDays - 1) * DAY_MS, startOfToday)
++  if (to < from || windowDays < 1) return out
++  for (let wFrom = from; wFrom <= to; wFrom += windowDays * DAY_MS) {
++    const wTo = Math.min(wFrom + (windowDays - 1) * DAY_MS, to)
+     out.push({ from: isoDay(new Date(wFrom)), to: isoDay(new Date(wTo)) })
+-    if (wTo === startOfToday) break // clamped — the battery is complete
++    if (wTo === to) break // clamped — the battery is complete
+   }
+   return out
+ }
+ 
++// ── Phase 15.6 (Task 80) — durable per-source checkpoints ────────────
++// HolooSyncState: one row per source ('customers' | 'products' |
++// 'invoices' | 'payments'). The JSON `checkpoint` carries the source's
++// window edges + last-full timestamps. RULES (the phase's mandate):
++//   * a checkpoint advances ONLY after that source's batch was processed
++//     and committed (lastSuccessAt) — never past a failed/incomplete batch;
++//   * a failed source leaves its own row untouched and never touches the
++//     other sources' rows (per-source isolation);
++//   * boot migrations never reset anything; the reset is an explicit
++//     authorized admin action (reset-sync-state route);
++//   * writes are serialized behind the single-run guard (in-process), and
++//     each advance is a single-row upsert — safe on retry, idempotent in
++//     effect (re-running a window re-covers the overlap and dedups).
++export type HolooSourceKey = 'customers' | 'products' | 'invoices' | 'payments'
++
++/** The persisted checkpoint JSON (v1). Defensive parsing everywhere — a
++ *  corrupt/legacy value degrades to 'no checkpoint' → a full fetch, never
++ *  a crash and never a silently-missed window. */
++export interface HolooSourceCheckpoint {
++  v: 1
++  /** ISO day (YYYY-MM-DD) of the last successfully processed window's
++   *  INCLUSIVE end — the resume edge for the windowed sources. */
++  windowTo?: string
++  /** ISO timestamp of the last successful FULL fetch of this source. */
++  lastFullAt?: string
++  /** ISO timestamp of the last successful (possibly windowed) fetch. */
++  lastWindowAt?: string
++  /** bookkeeping: last successful pass's received count (diagnostics). */
++  lastReceived?: number
++}
++
++function parseCheckpointJson(s: string | null | undefined): HolooSourceCheckpoint | null {
++  if (!s) return null
++  try {
++    const v = JSON.parse(s) as Partial<HolooSourceCheckpoint> & { v?: unknown }
++    if (!v || typeof v !== 'object' || v.v !== 1) return null
++    const cp: HolooSourceCheckpoint = { v: 1 }
++    if (typeof v.windowTo === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.windowTo)) cp.windowTo = v.windowTo
++    if (typeof v.lastFullAt === 'string') cp.lastFullAt = v.lastFullAt
++    if (typeof v.lastWindowAt === 'string') cp.lastWindowAt = v.lastWindowAt
++    if (typeof v.lastReceived === 'number' && Number.isFinite(v.lastReceived)) cp.lastReceived = v.lastReceived
++    return cp
++  } catch {
++    return null
++  }
++}
++
++/** Read a source's checkpoint (null = none yet → full fetch). */
++export async function getHolooSyncCheckpoint(source: HolooSourceKey): Promise<HolooSourceCheckpoint | null> {
++  try {
++    const row = await db.holooSyncState.findUnique({ where: { source } })
++    return parseCheckpointJson(row?.checkpoint)
++  } catch {
++    return null // table not there yet / row unreadable → full fetch (safe)
++  }
++}
++
++/** Persist a checkpoint + stamp lastSuccessAt. Called ONLY after the
++ *  source's data batch was processed and committed. */
++async function saveHolooSyncCheckpoint(source: HolooSourceKey, cp: HolooSourceCheckpoint): Promise<void> {
++  const now = new Date()
++  try {
++    await db.holooSyncState.upsert({
++      where: { source },
++      update: { checkpoint: JSON.stringify(cp), lastSuccessAt: now, lastAttemptAt: now, updatedAt: now },
++      create: { source, checkpoint: JSON.stringify(cp), lastSuccessAt: now, lastAttemptAt: now, updatedAt: now },
++    })
++  } catch {
++    /* checkpoint persistence is best-effort DIAGNOSTIC state — a failed
++       write never fails the sync itself; the next run simply does another
++       window/full pass (correctness is never lost, only efficiency). */
++  }
++}
++
++/** Record an attempt WITHOUT advancing the window (a failed/incomplete
++ *  source leaves its checkpoint edge exactly where it was). */
++async function markHolooSyncAttempt(source: HolooSourceKey): Promise<void> {
++  const now = new Date()
++  try {
++    await db.holooSyncState.upsert({
++      where: { source },
++      update: { lastAttemptAt: now, updatedAt: now },
++      create: { source, lastAttemptAt: now, updatedAt: now },
++    })
++  } catch {
++    /* best-effort liveness evidence only */
++  }
++}
++
++/** The authorized checkpoint reset (admin route only). Returns the number
++ *  of rows removed. NEVER called by the sync itself or by boot. */
++export async function resetHolooSyncState(source?: HolooSourceKey): Promise<number> {
++  try {
++    if (source) {
++      const r = await db.holooSyncState.deleteMany({ where: { source } })
++      return r.count
++    }
++    const r = await db.holooSyncState.deleteMany({})
++    return r.count
++  } catch {
++    return 0
++  }
++}
++
++/** The per-source state as exposed to the status view (sanitized). */
++export interface HolooSourceStateView {
++  source: HolooSourceKey
++  lastSuccessAt: string | null
++  lastAttemptAt: string | null
++  checkpoint: HolooSourceCheckpoint | null
++}
++
++export async function holooSourceStates(): Promise<HolooSourceStateView[]> {
++  try {
++    const rows = await db.holooSyncState.findMany()
++    return rows.map((r) => ({
++      source: r.source as HolooSourceKey,
++      lastSuccessAt: r.lastSuccessAt ? r.lastSuccessAt.toISOString() : null,
++      lastAttemptAt: r.lastAttemptAt ? r.lastAttemptAt.toISOString() : null,
++      checkpoint: parseCheckpointJson(r.checkpoint),
++    }))
++  } catch {
++    return []
++  }
++}
++
++/** Is a periodic FULL reconciliation due for this source?
++ *  reconcileDays <= 0 disables the periodic pass (pure windows); a missing
++ *  lastFullAt (first run after the Phase 15.6 upgrade) is always due. */
++function fullReconcileDue(cp: HolooSourceCheckpoint | null, reconcileDays: number): boolean {
++  if (reconcileDays <= 0) return false
++  if (!cp?.lastFullAt) return true
++  const last = Date.parse(cp.lastFullAt)
++  if (!Number.isFinite(last)) return true
++  return Date.now() - last > reconcileDays * DAY_MS
++}
++
++/** The incremental window for a windowed source:
++ *  [windowTo − (overlap − 1) days … today] (inclusive both ends — the
++ *  overlap re-covers the edge; dedup by the stable key makes it safe).
++ *  Returns null when there is no checkpoint (a full fetch is needed). */
++function incrementalWindow(
++  cp: HolooSourceCheckpoint | null,
++  overlapDays: number,
++  today: Date,
++): { from: string; to: string } | null {
++  if (!cp?.windowTo) return null
++  const startOfToday = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate())
++  const cpDay = Date.parse(cp.windowTo)
++  if (!Number.isFinite(cpDay)) return null
++  const cpEdge = Math.min(Math.floor(cpDay / DAY_MS) * DAY_MS, startOfToday) // never in the future
++  const from = cpEdge - Math.max(0, overlapDays - 1) * DAY_MS
++  if (from > startOfToday) return null // nothing new to cover yet
++  return { from: isoDay(new Date(from)), to: isoDay(new Date(startOfToday)) }
++}
++
+ // ── Phase 15.5 (Task 79) — the Sarfasl choice for GetCustPay ─────────
+ // The documented GetCustPay parameter is `code` = کد سرفصل (official PDF:
+ // `?code=1030003`) — NEVER the customer ErpCode. The counterparty's real
+@@ -311,6 +484,10 @@
+   fetchMs: number | null
+   /** HTTP status of the fetch when available */
+   httpStatus: number | null
++  /** ── Phase 15.6 — which retrieval strategy THIS run used (honest
++   *  disclosure: a windowed read is a bounded incremental REQUEST, a full
++   *  fetch re-reads everything on the network). Persian labels in the UI. */
++  strategy?: 'full' | 'window' | 'window-fallback' | 'full-lookback' | 'incremental-windows' | 'full-accounts' | 'changed-accounts'
+   received: number | null
+   valid: number | null
+   duplicates: number
+@@ -627,16 +804,62 @@
+   // invoices → incremental payments (the change set)
+   const customersWithInvoiceChange = new Set<string>()
+ 
+-  // 1) CUSTOMERS (طرف‌حساب) — full pull, idempotent upsert by ErpCode.
++  // 1) CUSTOMERS (طرف‌حساب) — idempotent upsert by ErpCode.
+   //    Phase 14: a fetch failure here is SECTION-scoped — products,
+   //    invoices and payments still run (their customer links resolve from
+   //    the durable DB bridge, not from this response).
++  //    Phase 15.6 (Task 80) — INCREMENTAL: a scheduled run with a live
++  //    checkpoint reads ONLY [checkpoint − overlap + 1 … today] with the
++  //    DOCUMENTED change-date filters (date.from/date.to, PDF §Customer) —
++  //    ⚠ DOCUMENTED but NOT live-verified on the installed service, so the
++  //    periodic full reconciliation (reconcileDays, default 7) re-reads
++  //    everything and bounds any filter misbehavior; a window request that
++  //    FAILS falls back to a full fetch in the same run (correctness over
++  //    efficiency — the window error is never silent). Manual/initial
++  //    runs and the periodic reconciliation fetch the FULL list (the
++  //    verified paramless read).
+   {
+     const sec = sections.customers
+     const t0 = Date.now()
++    const cp = await getHolooSyncCheckpoint('customers')
++    const wantWindow =
++      kind === 'incremental' && cfg.incrementalEnabled && !fullReconcileDue(cp, cfg.reconcileDays)
++    const win = wantWindow ? incrementalWindow(cp, cfg.overlapDays, new Date()) : null
+     let customersRaw: HolooListResult | null = null
++    // narrowed copy for the later note (TS cannot infer customersRaw ≠ null
++    // ⇒ win ≠ null across the try boundary)
++    let windowEdges: { from: string; to: string } | null = null
++    if (win) {
++      windowEdges = { ...win }
++      // the DOCUMENTED change-date window read (never paramless-full in
++      // this branch; the full book is read by the fallback below or the
++      // periodic reconciliation)
++      await markHolooSyncAttempt('customers')
++      try {
++        customersRaw = await client.get('Customer', { 'date.from': win.from, 'date.to': win.to })
++      } catch {
++        /* fall through to the full fetch below — the fallback is disclosed
++           IMMEDIATELY (strategy 'window-fallback' stays even if the full
++           fetch ALSO fails: the run history must show the window was tried
++           and a fallback ran — never a silent window error) */
++        sec.strategy = 'window-fallback'
++        customersRaw = null
++      }
++    }
+     try {
+-      customersRaw = await client.get('Customer')
++      if (!customersRaw) {
++        customersRaw = await client.get('Customer')
++        if (win) {
++          // the window request failed → the FULL fallback ran INSTEAD
++          sec.strategy = 'window-fallback'
++          sec.note = 'دریافت افزایشی (پنجرهٔ تاریخ تغییر) ناموفق بود — در همان اجرا به دریافت کامل برگشتیم'
++        } else {
++          sec.strategy = 'full'
++        }
++      } else {
++        sec.strategy = 'window'
++        sec.note = `دریافت افزایشی از ${windowEdges?.from} تا ${windowEdges?.to} با فیلتر تاریخ تغییر (مستند — هنوز روی سرویس نصب‌شده تأیید زنده نشده) — آشتی‌سازی کامل هر ${cfg.reconcileDays} روز`
++      }
+       sec.fetchMs = Date.now() - t0
+       sec.httpStatus = customersRaw.status
+       sec.received = customersRaw.extraction.receivedCount
+@@ -650,7 +873,10 @@
+     } catch (e) {
+       sec.fetchMs = Date.now() - t0
+       sec.status = 'error'
+-      sec.note = 'دریافت لیست مشتریان از سرویس هلو ناموفق بود'
++      sec.note =
++        sec.strategy === 'window-fallback'
++          ? 'دریافت افزایشی (پنجرهٔ تاریخ تغییر) و سپس دریافت کاملِ پشتیبان هر دو ناموفق بودند'
++          : 'دریافت لیست مشتریان از سرویس هلو ناموفق بود'
+       const he = e instanceof HolooError ? e : null
+       sec.httpStatus = he?.status ?? null
+       addError(e)
+@@ -668,6 +894,11 @@
+     }
+     if (customersRaw) {
+       const seenKeys = new Set<string>()
++      // Phase 15.6 — unchanged records are NOT rewritten one-by-one: their
++      // lastSyncedAt touch is BATCHED into ONE updateMany per run (≤ 500
++      // keys per statement) — 2,300 unchanged rows cost ONE write instead
++      // of 2,300 (the old per-row write was the phase's 'unnecessary write').
++      const unchangedKeys: string[] = []
+       for (const rec of customersRaw.items) {
+         try {
+           const erpCode = fStr(rec, K_ERP)
+@@ -732,8 +963,9 @@
+             sec.updated++
+             if (existing.active && !reportedActive) sec.deactivated++
+           } else {
+-            // touch lastSyncedAt only (cheap, keeps the app-sync trigger honest)
+-            await db.erpCustomer.update({ where: { erpCode }, data: { lastSyncedAt: now } })
++            // Phase 15.6 — NO per-row write: collected and batch-touched
++            // below (one updateMany for the whole section run)
++            unchangedKeys.push(erpCode)
+             sec.unchanged++
+           }
+ 
+@@ -776,18 +1008,93 @@
+         )
+         if (!allSkipped && sec.recordErrors > 0) sec.status = 'partial'
+       }
++      // Phase 15.6 — the batched lastSyncedAt touch for ALL unchanged rows
++      // of this run (ONE statement per ≤500 rows; a failure is non-fatal —
++      // the data itself is already committed, only the freshness stamp is
++      // cosmetic). Never executed when the section errored.
++      if (unchangedKeys.length && sec.status !== 'error') {
++        const stamp = new Date()
++        try {
++          for (let i = 0; i < unchangedKeys.length; i += 500) {
++            await db.erpCustomer.updateMany({
++              where: { erpCode: { in: unchangedKeys.slice(i, i + 500) } },
++              data: { lastSyncedAt: stamp },
++            })
++          }
++        } catch {
++          /* cosmetic stamp only — never fails the section */
++        }
++      }
++      // Phase 15.6 — checkpoint discipline: the window edge advances ONLY
++      // on a CLEAN section (a failed/incomplete batch leaves the previous
++      // edge in place — the next run re-covers it via the overlap). A full
++      // (or fallback-full) clean pass also stamps lastFullAt (the periodic
++      // reconciliation clock); a windowed pass only moves the edge.
++      if (sec.status === 'success' && customersRaw?.extraction.kind !== 'unrecognized') {
++        const todayDay = isoDay(new Date())
++        const next: HolooSourceCheckpoint = {
++          ...cp,
++          v: 1,
++          windowTo: todayDay,
++          lastWindowAt: new Date().toISOString(),
++          lastReceived: customersRaw.extraction.receivedCount ?? 0,
++        }
++        if (sec.strategy === 'full' || sec.strategy === 'window-fallback') {
++          next.lastFullAt = new Date().toISOString()
++        }
++        await saveHolooSyncCheckpoint('customers', next)
++      } else {
++        await markHolooSyncAttempt('customers')
++      }
+     }
+     await heartbeat()
+   }
+ 
+-  // 2) PRODUCTS (کالا) — full pull, idempotent upsert by ErpCode.
++  // 2) PRODUCTS (کالا) — idempotent upsert by ErpCode.
+   //    Phase 14: section-scoped failure; never blocks the other sources.
++  //    Phase 15.6 (Task 80) — the SAME incremental discipline as the
++  //    customers section: a scheduled run with a checkpoint reads only
++  //    [checkpoint − overlap + 1 … today] with the DOCUMENTED change-date
++  //    filters (PDF §Product — note the PDF's own date.from/date.to typo;
++  //    the Comment column clarifies both bounds); the same honest fallback
++  //    + periodic full reconciliation applies.
+   {
+     const sec = sections.products
+     const t0 = Date.now()
++    const cp = await getHolooSyncCheckpoint('products')
++    const wantWindow =
++      kind === 'incremental' && cfg.incrementalEnabled && !fullReconcileDue(cp, cfg.reconcileDays)
++    const win = wantWindow ? incrementalWindow(cp, cfg.overlapDays, new Date()) : null
+     let productsRaw: HolooListResult | null = null
++    // narrowed copy for the later note (same TS-narrowing reason as the
++    // customers section)
++    let windowEdges: { from: string; to: string } | null = null
++    if (win) {
++      windowEdges = { ...win }
++      await markHolooSyncAttempt('products')
++      try {
++        productsRaw = await client.get('Product', { 'date.from': win.from, 'date.to': win.to })
++      } catch {
++        /* honest fallback to the full fetch below — disclosed immediately
++           (the strategy stays 'window-fallback' even if the full fetch ALSO
++           fails — never a silent window error) */
++        sec.strategy = 'window-fallback'
++        productsRaw = null
++      }
++    }
+     try {
+-      productsRaw = await client.get('Product')
++      if (!productsRaw) {
++        productsRaw = await client.get('Product')
++        if (win) {
++          sec.strategy = 'window-fallback'
++          sec.note = 'دریافت افزایشی کالاها (پنجرهٔ تاریخ تغییر) ناموفق بود — در همان اجرا به دریافت کامل برگشتیم'
++        } else {
++          sec.strategy = 'full'
++        }
++      } else {
++        sec.strategy = 'window'
++        sec.note = `دریافت افزایشی کالاها از ${windowEdges?.from} تا ${windowEdges?.to} با فیلتر تاریخ تغییر (مستند — هنوز روی سرویس نصب‌شده تأیید زنده نشده) — آشتی‌سازی کامل هر ${cfg.reconcileDays} روز`
++      }
+       sec.fetchMs = Date.now() - t0
+       sec.httpStatus = productsRaw.status
+       sec.received = productsRaw.extraction.receivedCount
+@@ -801,13 +1108,18 @@
+     } catch (e) {
+       sec.fetchMs = Date.now() - t0
+       sec.status = 'error'
+-      sec.note = 'دریافت لیست کالاها از سرویس هلو ناموفق بود'
++      sec.note =
++        sec.strategy === 'window-fallback'
++          ? 'دریافت افزایشی کالاها (پنجرهٔ تاریخ تغییر) و سپس دریافت کاملِ پشتیبان هر دو ناموفق بودند'
++          : 'دریافت لیست کالاها از سرویس هلو ناموفق بود'
+       const he = e instanceof HolooError ? e : null
+       sec.httpStatus = he?.status ?? null
+       addError(e)
+     }
+     if (productsRaw) {
+       const seenKeys = new Set<string>()
++      // Phase 15.6 — batched unchanged touch (same discipline as customers)
++      const unchangedKeys: string[] = []
+       for (const rec of productsRaw.items) {
+         try {
+           const erpCode = fStr(rec, P_ERP)
+@@ -841,7 +1153,8 @@
+             sec.updated++
+             if (existing.active && !reportedActive) sec.deactivated++
+           } else {
+-            await db.erpProduct.update({ where: { erpCode }, data: { lastSyncedAt: new Date() } })
++            // Phase 15.6 — batched touch below (no per-row write)
++            unchangedKeys.push(erpCode)
+             sec.unchanged++
+           }
+         } catch (e) {
+@@ -860,6 +1173,36 @@
+         )
+         if (!allSkipped && sec.recordErrors > 0) sec.status = 'partial'
+       }
++      // Phase 15.6 — batched unchanged touch (same as the customers section)
++      if (unchangedKeys.length && sec.status !== 'error') {
++        const stamp = new Date()
++        try {
++          for (let i = 0; i < unchangedKeys.length; i += 500) {
++            await db.erpProduct.updateMany({
++              where: { erpCode: { in: unchangedKeys.slice(i, i + 500) } },
++              data: { lastSyncedAt: stamp },
++            })
++          }
++        } catch {
++          /* cosmetic stamp only — never fails the section */
++        }
++      }
++      // Phase 15.6 — same checkpoint discipline as the customers section
++      if (sec.status === 'success' && productsRaw?.extraction.kind !== 'unrecognized') {
++        const next: HolooSourceCheckpoint = {
++          ...cp,
++          v: 1,
++          windowTo: isoDay(new Date()),
++          lastWindowAt: new Date().toISOString(),
++          lastReceived: productsRaw.extraction.receivedCount ?? 0,
++        }
++        if (sec.strategy === 'full' || sec.strategy === 'window-fallback') {
++          next.lastFullAt = new Date().toISOString()
++        }
++        await saveHolooSyncCheckpoint('products', next)
++      } else {
++        await markHolooSyncAttempt('products')
++      }
+     }
+     await heartbeat()
+   }
+@@ -886,12 +1229,42 @@
+   {
+     const sec = sections.invoices
+     const t0 = Date.now()
+-    const windows = invoiceWindows(new Date(), cfg.invoiceLookbackDays, cfg.invoiceWindowDays)
++    // ── Phase 15.6 (Task 80) — the checkpointed invoice battery. A
++    // scheduled run with a live checkpoint reads ONLY
++    // [windowTo − overlap + 1 … today] (consecutive bounded windows — the
++    // same no-gap/no-overlap arithmetic); the FULL lookback battery runs
++    // (a) manually, (b) when no checkpoint exists, (c) when the periodic
++    // full reconciliation (reconcileDays, default 7) is due — the honest
++    // limitation: invoice DATE filters ≠ modification dates, so a
++    // corrected/modified OLD invoice outside the window is only caught by
++    // that periodic full re-scan (documented; not detectable with the
++    // documented API surface).
++    const cp = await getHolooSyncCheckpoint('invoices')
++    const wantWindowed =
++      kind === 'incremental' && cfg.incrementalEnabled && !fullReconcileDue(cp, cfg.reconcileDays)
++    const incWin = wantWindowed ? incrementalWindow(cp, cfg.overlapDays, new Date()) : null
++    let windows: Array<{ from: string; to: string }>
++    if (incWin) {
++      sec.strategy = 'incremental-windows'
++      await markHolooSyncAttempt('invoices')
++      windows = windowsBetween(
++        new Date(incWin.from + 'T00:00:00Z'),
++        new Date(incWin.to + 'T00:00:00Z'),
++        cfg.invoiceWindowDays,
++      )
++    } else {
++      sec.strategy = 'full-lookback'
++      windows = invoiceWindows(new Date(), cfg.invoiceLookbackDays, cfg.invoiceWindowDays)
++    }
++    const isIncrementalBattery = !!incWin
+     const windowsReport: HolooInvoiceWindowReport[] = []
+     // one shared key set across ALL windows: an invoice surfacing in two
+     // windows (an edge-date overlap on the service side) is ONE upsert —
+     // counted once as duplicate, never stored twice
+     const seenKeys = new Set<string>()
++    // Phase 15.6 — unchanged Purchase rows are NOT rewritten one-by-one:
++    // the syncedAt touch is BATCHED after the loop (one updateMany per run)
++    const unchangedPurchaseIds: string[] = []
+     let anyWindowOk = false
+     let failedWindows = 0
+     let firstRecordKeys: string[] = []
+@@ -943,7 +1316,9 @@
+             existing.invoiceNo === (invoiceNo ?? null) &&
+             existing.discount === discount
+           ) {
+-            await db.purchase.update({ where: { id: existing.id }, data: { syncedAt: new Date() } })
++            // Phase 15.6 — NO per-row write: collected and batch-touched
++            // after the loop (one updateMany for the whole run)
++            unchangedPurchaseIds.push(existing.id)
+             sec.unchanged++
+             continue
+           }
+@@ -1080,6 +1455,41 @@
+         sec.note = sec.note ?? `${windowsTotal} بازهٔ متوالی ${windowsReport[0]?.from}..${windowsReport[windowsTotal - 1]?.to} با type=${cfg.invoiceType} دریافت شد`
+       }
+     }
++    // Phase 15.6 — batched syncedAt touch for ALL unchanged Purchase rows
++    // of this run (never executed when the section errored)
++    if (unchangedPurchaseIds.length && sec.status !== 'error') {
++      const stamp = new Date()
++      try {
++        for (let i = 0; i < unchangedPurchaseIds.length; i += 500) {
++          await db.purchase.updateMany({
++            where: { id: { in: unchangedPurchaseIds.slice(i, i + 500) } },
++            data: { syncedAt: stamp },
++          })
++        }
++      } catch {
++        /* cosmetic stamp only — never fails the section */
++      }
++    }
++    // Phase 15.6 — checkpoint discipline: the invoice window edge advances
++    // ONLY on a CLEAN battery (all windows fetched; a partial battery
++    // keeps the PREVIOUS edge — the retry re-covers the overlap and the
++    // per-run seenKeys make re-processing idempotent). A full clean
++    // lookback also stamps lastFullAt (the periodic reconciliation clock).
++    if (sec.status === 'success' && windowsTotal > 0) {
++      const next: HolooSourceCheckpoint = {
++        ...cp,
++        v: 1,
++        windowTo: windowsReport[windowsTotal - 1]?.to ?? isoDay(new Date()),
++        lastWindowAt: new Date().toISOString(),
++        lastReceived: sec.received ?? 0,
++      }
++      if (!isIncrementalBattery) {
++        next.lastFullAt = new Date().toISOString()
++      }
++      await saveHolooSyncCheckpoint('invoices', next)
++    } else {
++      await markHolooSyncAttempt('invoices')
++    }
+     await heartbeat()
+   }
+ 
+@@ -1103,6 +1513,16 @@
+   //    Incremental: only customers whose invoices changed in THIS run —
+   //    when the INVOICE SECTION FAILED the change set is unknowable, so
+   //    this section is honestly `not_run` (never a fake success).
++  //    ── Phase 15.6 (Task 80): (a) the audit fix — a payments section with
++  //    customers in the DB but ZERO usable Sarfasl accounts is NEVER a
++  //    success (an explicit ERROR with the Persian diagnostic; 'no
++  //    customers at all' is an honest not_run — five distinct states are
++  //    distinguished below); (b) incremental discipline — a scheduled run
++  //    re-reads ONLY the accounts whose invoices changed this run, plus a
++  //    periodic FULL re-read of every unique Sarfasl (reconcileDays,
++  //    default 7) so payment activity without a new invoice is re-checked
++  //    periodically (GetCustPay has NO documented date filter — the
++  //    request is per-account, disclosed as such).
+   {
+     const sec = sections.payments
+     if (kind === 'incremental' && sections.invoices.status === 'error') {
+@@ -1113,6 +1533,11 @@
+     }
+     const t0 = Date.now()
+     let capped = false
++    const payCp = await getHolooSyncCheckpoint('payments')
++    const fullPass =
++      kind !== 'incremental' ||
++      !cfg.incrementalEnabled ||
++      fullReconcileDue(payCp, cfg.reconcileDays)
+     // target rows (Sarfasl codes + type flags come from the customers
+     // mirror — captured at customer-sync time; no extra /Customer pass)
+     let rows: Array<{
+@@ -1122,7 +1547,9 @@
+       isPurchaser: boolean | null
+       isSeller: boolean | null
+     }>
+-    if (kind === 'incremental') {
++    if (!fullPass) {
++      sec.strategy = 'changed-accounts'
++      await markHolooSyncAttempt('payments')
+       const changed = [...customersWithInvoiceChange]
+       rows = changed.length
+         ? await db.erpCustomer.findMany({
+@@ -1132,6 +1559,8 @@
+         : []
+       if (rows.length === 0) sec.note = 'در این اجرای افزایشی فاکتور تغییری نکرد — پرداختی برای همگام‌سازی نبود'
+     } else {
++      sec.strategy = 'full-accounts'
++      await markHolooSyncAttempt('payments')
+       const [all, totalCustomers] = await Promise.all([
+         db.erpCustomer.findMany({
+           select: { erpCode: true, bedSarfasl: true, besSarfasl: true, isPurchaser: true, isSeller: true },
+@@ -1174,8 +1603,48 @@
+     if ((sec.noSarfasl ?? 0) > 0) {
+       sec.note = sec.note ?? `${sec.noSarfasl} مشتری بدون کد سرفصل (BedSarfasl/BesSarfasl) قابل گزارش نبود — برای آن‌ها درخواستی ارسال نشد`
+     }
++    // ── Phase 15.6 — the audit-fix state matrix (five DISTINCT states,
++    //  never a blanket 'success' for a no-request section):
++    //   1. NO customers at all in the mirror          → not_run (honest —
++    //      nothing was even selectable)
++    //   2. customers exist, NONE with usable Sarfasl  → ERROR (the
++    //      pre-15.6 code reported this as success — banned)
++    //   3. valid Sarfasl accounts, reports retrieved   → success/partial
++    //      per the fetch results (below)
++    //   4. SOME Sarfasl requests fail                  → partial (below)
++    //   5. unrecognized/empty-object responses         → per-target
++    //      unrecognized counting (below)
++    if (rows.length === 0) {
++      // distinguish 'no customers in the mirror' from 'no CHANGED
++      // customers in an incremental run' (the latter keeps the documented
++      // 0-target success — there was legitimately nothing to do)
++      const totalMirror = await db.erpCustomer.count()
++      if (totalMirror === 0) {
++        sec.status = 'not_run'
++        sec.note = 'هیچ طرف‌حسابی از هلو در آینهٔ داخلی ذخیره نشده است — گزارش پرداختی قابل درخواست نبود'
++        sec.finishedAt = new Date().toISOString()
++        await markHolooSyncAttempt('payments')
++        await heartbeat()
++        return
++      }
++      // 0 targets in an incremental run → the note (already set above)
++      // explains it; fall through to the zero-request verdict below which
++      // keeps the honest 0-target success
++    } else if (uniqueSarfasls.length === 0) {
++      // customers exist but NONE has a usable Sarfasl — NEVER success
++      sec.status = 'error'
++      sec.note = `هیچ‌یک از ${rows.length} مشتری هلو کد سرفصل قابل استفاده (BedSarfasl/BesSarfasl) نداشت — هیچ گزارش پرداختی قابل درخواست نبود و همگام‌سازی پرداخت انجام نشد`
++      addError(sec.note)
++      sec.finishedAt = new Date().toISOString()
++      await markHolooSyncAttempt('payments')
++      await heartbeat()
++      return
++    }
+     let unrecognizedPay = 0 // unextractable per-Sarfasl reports (Task 12.1)
+     let processed = 0
++    // Phase 15.6 — batched unchanged touch for ErpPayment rows (the
++    // per-row lastSyncedAt write is replaced by ONE updateMany per run)
++    const unchangedPaymentIds: string[] = []
+     for (const sarfasl of uniqueSarfasls) {
+       try {
+         // the DOCUMENTED request: ONLY `code` = the Sarfasl account code.
+@@ -1226,12 +1695,17 @@
+               await db.erpPayment.update({ where: { id: existing.id }, data })
+               sec.updated++
+             } else {
+-              await db.erpPayment.update({ where: { id: existing.id }, data: { lastSyncedAt: new Date() } })
++              // Phase 15.6 — batched touch below (no per-row write)
++              unchangedPaymentIds.push(existing.id)
+               sec.unchanged++
+             }
+           }
+-          // refresh the customer's balance from the report (authoritative)
+-          if (latestMandeh !== null) {
++          // refresh the customer's balance from the report — ONLY on a
++          // successfully extracted report (Phase 15.6: an unrecognized or
++          // failed response NEVER overwrites a previously verified balance;
++          // pay.items is empty for unrecognized bodies so latestMandeh stays
++          // null and the guard below is structural)
++          if (pay.extraction.kind !== 'unrecognized' && latestMandeh !== null) {
+             await db.erpCustomer.update({
+               where: { erpCode },
+               data: { mandeh: latestMandeh, lastSyncedAt: new Date() },
+@@ -1252,6 +1726,21 @@
+     if (unrecognizedPay > 0) {
+       addError(`پاسخ ${unrecognizedPay} گزارش GetCustPay ساختار شناسایی‌شده نداشت — پرداخت/مانده آن حساب‌ها این بار استخراج نشد`)
+     }
++    // Phase 15.6 — batched lastSyncedAt touch for ALL unchanged ErpPayment
++    // rows of this run (one updateMany per ≤500 rows; cosmetic stamp only)
++    if (unchangedPaymentIds.length && sec.status !== 'error') {
++      const stamp = new Date()
++      try {
++        for (let i = 0; i < unchangedPaymentIds.length; i += 500) {
++          await db.erpPayment.updateMany({
++            where: { id: { in: unchangedPaymentIds.slice(i, i + 500) } },
++            data: { lastSyncedAt: stamp },
++          })
++        }
++      } catch {
++        /* cosmetic stamp only — never fails the section */
++      }
++    }
+     // Phase 14/15.5 — payments section status: EVERY requested report
+     // failing means the section did NOTHING useful (error); SOME failing =
+     // partial. Customers without a Sarfasl never became requests — they are
+@@ -1264,6 +1753,21 @@
+       sec.status = failedFetches > 0 ? 'partial' : 'success'
+     }
+     if (capped) sec.note = sec.note ?? `سقف ${PAYMENT_MAX_CUSTOMERS} مشتری`
++    // Phase 15.6 — checkpoint: ONLY a CLEAN FULL reconciliation advances
++    // lastFullAt (a partial/incomplete pass retries the full read next
++    // time — never past a failed batch; a changed-accounts pass has no
++    // checkpoint semantics to advance: the change set is recomputed from
++    // the invoices of each run).
++    if (fullPass && sec.status === 'success' && uniqueSarfasls.length > 0) {
++      await saveHolooSyncCheckpoint('payments', {
++        v: 1,
++        ...payCp,
++        lastFullAt: new Date().toISOString(),
++        lastReceived: sec.received ?? 0,
++      })
++    } else if (fullPass) {
++      await markHolooSyncAttempt('payments')
++    }
+     await heartbeat()
+   }
+ }
+@@ -1365,6 +1869,9 @@
+ 
+ export interface HolooSyncStatusView {
+   running: boolean
++  /** ── Phase 15.6 — the durable per-source incremental state (checkpoints,
++   *  last success/attempt timestamps) straight from HolooSyncState. */
++  sources: HolooSourceStateView[]
+   lastRun: {
+     id: string
+     kind: string
+@@ -1465,6 +1972,13 @@
+           ? r.status
+           : 'error') as HolooSectionView['status'],
+         note: typeof r.note === 'string' ? r.note : undefined,
++        // Phase 15.6 — the retrieval strategy of this run (defensive:
++        // older rows simply lack it)
++        strategy:
++          typeof r.strategy === 'string' &&
++          ['full', 'window', 'window-fallback', 'full-lookback', 'incremental-windows', 'full-accounts', 'changed-accounts'].includes(r.strategy)
++            ? (r.strategy as HolooSectionView['strategy'])
++            : undefined,
+         startedAt: typeof r.startedAt === 'string' ? r.startedAt : '',
+         finishedAt: typeof r.finishedAt === 'string' ? r.finishedAt : null,
+         fetchMs: typeof r.fetchMs === 'number' ? r.fetchMs : null,
+@@ -1513,7 +2027,7 @@
+ }
+ 
+ export async function holooSyncState(cfg: HolooConfig): Promise<HolooSyncStatusView> {
+-  const [lastRow, recent, lastSuccessRow, erpCustomers, erpProducts, erpPayments, holooPurchases, linkedCustomers] = await Promise.all([
++  const [lastRow, recent, lastSuccessRow, erpCustomers, erpProducts, erpPayments, holooPurchases, linkedCustomers, sources] = await Promise.all([
+     db.holooSyncLog.findFirst({ orderBy: { startedAt: 'desc' } }),
+     db.holooSyncLog.findMany({ orderBy: { startedAt: 'desc' }, take: 10 }),
+     db.holooSyncLog.findFirst({ where: { status: 'success' }, orderBy: { startedAt: 'desc' } }),
+@@ -1522,6 +2036,7 @@
+     db.erpPayment.count(),
+     db.purchase.count({ where: { source: 'holoo' } }),
+     db.customer.count({ where: { NOT: { erpCode: null } } }),
++    holooSourceStates(),
+   ])
+   let nextRunInSec: number | null = null
+   if (cfg.enabled && isConfigured(cfg) && !isSyncRunning() && lastRow) {
+@@ -1551,6 +2066,7 @@
+   }
+   return {
+     running: isSyncRunning(),
++    sources,
+     lastRun: lastRow ? view(lastRow) : null,
+     lastSuccess: lastSuccessRow
+       ? {
+--- /dev/null
++++ b/src/app/api/admin/holoo/reset-sync-state/route.ts
+@@ -0,0 +1,65 @@
++import { NextResponse } from 'next/server'
++import { isAdmin } from '@/lib/auth'
++import { writeAudit } from '@/lib/audit'
++import { resetHolooSyncState, type HolooSourceKey } from '@/lib/holoo-sync'
++
++/**
++ * Phase 15.6 (Task 80) — the AUTHORIZED per-source checkpoint reset
++ * (POST /api/admin/holoo/reset-sync-state).
++ *
++ * Body (JSON, optional): { "source": "customers" | "products" |
++ * "invoices" | "payments" } — omit for ALL sources.
++ *
++ * Effect: the durable incremental-sync state rows (HolooSyncState) are
++ * DELETED. The NEXT synchronization run of a reset source performs a FULL
++ * fetch again (manual runs always were full; a scheduled run re-reads the
++ * whole book once and re-stamps its checkpoint). NO business data
++ * (ErpCustomer/ErpProduct/ErpPayment/Purchase) is touched — this is a
++ * metadata-only reset; the no-delete policy keeps every stored record.
++ *
++ * This route is the ONLY code path that ever resets checkpoints — the
++ * sync engine and the boot migrations NEVER do (upgrades preserve state).
++ * Every call is audited.
++ */
++const VALID_SOURCES: HolooSourceKey[] = ['customers', 'products', 'invoices', 'payments']
++
++export async function POST(req: Request) {
++  if (!(await isAdmin())) {
++    return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  }
++  let source: HolooSourceKey | undefined
++  try {
++    const body = await req.json().catch(() => ({}))
++    const raw = (body as { source?: unknown })?.source
++    if (raw !== undefined && raw !== null && raw !== '') {
++      if (typeof raw !== 'string' || !VALID_SOURCES.includes(raw as HolooSourceKey)) {
++        return NextResponse.json(
++          {
++            ok: false,
++            error: 'منبع نامعتبر است — مقادیر مجاز: customers، products، invoices، payments (یا حذف فیلد برای بازنشانی همه)',
++          },
++          { status: 400 },
++        )
++      }
++      source = raw as HolooSourceKey
++    }
++  } catch {
++    /* empty body = reset all */
++  }
++  const removed = await resetHolooSyncState(source)
++  await writeAudit({
++    action: 'holoo.syncstate.reset',
++    targetType: 'holoo',
++    detail: source
++      ? `ایستگاه افزایشی منبع ${source} بازنشانی شد (${removed} ردیف) — اجرای بعدی کامل خواهد بود`
++      : `ایستگاه‌های افزایشی همهٔ منابع بازنشانی شد (${removed} ردیف) — اجرای بعدی کامل خواهد بود`,
++  }).catch(() => {})
++  return NextResponse.json({
++    ok: true,
++    removed,
++    source: source ?? 'all',
++    note: source
++      ? `ایستگاه افزایشی ${source} بازنشانی شد — اجرای بعدی همان منبع کامل دریافت می‌کند (دادهٔ ذخیره‌شده دست نمی‌خورد)`
++      : 'ایستگاه‌های افزایشی همهٔ منابع بازنشانی شد — اجرای بعدی همه‌چیز را کامل دریافت می‌کند (دادهٔ ذخیره‌شده دست نمی‌خورد)',
++  })
++}
