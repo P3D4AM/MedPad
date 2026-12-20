@@ -106,13 +106,13 @@ Dataset آزمایشی ۲,۵۰۶ مشتری مصنوعی (تست P1؛ بدون �
 
 - Build کامل بازسازی‌پذیر از زنجیرهٔ ۳۱-پچی: **tsc CLEAN (۰ خطا)، next build موفق، ۹۴/۹۴ بررسی hardening** (شامل ۱۴ بررسی جدید: وجود route جستجو، REPLACE-chain در سرور، chunk های UI جستجو/صفحه‌بندی/انتخابگر، عدم fetch کل مشتریان در تب‌ها، وضعیت‌های جدید هلو در باندل).
 - باندل canonical در `app/panel/.next` ارتقا یافت (بدون symlink؛ ۲۰۵MB) — همان طرح انتشار قبلی.
-- بستهٔ آفلاین ZIP طبق ساختار قبلی + SHA256/SHA1 تولید و در Release بارگذاری شد (§۱۸) — جزئیات بایت/چک‌سام در Release.
+- بستهٔ آفلاین ZIP از خود تگ (git archive) با استثناهای مقرر (Android/، audit-tests/، SHA256SUMS کهنه): **۱۴۶٬۵۷۸٬۶۸۳ بایت / ۳٬۲۵۵ مدخل** — SHA-256 `83a0a92e00ddc318dfa7954ccaafad4a4058521271815e0934ccc118cd006f27` · SHA-1 `4e9f389cef29022a412d345e7c193f061450ff97` · `unzip -t` سالم · جاروی امنیتی پاک (بدون holoo.key/custom.db/.env/APK).
 
 ## ۱۸) Commit نهایی و لینک Release
 
-- Commit develop: `b1d7435` — «feat(holoo+customers): Phase 15.7 — sync reliability root fixes (first-full-pass priority, checkpoint_failed, 10-class GetCustPay diagnostics, per-Sarfasl failures) + the shared server-side customer search (AJAX debounce, 14-field normalization, 25/50/100/200 pagination, shared new-visit picker) + indexes + 2 new suites (64/64, 46/46) + docs»
-- Tag/پیش‌انتشار: **v1.9.16-dev.10** — Release: https://github.com/P3D4AM/MedPad/releases/tag/v1.9.16-dev.10
-- دارایی‌ها: بستهٔ آفلاین ZIP + SHA256SUMS + SHA1SUMS + همین گزارش + راهنماهای فاز — پس از انتشار download-back و تطبیق hash تأیید شد.
+- Commit develop: `a48a6f5` — «feat(holoo+customers): Phase 15.7 — sync reliability root fixes + the shared server-side customer search» (۱۵۳ فایل: وصلهٔ ۳۱م + باندل ترویج‌شده + دو سوئیت جدید + مستندات + رشته‌های نسخه dev.10).
+- Tag/پیش‌انتشار: **v1.9.16-dev.10** — Release id **489995042**: https://github.com/P3D4AM/MedPad/releases/tag/v1.9.16-dev.10
+- دارایی‌ها (۵): ZIP آفلاین **۱۴۶٬۵۷۸٬۶۸۳ بایت / ۳٬۲۵۵ مدخل SHA-256 `83a0a92e…f27`** · SHA256SUMS · SHA1SUMS · همین گزارش + راهنماهای فاز — **دانلود-برگشتی هر ۵ asset بایت‌به‌بایت + digest گیت‌هاب = SHA-256 محلی + `unzip -t` بی‌خطا تأیید شد**؛ ZIP بدون holoo.key/custom.db/.env/keystore.
 
 ## ۱۹) آیا main دست‌نخورده ماند؟
 
