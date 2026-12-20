@@ -1,0 +1,2278 @@
+# panel-src phase 15.7 — Holoo sync reliability fixes + the shared
+# server-side customer search (Phase 15.7, Dec 2026).
+#
+# PART A — the sync reliability fixes (the phase's core mandate):
+#  * fullReconcileDue FIXED (Task 2.1): a MISSING lastFullAt (no successful
+#    full pass EVER — first run) is now ALWAYS due, even when
+#    reconcileDays = 0; the zero only disables the PERIODIC pass AFTER a
+#    successful full pass. Pre-15.7 the order of the two checks made a
+#    fresh install with reconcileDays=0 skip its first full pass and jump
+#    straight to windowed reads over a book it had never read. lastFullAt
+#    is stamped ONLY by a genuinely-completed full pass (a failed/partial
+#    one retries next run); an incremental/window pass NEVER stamps it.
+#  * saveHolooSyncCheckpoint no longer swallows failures (Task 2.2): a
+#    failed checkpoint write is returned to the caller, the section is
+#    marked `checkpoint_failed` + demoted to ناقص (partial) + a Persian
+#    note + a run error — API-fetch success and checkpoint-save success
+#    are two INDEPENDENT, individually-visible states. Data already
+#    committed is never rolled back; the next run re-covers the window
+#    idempotently (no duplicate rows). A clean save is marked 'saved'.
+#  * GetCustPay responses are now classified into EXACTLY one of TEN
+#    states before any data decision (Task 2.3): valid_records /
+#    valid_no_records / valid_empty_list / empty_object ({}) / null_body /
+#    string_body / unknown_structure / service_error / http_error /
+#    timeout. `{}` is NEVER interpreted as a zero balance — the customer's
+#    previously-verified balance is kept until a VALID record arrives.
+#    Every request leaves the class counter; the failed/unknown ones
+#    additionally leave an 11-item structured diagnostic (sarfasl code,
+#    HTTP status, body type, top-level key NAMES (≤8), key count, received
+#    count, extracted count, body length, class, Persian reason, affected
+#    customer count — names/counts only, NEVER values, credentials or PII).
+#    Counters for successful/failed/empty/unknown requests are separate.
+#  * Per-Sarfasl failures are individually visible + retryable (Task 2.4):
+#    failedSarfasls (bounded ≤40) + per-request diagnostics; a failing
+#    Sarfasl never blocks the other Sarfasls and never corrupts their
+#    stored results. ONE request per UNIQUE shared Sarfasl (the
+#    Phase-15.5 dedup discipline — unchanged), applied to EVERY customer
+#    sharing it.
+#  * The run-status derivation now counts answered-but-unusable bodies
+#    ({} / null / string / unknown / service-error) as failures — a run
+#    where every GetCustPay answered {} is honestly ناموفق, never موفق.
+#  * UI (Task 2.5): the per-source table gains the checkpoint state
+#    column (ذخیره شد / خطای ذخیره) + the payments row shows the
+#    GetCustPay class ledger + failed-Sarfasl list + fetch-error count;
+#    «آخرین همگام‌سازی موفق» is clarified as the ALL-sources complete
+#    success (not per-source); per-source statuses/counts/timestamps were
+#    already independent since Phase 14/15.6 and stay so.
+#
+# PART B — the customers-tab performance + the shared search (new scope):
+#  * src/lib/customer-search-fields.ts — the client-safe SINGLE registry
+#    of the 14 searchable fields (name, lastName, title/specialty,
+#    managerName, phone, phone2, address+district, city, province,
+#    postalCode, Holoo code (Customer.erpCode + ErpCustomer.code), Holoo
+#    Sarfasl (bed/bes), nationalId, economicId) — every field maps to a
+#    REAL column; nothing synthetic. Plus sort keys + page sizes (25/50/
+#    100/200, default 50).
+#  * src/lib/customer-search.ts — the ONE server-side search service:
+#    symmetric normalization (ی/ي، ک/ك، ا/أ/إ/آ، ة/ه، zero-width chars,
+#    Persian/Arabic digits→ASCII) on the query AND inside SQL via an
+#    identical REPLACE() chain; phone-style queries collapse to
+#    digits-only on both sides (+98 912… == ۰۹۱۲…); contains-LIKE partial
+#    matching (never equality-only); whitelist field/sort keys; every
+#    value parameter-bound (SQL-injection-safe); LIMIT/OFFSET pagination
+#    + ORDER BY fully in SQL; returns ids only (hydration via Prisma for
+#    the page's ids — no whole-table 360 enrichment, no N+1).
+#  * GET /api/customers/search — the SHARED route both consumers use:
+#    q, fields (default ALL), page, pageSize, sort, order, type/active/
+#    city/employeeId/unassigned filters, admin auth, tookMs evidence.
+#  * CustomersTab — the full-list fetch + client-side filtering REPLACED:
+#    AJAX search (300 ms debounce, AbortController stale-response guard),
+#    field-picker (default all fields; multi-select; one-click reset),
+#    server-side pagination (page numbers + prev/next + 25/50/100/200 +
+#    sort select + total/tookMs display), filters preserved across
+#    profile round-trips; the map shows the current page's points; the
+#    unassigned count comes from a server count, not a client filter.
+#  * CustomerSearchPicker — the SHARED AJAX picker for the new-visit
+#    form: same API + fields + normalization; paginated dropdown results;
+#    delivers the customer's REAL id; PlansTab's customer Select and its
+#    full /api/customers fetch are GONE (both the form picker and the
+#    customer FILTER use the shared search — identical results for an
+#    identical query, the acceptance criterion).
+#  * Indexes (Task 7): Customer name/lastName/createdAt/updatedAt/active/
+#    type + ErpCustomer code — added BOTH to the Prisma schema and the
+#    boot DDL (idempotent CREATE INDEX IF NOT EXISTS — existing DBs and
+#    the shipped template migrate at first boot). Contains-style LIKE
+#    '%…%' cannot use B-tree indexes — measured in the perf test,
+#    documented in the phase report.
+#
+# No production value changes; no new dependencies; the offline
+# architecture and all prior behaviors (incl. the Phase-15.6 incremental
+# discipline) are preserved.
+#
+diff --git a/prisma/schema.prisma b/prisma/schema.prisma
+index 20d0603..717c1aa 100644
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -150,6 +150,16 @@ model Customer {
+   // geo report group-bys (neighborhood-first — the primary report axis)
+   @@index([geoNeighborhoodId])
+   @@index([geoStreetId])
++  // ── Phase 15.7 — the customer-search surface (server-side pagination +
++  // sort + filters). Contains-LIKE cannot use B-tree indexes; these serve
++  // the ORDER BY paths (name/lastName/createdAt/updatedAt), the type/active
++  // equality filters and the Holoo-code lookups of the shared search.
++  @@index([name])
++  @@index([lastName])
++  @@index([createdAt])
++  @@index([updatedAt])
++  @@index([active])
++  @@index([type])
+ }
+ 
+ // ── Customer 360 (phase 1) — physician↔clinic MANY-TO-MANY link ──
+@@ -687,6 +697,8 @@ model ErpCustomer {
+   lastSyncedAt DateTime @updatedAt
+   createdAt    DateTime @default(now())
+ 
++  // Phase 15.7 — the shared customer-search join lookups (code)
++  @@index([code])
+   @@index([active])
+ }
+ 
+diff --git a/src/app/api/customers/search/route.ts b/src/app/api/customers/search/route.ts
+new file mode 100644
+index 0000000..78114e5
+--- /dev/null
++++ b/src/app/api/customers/search/route.ts
+@@ -0,0 +1,135 @@
++import { NextResponse, type NextRequest } from 'next/server'
++import { db } from '@/lib/db'
++import { isAdmin } from '@/lib/auth'
++import {
++  searchCustomers,
++  parseSearchFields,
++  CUSTOMER_SEARCH_PAGE_SIZES,
++} from '@/lib/customer-search'
++
++/**
++ * The SHARED customer search API (Phase 15.7, parts 4/5/6).
++ *
++ * GET /api/customers/search
++ *   ?q=            the search phrase (server-side normalized + contains)
++ *   &fields=a,b,c   restrict the search to these fields (default: ALL)
++ *   &page=1         1-based page (default 1)
++ *   &pageSize=50    25 | 50 | 100 | 200 (default 50)
++ *   &sort=name      name | lastName | createdAt | updatedAt (default createdAt)
++ *   &order=desc     asc | desc (default desc)
++ *   &type=…         the tab's existing type filter
++ *   &active=…       all | active | inactive
++ *   &city=…         exact (normalized) city
++ *   &employeeId=…   only customers assigned to this employee
++ *   &unassigned=1   only customers with no assignment
++ *
++ * Response: { ok, total, page, pageSize, pages, fields, tookMs, customers }
++ * — the SAME row shape as GET /api/customers (assignments, _count,
++ * lastVisitAt, purchase summary) so both consumers (customers tab +
++ * new-visit picker) render identically.
++ *
++ * AUTH: admin session required (the panel's standing access model);
++ * every value is parameter-bound (SQL-injection-safe) and the field/sort
++ * keys are whitelisted in the lib. The heavy 360 enrichment (visits,
++ * purchases) is computed ONLY for the returned page's ids — never for
++ * the whole table.
++ */
++export async function GET(req: NextRequest) {
++  if (!(await isAdmin())) {
++    return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  }
++  const sp = req.nextUrl.searchParams
++  const q = (sp.get('q') ?? '').slice(0, 120) // bounded — LIKE over long junk is noise
++  const fields = parseSearchFields(sp.get('fields'))
++  const page = Math.max(1, Math.floor(Number(sp.get('page') ?? '1') || 1))
++  const rawSize = Math.floor(Number(sp.get('pageSize') ?? '50') || 50)
++  const pageSize = (CUSTOMER_SEARCH_PAGE_SIZES as readonly number[]).includes(rawSize) ? rawSize : 50
++  const sort = sp.get('sort') ?? 'createdAt'
++  const order = sp.get('order') === 'asc' ? 'asc' : 'desc'
++  const active = sp.get('active') === 'active' || sp.get('active') === 'inactive' ? sp.get('active') as 'active' | 'inactive' : 'all'
++  const type = sp.get('type') ?? undefined
++  const city = sp.get('city') ?? undefined
++  const employeeId = sp.get('employeeId') ?? undefined
++  const unassigned = sp.get('unassigned') === '1'
++
++  const t0 = Date.now()
++  let out
++  try {
++    out = await searchCustomers({
++      q, fields, page, pageSize, sort, order,
++      type: type && type !== 'all' ? type : undefined,
++      active,
++      city: city && city !== 'all' ? city : undefined,
++      employeeId: employeeId || undefined,
++      unassigned,
++    })
++  } catch {
++    return NextResponse.json(
++      { ok: false, error: 'خطای دیتابیس هنگام جستجوی مشتریان' },
++      { status: 500 },
++    )
++  }
++
++  // hydrate ONLY the page's ids with the exact list-route row shape
++  let rows: Awaited<ReturnType<typeof pageHydrate>> = []
++  if (out.ids.length) {
++    rows = await pageHydrate(out.ids)
++  }
++
++  return NextResponse.json({
++    ok: true,
++    total: out.total,
++    page: out.page,
++    pageSize: out.pageSize,
++    pages: out.pages,
++    fields: out.fields,
++    normalizedQ: out.normalizedQ,
++    tookMs: Date.now() - t0,
++    customers: rows,
++  })
++}
++
++/** The shared hydration: the same include/aggregations as the classic
++ *  list route, restricted to the page's ids (no whole-table passes). */
++async function pageHydrate(ids: string[]) {
++  const found = await db.customer.findMany({
++    where: { id: { in: ids } },
++    include: {
++      assignments: { include: { employee: { select: { id: true, name: true, username: true } } } },
++      _count: { select: { checkins: true } },
++    },
++  })
++  const byId = new Map(found.map((c) => [c.id, c]))
++  // preserve the SQL ordering (the pager's order is the search order)
++  const ordered = ids.map((id) => byId.get(id)).filter((c): c is NonNullable<typeof c> => !!c)
++  if (!ordered.length) return []
++
++  // last visit per customer (only the page's rows)
++  const visits = await db.visit.groupBy({
++    by: ['customerId'],
++    where: { customerId: { in: ids } },
++    _max: { startAt: true },
++  })
++  const lastVisit = new Map(visits.map((v) => [v.customerId, v._max.startAt?.toISOString() ?? null]))
++
++  // purchase summary per customer (only the page's rows)
++  const purchases = await db.purchase.findMany({
++    where: { customerId: { in: ids } },
++    select: { customerId: true, date: true, discount: true, items: { select: { total: true } } },
++    orderBy: { date: 'desc' },
++  })
++  const lastPurchase = new Map<string, string | null>()
++  const purchaseTotals = new Map<string, number>()
++  for (const p of purchases) {
++    if (!lastPurchase.has(p.customerId)) lastPurchase.set(p.customerId, p.date.toISOString())
++    const gross = p.items.reduce((s, it) => s + (it.total || 0), 0) - (p.discount || 0)
++    purchaseTotals.set(p.customerId, (purchaseTotals.get(p.customerId) ?? 0) + gross)
++  }
++
++  return ordered.map((c) => ({
++    ...c,
++    lastVisitAt: lastVisit.get(c.id) ?? null,
++    purchaseTotal: purchaseTotals.get(c.id) ?? 0,
++    lastPurchaseAt: lastPurchase.get(c.id) ?? null,
++  }))
++}
+diff --git a/src/components/panel/CustomerSearchPicker.tsx b/src/components/panel/CustomerSearchPicker.tsx
+new file mode 100644
+index 0000000..0bada57
+--- /dev/null
++++ b/src/components/panel/CustomerSearchPicker.tsx
+@@ -0,0 +1,298 @@
++'use client'
++
++/**
++ * CustomerSearchPicker (Phase 15.7, part 6) — the SHARED AJAX customer
++ * picker for the new-visit form (and any other consumer).
++ *
++ * It uses the SAME /api/customers/search endpoint, the SAME field
++ * selection, and the SAME normalization as the customers tab — an
++ * identical query + fields yields IDENTICAL results in both places
++ * (the acceptance criterion of the phase). Results are SERVER-side
++ * paginated (25 per page inside the dropdown), debounced 300 ms, with
++ * stale-response guards (AbortController). The selected customer's REAL
++ * id is delivered to the parent — never a display string.
++ */
++import { useCallback, useEffect, useRef, useState } from 'react'
++import { Badge } from '@/components/ui/badge'
++import { Button } from '@/components/ui/button'
++import { Input } from '@/components/ui/input'
++import { Checkbox } from '@/components/ui/checkbox'
++import { Search, X } from 'lucide-react'
++import { CUSTOMER_SEARCH_FIELDS, CUSTOMER_SEARCH_FIELD_KEYS } from '@/lib/customer-search-fields'
++
++export interface PickedCustomer {
++  id: string
++  name: string
++  lastName?: string | null
++  phone?: string | null
++  city?: string | null
++  type?: string | null
++  erpCode?: string | null
++}
++
++interface PickerResult {
++  id: string
++  name: string
++  lastName?: string | null
++  phone?: string | null
++  city?: string | null
++  type?: string
++  erpCode?: string | null
++  assignments?: Array<{ employee: { name: string } }>
++}
++
++export default function CustomerSearchPicker({
++  onPick,
++  selected,
++  placeholder = 'جستجوی مشتری: نام / نام خانوادگی / موبایل / کد…',
++  extraQuery = '',
++  label,
++  compact = false,
++}: {
++  /** delivers the REAL customer id (and the row summary) on selection */
++  onPick: (c: PickedCustomer | null) => void
++  /** the currently selected customer (summary display) */
++  selected?: PickedCustomer | null
++  placeholder?: string
++  /** extra query params appended to every request (e.g. employeeId=…) */
++  extraQuery?: string
++  label?: string
++  /** compact mode = the inline filter widget (no big panel) */
++  compact?: boolean
++}) {
++  const [open, setOpen] = useState(false)
++  const [q, setQ] = useState('')
++  const [fields, setFields] = useState<string[]>([...CUSTOMER_SEARCH_FIELD_KEYS])
++  const [fieldsOpen, setFieldsOpen] = useState(false)
++  const [rows, setRows] = useState<PickerResult[]>([])
++  const [total, setTotal] = useState(0)
++  const [page, setPage] = useState(1)
++  const [pages, setPages] = useState(1)
++  const [loading, setLoading] = useState(false)
++  const [error, setError] = useState<string | null>(null)
++  const [searched, setSearched] = useState(false)
++  const abortRef = useRef<AbortController | null>(null)
++  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
++  const boxRef = useRef<HTMLDivElement | null>(null)
++
++  const doSearch = useCallback(
++    async (p: number) => {
++      abortRef.current?.abort()
++      const ac = new AbortController()
++      abortRef.current = ac
++      setLoading(true)
++      setError(null)
++      try {
++        const params = new URLSearchParams()
++        if (q.trim()) params.set('q', q.trim())
++        if (fields.length < CUSTOMER_SEARCH_FIELD_KEYS.length) params.set('fields', fields.join(','))
++        params.set('page', String(p))
++        params.set('pageSize', '25')
++        if (extraQuery) {
++          for (const [k, v] of new URLSearchParams(extraQuery)) params.set(k, v)
++        }
++        const res = await fetch('/api/customers/search?' + params.toString(), {
++          cache: 'no-store',
++          signal: ac.signal,
++        })
++        if (!res.ok) throw new Error(String(res.status))
++        const data = await res.json()
++        if (ac !== abortRef.current) return // stale — drop
++        if (data.ok) {
++          setRows(data.customers ?? [])
++          setTotal(data.total ?? 0)
++          setPages(data.pages ?? 1)
++          setSearched(true)
++        } else {
++          setError(data.error ?? 'خطا در جستجو')
++        }
++      } catch (e) {
++        if ((e as Error)?.name === 'AbortError') return
++        setError('خطا در ارتباط هنگام جستجو')
++      } finally {
++        if (ac === abortRef.current) setLoading(false)
++      }
++    },
++    [q, fields, extraQuery],
++  )
++
++  // debounced 300 ms search on q/fields change (page resets to 1)
++  useEffect(() => {
++    if (!open) return
++    if (timerRef.current) clearTimeout(timerRef.current)
++    timerRef.current = setTimeout(() => {
++      if (page !== 1) setPage(1)
++      else void doSearch(1)
++    }, 300)
++    return () => {
++      if (timerRef.current) clearTimeout(timerRef.current)
++    }
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [q, fields, open])
++
++  // page navigation + the initial open (instant)
++  useEffect(() => {
++    if (!open) return
++    void doSearch(page)
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [page, open])
++
++  // close on outside click
++  useEffect(() => {
++    if (!open) return
++    const onDoc = (e: MouseEvent) => {
++      if (boxRef.current && !boxRef.current.contains(e.target as Node)) {
++        setOpen(false)
++        setFieldsOpen(false)
++      }
++    }
++    document.addEventListener('mousedown', onDoc)
++    return () => document.removeEventListener('mousedown', onDoc)
++  }, [open])
++
++  const row = (c: PickerResult) => (
++    <button
++      key={c.id}
++      type="button"
++      className="flex w-full flex-col items-start gap-0.5 rounded p-2 text-right hover:bg-muted/60"
++      onClick={() => {
++        onPick({
++          id: c.id,
++          name: c.name,
++          lastName: c.lastName,
++          phone: c.phone,
++          city: c.city,
++          type: c.type,
++          erpCode: c.erpCode,
++        })
++        setOpen(false)
++      }}
++    >
++      <span className="text-sm font-medium">
++        {c.name}
++        {c.lastName ? ` ${c.lastName}` : ''}
++        {c.type && <span className="ml-1 text-[10px] text-muted-foreground">({c.type})</span>}
++      </span>
++      <span className="text-xs text-muted-foreground" dir="rtl">
++        {[c.phone, c.city, c.erpCode ? `کد: ${c.erpCode}` : null].filter(Boolean).join(' · ') || '—'}
++      </span>
++    </button>
++  )
++
++  return (
++    <div className="relative w-full" ref={boxRef}>
++      {label && <span className="mb-1 block text-xs font-medium">{label}</span>}
++      {!compact ? (
++        // the selected customer (or the search trigger)
++        selected ? (
++          <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/30 px-3 py-2">
++            <div className="min-w-0">
++              <p className="truncate text-sm font-medium">
++                {selected.name}
++                {selected.lastName ? ` ${selected.lastName}` : ''}
++              </p>
++              <p className="truncate text-xs text-muted-foreground">
++                {[selected.phone, selected.city, selected.erpCode ? `کد: ${selected.erpCode}` : null]
++                  .filter(Boolean)
++                  .join(' · ') || '—'}
++              </p>
++            </div>
++            <Button
++              variant="ghost"
++              size="sm"
++              className="h-7 shrink-0"
++              onClick={() => onPick(null)}
++              title="حذف انتخاب"
++            >
++              <X className="h-3.5 w-3.5" />
++            </Button>
++          </div>
++        ) : null
++      ) : null}
++      <div className={compact ? '' : selected ? 'mt-1.5' : ''}>
++        <div className="relative">
++          <Search className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
++          <Input
++            value={q}
++            onFocus={() => setOpen(true)}
++            onChange={(e) => {
++              setQ(e.target.value)
++              setOpen(true)
++            }}
++            placeholder={placeholder}
++            className="h-9 pr-8 pl-9"
++          />
++          {q && (
++            <button
++              type="button"
++              onClick={() => setQ('')}
++              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
++              aria-label="پاک کردن"
++            >
++              <X className="h-3.5 w-3.5" />
++            </button>
++          )}
++        </div>
++      </div>
++      {open && (
++        <div className="absolute right-0 z-40 mt-1 w-full min-w-72 rounded-lg border bg-popover p-1.5 shadow-lg">
++          {/* field selector — the SAME shared field list */}
++          <div className="flex items-center justify-between px-1 pb-1">
++            <button
++              type="button"
++              className="text-[10px] text-muted-foreground underline"
++              onClick={() => setFieldsOpen((v) => !v)}
++            >
++              فیلدهای جستجو: {fields.length === CUSTOMER_SEARCH_FIELD_KEYS.length ? 'همه' : fields.length.toLocaleString('fa-IR')}
++            </button>
++            {fields.length !== CUSTOMER_SEARCH_FIELD_KEYS.length && (
++              <button
++                type="button"
++                className="text-[10px] text-muted-foreground underline"
++                onClick={() => setFields([...CUSTOMER_SEARCH_FIELD_KEYS])}
++              >
++                همهٔ فیلدها
++              </button>
++            )}
++          </div>
++          {fieldsOpen && (
++            <div className="max-h-40 overflow-auto rounded border bg-background p-1">
++              {CUSTOMER_SEARCH_FIELDS.map((f) => (
++                <label key={f.key} className="flex cursor-pointer items-center gap-2 rounded px-1 py-0.5 hover:bg-muted/50">
++                  <Checkbox
++                    checked={fields.includes(f.key)}
++                    onCheckedChange={(v) =>
++                      setFields((cur) => (v ? [...cur, f.key] : cur.filter((k) => k !== f.key)))
++                    }
++                  />
++                  <span className="text-[11px]">{f.label}</span>
++                </label>
++              ))}
++            </div>
++          )}
++          <div className="max-h-64 overflow-auto">
++            {loading && <p className="p-2 text-center text-xs text-muted-foreground">در حال جستجو…</p>}
++            {error && <p className="p-2 text-center text-xs text-red-700 dark:text-red-400">{error}</p>}
++            {!loading && !error && rows.length === 0 && (
++              <p className="p-2 text-center text-xs text-muted-foreground">
++                {searched ? 'مشتری‌ای با این جستجو پیدا نشد — عبارت یا فیلدهای جستجو را تغییر دهید' : 'برای جستجوی مشتری تایپ کنید'}
++              </p>
++            )}
++            {!loading && !error && rows.map((c) => row(c))}
++          </div>
++          {pages > 1 && (
++            <div className="flex items-center justify-between border-t px-1 pt-1 text-[10px] text-muted-foreground">
++              <Button variant="ghost" size="sm" className="h-6" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
++                قبلی
++              </Button>
++              <span>صفحهٔ {page.toLocaleString('fa-IR')} از {pages.toLocaleString('fa-IR')} · {total.toLocaleString('fa-IR')} نتیجه</span>
++              <Button variant="ghost" size="sm" className="h-6" disabled={page >= pages} onClick={() => setPage((p) => p + 1)}>
++                بعدی
++              </Button>
++            </div>
++          )}
++        </div>
++      )}
++    </div>
++  )
++}
+diff --git a/src/components/panel/CustomersTab.tsx b/src/components/panel/CustomersTab.tsx
+index e9d6f92..5c8f5ce 100644
+--- a/src/components/panel/CustomersTab.tsx
++++ b/src/components/panel/CustomersTab.tsx
+@@ -1,6 +1,6 @@
+ 'use client'
+ 
+-import { useCallback, useEffect, useMemo, useState } from 'react'
++import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+ import { Button } from '@/components/ui/button'
+ import { Input } from '@/components/ui/input'
+ import { Label } from '@/components/ui/label'
+@@ -23,7 +23,8 @@ import CityPicker from './CityPicker'
+ import CustomerProfile from './CustomerProfile'
+ import type { Customer, Employee } from '@/lib/types'
+ import { faDate, faDateTime } from '@/lib/realtime'
+-import { findIranCity } from '@/lib/iran-cities'
++import { findIranCity, IRAN_CITIES } from '@/lib/iran-cities'
++import { CUSTOMER_SEARCH_FIELDS, CUSTOMER_SEARCH_FIELD_KEYS } from '@/lib/customer-search-fields'
+ 
+ /** Customer row as served by GET /api/customers (Customer-360 extension). */
+ interface CustomerRow extends Customer {
+@@ -101,6 +102,23 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+   const [fActive, setFActive] = useState<string>('all')
+   const [fEmp, setFEmp] = useState<string>('all')
+   const [fCity, setFCity] = useState<string>('all')
++  // ── Phase 15.7 — SERVER-SIDE search state (pagination/sort/fields).
++  // The full-customer-list fetch is GONE: the tab requests exactly one
++  // page of results from the shared /api/customers/search endpoint
++  // (300 ms debounce + AbortController — stale responses are dropped).
++  const [total, setTotal] = useState(0)
++  const [page, setPage] = useState(1)
++  const [pageSize, setPageSize] = useState(50)
++  const [pages, setPages] = useState(1)
++  const [sort, setSort] = useState<string>('createdAt')
++  const [order, setOrder] = useState<'asc' | 'desc'>('desc')
++  const [searchFields, setSearchFields] = useState<string[]>([...CUSTOMER_SEARCH_FIELD_KEYS])
++  const [fieldsOpen, setFieldsOpen] = useState(false)
++  const [searchError, setSearchError] = useState<string | null>(null)
++  const [tookMs, setTookMs] = useState<number | null>(null)
++  const [unassignedTotal, setUnassignedTotal] = useState(0)
++  const abortRef = useRef<AbortController | null>(null)
++  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+   // package 7 — bulk select + bulk dialog + result
+   const [selectMode, setSelectMode] = useState(false)
+   const [checked, setChecked] = useState<Set<string>>(new Set())
+@@ -167,7 +185,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+           results.push(`⚠ ${emp?.name ?? empId} — خطای شبکه`)
+         }
+       }
+-      await load()
++      await doSearch()
+       setAssignTarget(null)
+       alert(`«${assignTarget.name}»:\n\n${results.join('\n') || 'تغییری اعمال نشد'}`)
+     } finally {
+@@ -175,16 +193,105 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+     }
+   }
+ 
+-  const load = useCallback(async () => {
+-    setLoading(true)
+-    try {
+-      const [c, e] = await Promise.all([
+-        fetch('/api/customers', { cache: 'no-store' }).then((r) => r.json()),
+-        fetch('/api/employees', { cache: 'no-store' }).then((r) => r.json()),
+-      ])
+-      if (c.ok) setRows(c.customers)
+-      if (e.ok) setEmployees(e.employees)
+-      // Phase 5 (geo) — structured geo tree for the geo-enabled city
++  // ── Phase 15.7 — the SERVER-SIDE paginated search (the old full-list
++  //    fetch + client-side filtering is REPLACED). One page per request,
++  //    debounced (300 ms) with AbortController-stale-response guards.
++  const doSearch = useCallback(
++    async (overridePage?: number) => {
++      abortRef.current?.abort()
++      const ac = new AbortController()
++      abortRef.current = ac
++      setLoading(true)
++      setSearchError(null)
++      try {
++        const params = new URLSearchParams()
++        if (query.trim()) params.set('q', query.trim())
++        if (searchFields.length < CUSTOMER_SEARCH_FIELD_KEYS.length) {
++          params.set('fields', searchFields.join(','))
++        }
++        params.set('page', String(overridePage ?? page))
++        params.set('pageSize', String(pageSize))
++        params.set('sort', sort)
++        params.set('order', order)
++        if (fType !== 'all') params.set('type', fType)
++        if (fActive !== 'all') params.set('active', fActive)
++        if (fCity !== 'all') params.set('city', fCity)
++        if (fEmp !== 'all') params.set('employeeId', fEmp)
++        const res = await fetch('/api/customers/search?' + params.toString(), {
++          cache: 'no-store',
++          signal: ac.signal,
++        })
++        if (!res.ok) throw new Error(String(res.status))
++        const data = await res.json()
++        // a NEWER request superseded this one — drop the stale answer
++        if (ac !== abortRef.current) return
++        if (data.ok) {
++          setRows(data.customers ?? [])
++          setTotal(data.total ?? 0)
++          setPages(data.pages ?? 1)
++          setTookMs(data.tookMs ?? null)
++          if (overridePage) setPage(overridePage)
++        } else {
++          setSearchError(data.error ?? 'خطا در جستجو')
++        }
++      } catch (e) {
++        if ((e as Error)?.name === 'AbortError') return // superseded — fine
++        setSearchError('خطا در ارتباط هنگام جستجوی مشتریان')
++      } finally {
++        if (ac === abortRef.current) setLoading(false)
++      }
++    },
++    [query, searchFields, page, pageSize, sort, order, fType, fActive, fEmp, fCity],
++  )
++
++  // debounced auto-search on ANY filter/search input change (NOT page —
++  // page clicks are instant). Filter changes reset to page 1.
++  useEffect(() => {
++    if (debounceRef.current) clearTimeout(debounceRef.current)
++    debounceRef.current = setTimeout(() => {
++      if (page !== 1) {
++        setPage(1) // triggers the page effect below, which searches
++      } else {
++        void doSearch(1)
++      }
++    }, 300)
++    return () => {
++      if (debounceRef.current) clearTimeout(debounceRef.current)
++    }
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [query, searchFields, fType, fActive, fEmp, fCity, pageSize, sort, order])
++
++  // page navigation — instant (no debounce)
++  useEffect(() => {
++    void doSearch()
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [page])
++
++  // external refresh (a customer was saved/edited elsewhere) — re-fetch
++  // the CURRENT view (page + filters preserved). Skipped on first mount —
++  // the page effect already did the initial fetch.
++  const mountedRef = useRef(false)
++  useEffect(() => {
++    if (!mountedRef.current) {
++      mountedRef.current = true
++      return
++    }
++    void doSearch()
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [refreshKey])
++
++  // one-time loads: employees + geo tree + the unassigned count (never
++  // the whole customer list)
++  useEffect(() => {
++    ;(async () => {
++      try {
++        const [e, u] = await Promise.all([
++          fetch('/api/employees', { cache: 'no-store' }).then((r) => r.json()),
++          fetch('/api/customers/search?unassigned=1&pageSize=25', { cache: 'no-store' }).then((r) => r.json()),
++        ])
++        if (e.ok) setEmployees(e.employees)
++        if (u.ok) setUnassignedTotal(u.total ?? 0)
++      } catch { /* optional evidence only */ }
+       try {
+         const t = await fetch('/api/panel/geo/tree?city=' + encodeURIComponent('مشهد'), { cache: 'no-store' }).then((r) => r.json())
+         if (t.ok && t.city) {
+@@ -197,43 +304,25 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+           setGeoStreets(t.streets ?? [])
+         }
+       } catch { /* geo pickers are optional — never break the tab */ }
+-    } finally {
+-      setLoading(false)
+-    }
+-  }, [])
+-
+-  useEffect(() => {
+-    load()
+-  }, [load, refreshKey])
++    })()
++  }, [refreshKey])
+ 
+-  // Customer 360 — live client-side search/filter (name/clinic/phone + city
+-  // + rep + active). The dataset is the full customer list; filtering here
+-  // keeps one source of truth and instant feedback.
++  // the city filter list comes from the OFFLINE Iran dataset (the same
++  // dataset every customer write validates against — complete and stable,
++  // independent of the current page's rows)
+   const cities = useMemo(() => {
+     const s = new Set<string>()
+-    rows.forEach((r) => r.city && s.add(r.city))
++    IRAN_CITIES.forEach((c) => s.add(c.city))
+     return [...s].sort((a, b) => a.localeCompare(b, 'fa'))
+-  }, [rows])
++  }, [])
+ 
+-  const filtered = useMemo(() => {
+-    const q = query.trim().replace(/\s+/g, ' ')
+-    return rows.filter((r) => {
+-      if (fType !== 'all' && r.type !== fType) return false
+-      if (fActive === 'active' && r.active === false) return false
+-      if (fActive === 'inactive' && r.active !== false) return false
+-      if (fEmp !== 'all' && !(r.assignments ?? []).some((a) => a.employee.id === fEmp)) return false
+-      if (fCity !== 'all' && r.city !== fCity) return false
+-      if (!q) return true
+-      const hay = [r.name, r.lastName, r.phone, r.phone2, r.address, r.city, r.district, r.specialty]
+-        .filter(Boolean).join(' ')
+-      return hay.includes(q)
+-    })
+-  }, [rows, query, fType, fActive, fEmp, fCity])
++  // the current page's rows ARE the list — no client-side filtering left
++  const filtered = rows
+ 
+   // mission 12 / item 1 — unassigned customers get a DISTINCT marker
+   // (assigned stay primary blue): the admin sees at a glance which customers
+   // still need an assignment decision. The popup also names the state.
+-  const unassignedCount = rows.filter((c) => !c.assignments || c.assignments.length === 0).length
++  const unassignedCount = unassignedTotal
+   const points: MapPoint[] = filtered.map((c) => ({
+     id: c.id,
+     name: c.name,
+@@ -337,7 +426,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+       if (data.ok) {
+         setEditing(null)
+         setCreating(false)
+-        await load()
++        await doSearch()
+       } else if (res.status === 409 && data.duplicate && !force) {
+         if (confirm(`${data.error}\n\nبا وجود این ذخیره شود؟`)) {
+           setSaving(false)
+@@ -396,7 +485,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+         })
+         setSelectMode(false)
+         setChecked(new Set())
+-        await load()
++        await doSearch()
+       } else {
+         alert(data.error || 'خطا در عملیات گروهی')
+       }
+@@ -484,7 +573,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+               const data = await res.json().catch(() => null)
+               if (res.ok && data?.ok) {
+                 setPickMode(null)
+-                await load()
++                await doSearch()
+                 // reopen the edit dialog on the freshly-persisted row
+                 if (data.customer) openEdit(data.customer)
+               } else {
+@@ -499,21 +588,77 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+ 
+       {/* List */}
+       <div className="space-y-2">
+-        {/* Customer 360 — search + filter bar */}
++        {/* Customer 360 — search + filter bar. Phase 15.7: the search is
++            SERVER-SIDE (AJAX, 300 ms debounce, field picker, server
++            pagination + sort) — the browser receives only the current
++            page, never the whole table. */}
+         <div className="space-y-2 rounded-xl border bg-card p-2.5">
+-          <div className="relative">
+-            <Search className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+-            <Input
+-              value={query}
+-              onChange={(e) => setQuery(e.target.value)}
+-              placeholder="جستجو: نام پزشک / کلینیک / تلفن / شهر…"
+-              className="h-9 pr-8 pl-9"
+-            />
+-            {query && (
+-              <button onClick={() => setQuery('')} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground" aria-label="پاک کردن جستجو">
+-                <X className="h-3.5 w-3.5" />
+-              </button>
+-            )}
++          <div className="flex items-center gap-2">
++            <div className="relative flex-1">
++              <Search className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
++              <Input
++                value={query}
++                onChange={(e) => setQuery(e.target.value)}
++                placeholder="جستجو در همهٔ فیلدها: نام / موبایل / آدرس / کد هلو… (سرور-سایت)"
++                className="h-9 pr-8 pl-9"
++              />
++              {loading && (
++                <span className="absolute left-8 top-1/2 -translate-y-1/2 text-[10px] text-muted-foreground">در حال جستجو…</span>
++              )}
++              {query && (
++                <button onClick={() => setQuery('')} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground" aria-label="پاک کردن جستجو">
++                  <X className="h-3.5 w-3.5" />
++                </button>
++              )}
++            </div>
++            {/* ── the FIELD PICKER: default = all fields; multi-select;
++                one-click reset to all fields. The same field list the
++                new-visit picker uses (single shared definition). */}
++            <div className="relative">
++              <Button
++                variant="outline"
++                size="sm"
++                className="h-9 whitespace-nowrap"
++                onClick={() => setFieldsOpen((v) => !v)}
++                title="فیلدهای جستجو"
++              >
++                فیلدها
++                <Badge variant="secondary" className="ml-1">
++                  {searchFields.length === CUSTOMER_SEARCH_FIELD_KEYS.length
++                    ? 'همه'
++                    : searchFields.length.toLocaleString('fa-IR')}
++                </Badge>
++              </Button>
++              {fieldsOpen && (
++                <div className="absolute right-0 z-30 mt-1 max-h-72 w-64 overflow-auto rounded-lg border bg-popover p-2 shadow-lg">
++                  <div className="flex items-center justify-between border-b pb-1.5">
++                    <span className="text-xs font-medium">جستجو در کدام فیلدها؟</span>
++                    <button
++                      className="text-[10px] text-muted-foreground underline"
++                      onClick={() => setSearchFields([...CUSTOMER_SEARCH_FIELD_KEYS])}
++                    >
++                      همهٔ فیلدها
++                    </button>
++                  </div>
++                  {CUSTOMER_SEARCH_FIELDS.map((f) => (
++                    <label key={f.key} className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 hover:bg-muted/50">
++                      <Checkbox
++                        checked={searchFields.includes(f.key)}
++                        onCheckedChange={(v) => {
++                          setSearchFields((cur) =>
++                            v ? [...cur, f.key] : cur.filter((k) => k !== f.key),
++                          )
++                        }}
++                      />
++                      <span className="text-xs">{f.label}</span>
++                    </label>
++                  ))}
++                  <p className="mt-1 border-t pt-1.5 text-[10px] leading-4 text-muted-foreground">
++                    حالت پیش‌فرض: همهٔ فیلدها. اگر هیچ فیلدی انتخاب نباشد، جستجو دوباره در همهٔ فیلدها انجام می‌شود. مشتری‌های هم‌نام با اطلاعات تمایزدهنده (موبایل/شهر/کد) نمایش داده می‌شوند.
++                  </p>
++                </div>
++              )}
++            </div>
+           </div>
+           <div className="flex flex-wrap gap-1.5 text-xs">
+             <select value={fType} onChange={(e) => setFType(e.target.value)} className="h-8 rounded-lg border border-input bg-background px-2 text-xs" aria-label="نوع مشتری">
+@@ -542,10 +687,42 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+                 ))}
+               </select>
+             )}
+-            <span className="ml-auto self-center text-[11px] text-muted-foreground">
+-              {filtered.length.toLocaleString('fa-IR')} از {rows.length.toLocaleString('fa-IR')}
++            {/* Phase 15.7 — server-side sort + page size */}
++            <select
++              value={sort + ':' + order}
++              onChange={(e) => {
++                const [s, o] = e.target.value.split(':')
++                setSort(s)
++                setOrder(o === 'asc' ? 'asc' : 'desc')
++              }}
++              className="h-8 rounded-lg border border-input bg-background px-2 text-xs"
++              aria-label="مرتب‌سازی"
++            >
++              <option value="createdAt:desc">تاریخ ثبت (جدیدترین)</option>
++              <option value="createdAt:asc">تاریخ ثبت (قدیمی‌ترین)</option>
++              <option value="name:asc">نام (الفبا)</option>
++              <option value="name:desc">نام (برعکس)</option>
++              <option value="lastName:asc">نام خانوادگی (الفبا)</option>
++              <option value="updatedAt:desc">آخرین به‌روزرسانی</option>
++            </select>
++            <select
++              value={pageSize}
++              onChange={(e) => setPageSize(Number(e.target.value))}
++              className="h-8 rounded-lg border border-input bg-background px-2 text-xs"
++              aria-label="تعداد در هر صفحه"
++            >
++              {[25, 50, 100, 200].map((n) => (
++                <option key={n} value={n}>{n.toLocaleString('fa-IR')} در صفحه</option>
++              ))}
++            </select>
++            <span className="ml-auto self-center text-[11px] text-muted-foreground" title="server-side pagination — این صفحه از کل نتایج منطبق">
++              {total > 0 ? `${((page - 1) * pageSize + 1).toLocaleString('fa-IR')}–${Math.min(page * pageSize, total).toLocaleString('fa-IR')} از ${total.toLocaleString('fa-IR')}` : '0'}
++              {tookMs !== null && ` · ${tookMs.toLocaleString('fa-IR')}ms`}
+             </span>
+           </div>
++          {searchError && (
++            <p className="text-xs text-red-700 dark:text-red-400">{searchError}</p>
++          )}
+         </div>
+ 
+         <div className="flex items-center gap-2 flex-wrap">
+@@ -557,7 +734,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+               <Button variant="outline" size="sm" onClick={() => { setSelectMode(true); setChecked(new Set()) }} title="انتخاب چند مشتری برای عملیات گروهی">
+                 <Layers className="h-4 w-4" /> عملیات گروهی
+               </Button>
+-              <Button variant="outline" size="sm" onClick={load} disabled={loading}>
++              <Button variant="outline" size="sm" onClick={() => void doSearch()} disabled={loading}>
+                 <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+               </Button>
+             </>
+@@ -585,8 +762,9 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+                 size="sm"
+                 onClick={() => setChecked(new Set(filtered.map((r) => r.id)))}
+                 disabled={filtered.length === 0}
++                title="با صفحه‌بندی سرور-سایت، انتخاب همه فقط همین صفحه را انتخاب می‌کند"
+               >
+-                انتخاب همه
++                انتخاب این صفحه
+               </Button>
+               <Button
+                 variant="ghost"
+@@ -605,9 +783,14 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+         </div>
+         <ScrollArea className="h-[56vh] rounded-xl border">
+           <div className="divide-y mp-scroll">
+-            {filtered.length === 0 && (
++            {loading && filtered.length === 0 && (
++              <p className="p-8 text-center text-sm text-muted-foreground">در حال بارگذاری…</p>
++            )}
++            {filtered.length === 0 && !loading && (
+               <p className="p-8 text-center text-sm text-muted-foreground">
+-                {rows.length === 0 ? 'هنوز مشتری‌ای ثبت نشده است' : 'نتیجه‌ای با این جستجو/فیلترها یافت نشد'}
++                {total === 0 && !query && fType === 'all' && fActive === 'all' && fCity === 'all' && fEmp === 'all'
++                  ? 'هنوز مشتری‌ای ثبت نشده است'
++                  : 'نتیجه‌ای با این جستجو/فیلترها یافت نشد'}
+               </p>
+             )}
+             {filtered.map((c) => (
+@@ -725,6 +908,43 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+             ))}
+           </div>
+         </ScrollArea>
++        {/* ── Phase 15.7 — the SERVER-SIDE pagination bar: page numbers,
++            prev/next, page-count + total; nothing here re-loads the whole
++            document — each click is one bounded AJAX page request. */}
++        {pages > 1 || total > pageSize ? (
++          <div className="flex flex-wrap items-center justify-center gap-1.5 text-xs">
++            <Button variant="outline" size="sm" className="h-7" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>
++              صفحهٔ قبلی
++            </Button>
++            {Array.from({ length: Math.min(7, pages) }, (_, i) => {
++              // a 7-slot window around the current page
++              let p = i + 1
++              if (pages > 7) {
++                const mid = 4
++                p = page <= mid ? i + 1 : page > pages - mid ? pages - 6 + i : page - mid + i
++                p = Math.min(Math.max(1, p), pages)
++              }
++              return (
++                <Button
++                  key={p}
++                  variant={p === page ? 'default' : 'outline'}
++                  size="sm"
++                  className="h-7 min-w-8"
++                  disabled={p === page}
++                  onClick={() => setPage(p)}
++                >
++                  {p.toLocaleString('fa-IR')}
++                </Button>
++              )
++            })}
++            <Button variant="outline" size="sm" className="h-7" disabled={page >= pages} onClick={() => setPage((p) => Math.min(pages, p + 1))}>
++              صفحهٔ بعدی
++            </Button>
++            <span className="text-muted-foreground">
++              صفحهٔ {page.toLocaleString('fa-IR')} از {pages.toLocaleString('fa-IR')} · مجموع {total.toLocaleString('fa-IR')} مشتری
++            </span>
++          </div>
++        ) : null}
+         {selected && !selectMode && (
+           <p className="text-xs text-muted-foreground flex items-center gap-1">
+             <StickyNote className="h-3 w-3" />
+diff --git a/src/components/panel/HolooTab.tsx b/src/components/panel/HolooTab.tsx
+index fac8f6b..c9053cc 100644
+--- a/src/components/panel/HolooTab.tsx
++++ b/src/components/panel/HolooTab.tsx
+@@ -23,6 +23,22 @@ import { useToast } from '@/hooks/use-toast'
+ import { faDateTime } from '@/lib/realtime'
+ import { AlertTriangle, Database, Loader2, Plug, RefreshCw, Save, Search } from 'lucide-react'
+ 
++/** Phase 15.7 (Task 2.3) — the Persian labels of the 10 GetCustPay
++ *  response classes (local copy: holoo-sync.ts is a SERVER module and
++ *  must never be imported from a client component). */
++const GETCUSTPAY_CLASSES_FA: Record<string, string> = {
++  valid_records: 'پاسخ معتبر دارای رکورد پرداخت',
++  valid_no_records: 'پاسخ معتبر بدون رکورد پرداخت',
++  valid_empty_list: 'پاسخ معتبر خالی',
++  empty_object: 'پاسخ خالی {} (ناشناخته)',
++  null_body: 'پاسخ null',
++  string_body: 'پاسخ رشته‌ای',
++  unknown_structure: 'ساختار ناشناخته',
++  service_error: 'خطای سرویس',
++  http_error: 'خطای HTTP',
++  timeout: 'مهلت پاسخ (Timeout)',
++}
++
+ interface HolooSettingsPublic {
+   enabled: boolean
+   baseUrl: string
+@@ -91,6 +107,26 @@ interface SectionView {
+   sarfaslBed?: number
+   sarfaslBes?: number
+   noSarfasl?: number
++  /** ── Phase 15.7 (Task 2.2) — the checkpoint write's own state */
++  checkpoint?: 'saved' | 'checkpoint_failed'
++  /** ── Phase 15.7 (Task 2.3) — GetCustPay classification counters +
++   *  per-request diagnostics for the failed/unknown requests + the
++   *  Sarfasl codes whose request failed (bounded lists). */
++  payClasses?: Record<string, number>
++  payDiag?: Array<{
++    sarfasl: string
++    httpStatus: number | null
++    bodyType: string
++    keys: string[]
++    keyCount: number
++    received: number | null
++    extracted: number
++    bodyLen: number
++    klass: string
++    reason: string
++    customers: number
++  }>
++  failedSarfasls?: string[]
+ }
+ 
+ interface SyncLogView {
+@@ -811,6 +847,7 @@ export default function HolooTab() {
+                     <TableHead>منبع</TableHead>
+                     <TableHead>وضعیت</TableHead>
+                     <TableHead>استراتژی دریافت</TableHead>
++                    <TableHead>ایستگاه</TableHead>
+                     <TableHead>دریافتی</TableHead>
+                     <TableHead>معتبر</TableHead>
+                     <TableHead>تکراری</TableHead>
+@@ -832,6 +869,37 @@ export default function HolooTab() {
+                         <div className="flex flex-col gap-0.5">
+                           <SectionStatusBadge status={s.status} />
+                           {s.note && <span className="max-w-56 text-[10px] leading-4 text-muted-foreground">{s.note}</span>}
++                          {key === 'payments' && s.payClasses && (() => {
++                            // Phase 15.7 (Task 2.3) — the GetCustPay
++                            // classification ledger, Persian-labeled
++                            const entries = Object.entries(s.payClasses!).filter(([, n]) => (n ?? 0) > 0)
++                            if (!entries.length) return null
++                            const unknownTotal = entries
++                              .filter(([k]) => k !== 'valid_records' && k !== 'valid_no_records' && k !== 'valid_empty_list')
++                              .reduce((a, [, n]) => a + (n ?? 0), 0)
++                            return (
++                              <details className="max-w-72" open={unknownTotal > 0}>
++                                <summary className="cursor-pointer text-[10px] text-muted-foreground">
++                                  طبقه‌بندی پاسخ‌های GetCustPay: {entries.map(([k, n]) => `${GETCUSTPAY_CLASSES_FA[k] ?? k} ${faNum(n ?? 0)}`).join('، ')}
++                                </summary>
++                                {s.payDiag && s.payDiag.length > 0 && (
++                                  <ul className="mt-1 space-y-0.5" dir="ltr">
++                                    {s.payDiag.map((d, i) => (
++                                      <li key={i} className="text-[10px] text-muted-foreground">
++                                        <span dir="rtl" className="text-amber-700 dark:text-amber-400">{d.klass}</span> · sarfasl {d.sarfasl} · HTTP {d.httpStatus ?? '—'} · {d.bodyType}{d.keys.length ? `(${d.keys.join(', ')})` : ''} · len {faNum(d.bodyLen)} · customers {faNum(d.customers)}
++                                        <span dir="rtl" className="block">{d.reason}</span>
++                                      </li>
++                                    ))}
++                                  </ul>
++                                )}
++                                {s.failedSarfasls && s.failedSarfasls.length > 0 && (
++                                  <span dir="rtl" className="mt-1 block text-[10px] text-red-700 dark:text-red-400">
++                                    سرفصل‌های ناموفق این اجرا ({faNum(s.failedSarfasls.length)}): {s.failedSarfasls.join('، ')} — اجرای بعدی دوباره درخواست می‌کند
++                                  </span>
++                                )}
++                              </details>
++                            )
++                          })()}
+                           {key === 'invoices' && s.windows && s.windows.length > 0 && (
+                             <details className="max-w-64">
+                               <summary className="cursor-pointer text-[10px] text-muted-foreground">
+@@ -854,6 +922,11 @@ export default function HolooTab() {
+                                 : ''}
+                             </span>
+                           )}
++                          {key === 'payments' && (s.fetchErrors ?? 0) > 0 && (
++                            <span className="max-w-64 text-[10px] leading-4 text-red-700 dark:text-red-400">
++                              خطای دریافت درخواست‌ها: {faNum(s.fetchErrors ?? 0)}
++                            </span>
++                          )}
+                         </div>
+                       </TableCell>
+                       {/* Phase 15.6 — the retrieval strategy (honest
+@@ -875,6 +948,16 @@ export default function HolooTab() {
+                           '—'
+                         )}
+                       </TableCell>
++                      {/* ── Phase 15.7 (Task 2.2) — the checkpoint write's OWN
++                          state, independent of the fetch/processing status:
++                          ذخیره شد / خطای ذخیره — a failed write demoted the
++                          section to ناقص and the next run re-covers the
++                          window idempotently. */}
++                      <TableCell className="text-xs">
++                        {s.checkpoint === 'saved' && <span className="text-emerald-700 dark:text-emerald-400">ذخیره شد</span>}
++                        {s.checkpoint === 'checkpoint_failed' && <span className="font-medium text-red-700 dark:text-red-400">خطای ذخیره ایستگاه</span>}
++                        {!s.checkpoint && '—'}
++                      </TableCell>
+                       <TableCell className="text-xs">{faNum(s.received)}</TableCell>
+                       <TableCell className="text-xs">{faNum(s.valid)}</TableCell>
+                       <TableCell className="text-xs">{s.duplicates > 0 ? <span className="text-amber-600 dark:text-amber-400">{faNum(s.duplicates)}</span> : faNum(0)}</TableCell>
+@@ -914,11 +997,11 @@ export default function HolooTab() {
+           ) : null}
+           {sync?.lastSuccess ? (
+             <p className="text-xs text-muted-foreground">
+-              آخرین همگام‌سازی موفق: {faDateTime(sync.lastSuccess.startedAt)} · بررسی‌شده {faNum(sync.lastSuccess.checked)} · جدید{' '}
+-              {faNum(sync.lastSuccess.created)} · ویرایش {faNum(sync.lastSuccess.updated)}
++              آخرین همگام‌سازی موفق (کامل — همهٔ منابع، نه تک‌منبع): {faDateTime(sync.lastSuccess.startedAt)} · بررسی‌شده {faNum(sync.lastSuccess.checked)} · جدید{' '}
++              {faNum(sync.lastSuccess.created)} · ویرایش {faNum(sync.lastSuccess.updated)} — وضعیت هر منبع در جدول بالا مستقل ثبت می‌شود
+             </p>
+           ) : (
+-            <p className="text-xs text-muted-foreground">هنوز همگام‌سازی موفقی ثبت نشده است.</p>
++            <p className="text-xs text-muted-foreground">هنوز همگام‌سازی کاملاً موفقی ثبت نشده است.</p>
+           )}
+           {!sync?.lastRun && <p className="text-xs text-muted-foreground">هنوز سینکی اجرا نشده است.</p>}
+           {/* ── Phase 15.6: the durable per-source incremental state ──────
+diff --git a/src/components/panel/PlansTab.tsx b/src/components/panel/PlansTab.tsx
+index 5d8d673..1739d81 100644
+--- a/src/components/panel/PlansTab.tsx
++++ b/src/components/panel/PlansTab.tsx
+@@ -31,9 +31,11 @@ import {
+   Clock,
+   Pencil,
+   RefreshCw,
++  Search,
+   X,
+ } from 'lucide-react'
+-import type { Customer, Employee, PlanPriority, PlanStatus, PlannedVisit } from '@/lib/types'
++import type { Employee, PlanPriority, PlanStatus, PlannedVisit } from '@/lib/types'
++import CustomerSearchPicker, { type PickedCustomer } from './CustomerSearchPicker'
+ import { faDate, faTime } from '@/lib/realtime'
+ import {
+   JALALI_MONTH_NAMES,
+@@ -142,6 +144,10 @@ export default function PlansTab({ refreshKey }: { refreshKey: number }) {
+   const [fEmployee, setFEmployee] = useState('all')
+   const [fCustomer, setFCustomer] = useState('all')
+   const [fStatus, setFStatus] = useState<'all' | PlanStatus>('all')
++  // ── Phase 15.7 — the customer filter + the shared AJAX picker state
++  const [fCustomerName, setFCustomerName] = useState<string | null>(null)
++  const [fCustomerDialog, setFCustomerDialog] = useState(false)
++  const [pickedCustomer, setPickedCustomer] = useState<PickedCustomer | null>(null)
+ 
+   // month calendar (owner request) — the displayed Jalali month + its plans
+   const [calJy, setCalJy] = useState(0)
+@@ -149,7 +155,6 @@ export default function PlansTab({ refreshKey }: { refreshKey: number }) {
+   const [monthPlans, setMonthPlans] = useState<PlannedVisit[]>([])
+ 
+   const [employees, setEmployees] = useState<Employee[]>([])
+-  const [customers, setCustomers] = useState<Customer[]>([])
+ 
+   // dialogs
+   const [formOpen, setFormOpen] = useState(false)
+@@ -220,14 +225,12 @@ export default function PlansTab({ refreshKey }: { refreshKey: number }) {
+     loadMonth()
+   }, [loadMonth, refreshKey])
+ 
+-  // dropdown data (admin lists — one fetch, cached in state)
++  // dropdown data — employees only (Phase 15.7: the FULL customers list
++  // fetch is GONE — the customer filter + the new-visit form now use the
++  // shared AJAX search picker over /api/customers/search, server-paginated)
+   useEffect(() => {
+-    Promise.all([
+-      fetch('/api/employees', { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
+-      fetch('/api/customers', { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
+-    ]).then(([e, c]) => {
++    fetch('/api/employees', { cache: 'no-store' }).then((r) => r.json()).catch(() => null).then((e) => {
+       if (e?.ok) setEmployees(e.employees)
+-      if (c?.ok) setCustomers(c.customers)
+     })
+   }, [refreshKey])
+ 
+@@ -309,6 +312,7 @@ export default function PlansTab({ refreshKey }: { refreshKey: number }) {
+   function openCreate() {
+     const active = employees.filter((e) => e.active)
+     setEditing(null)
++    setPickedCustomer(null) // Phase 15.7 — fresh form, fresh picker state
+     const hh = String(new Date().getHours()).padStart(2, '0')
+     const mm = String(new Date().getMinutes()).padStart(2, '0')
+     setForm({
+@@ -323,6 +327,16 @@ export default function PlansTab({ refreshKey }: { refreshKey: number }) {
+ 
+   function openEdit(p: PlannedVisit) {
+     setEditing(p)
++    // Phase 15.7 — the shared picker shows the plan's current customer
++    setPickedCustomer({
++      id: p.customerId,
++      name: p.customer.name,
++      lastName: null,
++      phone: null,
++      city: null,
++      type: p.customer.type,
++      erpCode: null,
++    })
+     setForm({
+       employeeId: p.employeeId,
+       customerId: p.customerId,
+@@ -675,19 +689,23 @@ export default function PlansTab({ refreshKey }: { refreshKey: number }) {
+               ))}
+             </SelectContent>
+           </Select>
+-          <Select value={fCustomer} onValueChange={setFCustomer}>
+-            <SelectTrigger className="w-full sm:w-[150px]">
+-              <SelectValue placeholder="مشتری" />
+-            </SelectTrigger>
+-            <SelectContent>
+-              <SelectItem value="all">همهٔ مشتریان</SelectItem>
+-              {customers.map((c) => (
+-                <SelectItem key={c.id} value={c.id}>
+-                  {c.name}
+-                </SelectItem>
+-              ))}
+-            </SelectContent>
+-          </Select>
++          {/* Phase 15.7 — the customer filter uses the SHARED AJAX search
++              picker (same API + fields + normalization as the customers
++              tab) — the full-customer-list dropdown is gone */}
++          <div className="w-full sm:w-[220px]">
++            {fCustomer === 'all' ? (
++              <Button variant="outline" size="sm" className="h-9 w-full justify-start font-normal text-muted-foreground" onClick={() => setFCustomerDialog(true)}>
++                <Search className="h-4 w-4" /> فیلتر مشتری…
++              </Button>
++            ) : (
++              <div className="flex items-center justify-between gap-1 rounded-lg border px-2.5 py-1.5 text-sm">
++                <span className="truncate">{fCustomerName ?? 'مشتری'}</span>
++                <button type="button" className="text-muted-foreground hover:text-foreground" onClick={() => { setFCustomer('all'); setFCustomerName(null) }} aria-label="حذف فیلتر مشتری">
++                  <X className="h-3.5 w-3.5" />
++                </button>
++              </div>
++            )}
++          </div>
+           <Select value={fStatus} onValueChange={(v) => setFStatus(v as 'all' | PlanStatus)}>
+             <SelectTrigger className="col-span-2 w-full sm:col-span-1 sm:w-[160px]">
+               <SelectValue placeholder="وضعیت" />
+@@ -852,19 +870,24 @@ export default function PlansTab({ refreshKey }: { refreshKey: number }) {
+               </Select>
+             </div>
+             <div className="grid gap-1.5">
+-              <Label>مشتری</Label>
+-              <Select value={form.customerId} onValueChange={(v) => setForm((f) => ({ ...f, customerId: v }))}>
+-                <SelectTrigger>
+-                  <SelectValue placeholder="انتخاب مشتری" />
+-                </SelectTrigger>
+-                <SelectContent>
+-                  {customers.map((c) => (
+-                    <SelectItem key={c.id} value={c.id}>
+-                      {c.name} ({CUSTOMER_TYPE_LABEL[c.type] || c.type})
+-                    </SelectItem>
+-                  ))}
+-                </SelectContent>
+-              </Select>
++              <Label>مشتری (جستجوی سرور-سایت — همان جستجوی تب مشتریان)</Label>
++              {/* Phase 15.7 — the new-visit form's customer picker uses the
++                  SHARED AJAX search (the same API + fields + normalization
++                  + access rules as the customers tab) and delivers the REAL
++                  customer id into the form. */}
++              <CustomerSearchPicker
++                onPick={(c) => {
++                  setForm((f) => ({ ...f, customerId: c?.id ?? '' }))
++                  setPickedCustomer(c) // the summary + the REAL id travel together
++                }}
++                selected={pickedCustomer}
++                placeholder="نام / نام خانوادگی / موبایل / کد مشتری…"
++              />
++              {!form.customerId && (
++                <p className="text-[10px] text-muted-foreground">
++                  برای انتخاب، تایپ کنید و از نتایج یکی را برگزینید؛ ثبت بازدید با شناسهٔ واقعی همان مشتری ذخیره می‌شود.
++                </p>
++              )}
+               {selectedEmployeeAssigned() === false && (
+                 <p className="text-xs text-warning">
+                   این مشتری به این کارمند منتسب نیست — چک‌این او توسط سرور رد می‌شود و برنامهٔ به‌طور خودکار
+@@ -1005,6 +1028,46 @@ export default function PlansTab({ refreshKey }: { refreshKey: number }) {
+           </DialogFooter>
+         </DialogContent>
+       </Dialog>
++
++      {/* ── Phase 15.7 — the customer FILTER dialog: the SAME shared AJAX
++          search (identical API + fields + normalization as the customers
++          tab — the acceptance criterion) feeding the fCustomer filter. */}
++      <Dialog open={fCustomerDialog} onOpenChange={setFCustomerDialog}>
++        <DialogContent dir="rtl" className="sm:max-w-md">
++          <DialogHeader>
++            <DialogTitle>فیلتر مشتری</DialogTitle>
++          </DialogHeader>
++          <CustomerSearchPicker
++            compact
++            placeholder="نام / موبایل / کد مشتری… (همان جستجوی تب مشتریان)"
++            onPick={(c) => {
++              if (c) {
++                setFCustomer(c.id)
++                setFCustomerName([c.name, c.lastName].filter(Boolean).join(' '))
++              }
++              setFCustomerDialog(false)
++            }}
++          />
++          {fCustomer !== 'all' && (
++            <div className="flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-sm">
++              <span>{fCustomerName ?? 'مشتری'}</span>
++              <Button
++                variant="ghost"
++                size="sm"
++                onClick={() => {
++                  setFCustomer('all')
++                  setFCustomerName(null)
++                }}
++              >
++                حذف فیلتر
++              </Button>
++            </div>
++          )}
++          <p className="text-xs text-muted-foreground">
++            نتایج این جستجو دقیقاً همان نتایج تب مشتریان با همان عبارت و فیلدهاست (رعایت مجوزهای دسترسی).
++          </p>
++        </DialogContent>
++      </Dialog>
+     </div>
+   )
+ }
+diff --git a/src/instrumentation.ts b/src/instrumentation.ts
+index d0b395b..f844e18 100644
+--- a/src/instrumentation.ts
++++ b/src/instrumentation.ts
+@@ -439,6 +439,21 @@ const ERP_CUSTOMER_PHASE155_DDL = [
+   'ALTER TABLE "ErpCustomer" ADD COLUMN "isVaseteh" BOOLEAN',
+   'ALTER TABLE "ErpCustomer" ADD COLUMN "custType" TEXT',
+ ]
++
++// ── Phase 15.7 — the customer-search surface indexes. Contains-style
++// LIKE '%…%' cannot use B-tree indexes (documented in the phase report);
++// these serve the ORDER BY + equality-filter paths of the paginated search
++// (name/lastName/createdAt/updatedAt sorts, type/active filters, the
++// Holoo-code join lookups). Idempotent: fresh installs AND existing DBs.
++const CUSTOMER_SEARCH_PHASE157_DDL = [
++  'CREATE INDEX IF NOT EXISTS "Customer_name_idx" ON "Customer"("name")',
++  'CREATE INDEX IF NOT EXISTS "Customer_lastName_idx" ON "Customer"("lastName")',
++  'CREATE INDEX IF NOT EXISTS "Customer_createdAt_idx" ON "Customer"("createdAt")',
++  'CREATE INDEX IF NOT EXISTS "Customer_updatedAt_idx" ON "Customer"("updatedAt")',
++  'CREATE INDEX IF NOT EXISTS "Customer_active_idx" ON "Customer"("active")',
++  'CREATE INDEX IF NOT EXISTS "Customer_type_idx" ON "Customer"("type")',
++  'CREATE INDEX IF NOT EXISTS "ErpCustomer_code_idx" ON "ErpCustomer"("code")',
++]
+ const ERP_CUSTOMER_UNIQUE_DDL =
+   'CREATE UNIQUE INDEX IF NOT EXISTS "ErpCustomer_erpCode_key" ON "ErpCustomer"("erpCode")'
+ const ERP_CUSTOMER_ACTIVE_INDEX_DDL =
+@@ -576,7 +591,7 @@ export async function register() {
+   // index is created (a violating legacy row would otherwise fail the
+   // index creation loudly); both are idempotent, so every boot just
+   // re-applies them as no-ops.
+-  for (const sql of [...MIGRATIONS, AUDIT_TABLE_DDL, PLANNED_VISIT_DDL, PLANNED_VISIT_INDEX_DDL, NOTIF_EVENTKEY_DDL, NOTIF_EVENTKEY_INDEX_DDL, PANEL_NOTIFICATION_DDL, PANEL_NOTIFICATION_INDEX_DDL, ASSIGNMENT_REQUEST_DDL, ASSIGNMENT_REQUEST_PENDING_INDEX_DDL, ...CUSTOMER_CITY_DDL, CHECKIN_NOTE_VERSION_DDL, CHECKIN_NOTE_VERSION_INDEX_DDL, LOCATION_PING_DDL, LOCATION_PING_LOCALID_INDEX_DDL, LOCATION_PING_ROUTE_INDEX_DDL, TRACK_STATUS_DDL, VISIT_ONE_OPEN_RECONCILE_DDL, VISIT_ONE_OPEN_INDEX_DDL, OP_EVENT_DDL, OP_EVENT_EMP_IDX_DDL, OP_EVENT_TYPE_IDX_DDL, OP_EVENT_TIME_IDX_DDL, OP_EVENT_REQUEST_ID_INDEX_DDL, VOICE_FILE_DDL, VOICE_FILE_PATH_INDEX_DDL, VOICE_FILE_CHECKIN_INDEX_DDL, VOICE_FILE_BACKFILL_SQL, ...CUSTOMER_360_DDL, CUSTOMER_APPLOCALID_INDEX_DDL, CUSTOMER_LINK_DDL, CUSTOMER_LINK_UNIQUE_DDL, CUSTOMER_LINK_PHYSICIAN_INDEX_DDL, PURCHASE_DDL, PURCHASE_CUSTOMER_DATE_INDEX_DDL, PURCHASE_EXTERNALID_INDEX_DDL, PURCHASE_EXTERNALID_UNIQUE_DDL, PURCHASE_ITEM_DDL, PURCHASE_ITEM_INDEX_DDL, ...TRACK_STATUS_ACK_DDL, PUSH_SUBSCRIPTION_DDL, ...HOLOO_CUSTOMER_DDL, HOLOO_CUSTOMER_ERPCODE_INDEX_DDL, ERP_CUSTOMER_DDL, ...ERP_CUSTOMER_PHASE152_DDL, ...ERP_CUSTOMER_PHASE155_DDL, ERP_CUSTOMER_UNIQUE_DDL, ERP_CUSTOMER_ACTIVE_INDEX_DDL, ERP_PRODUCT_DDL, ERP_PRODUCT_UNIQUE_DDL, ERP_PAYMENT_DDL, ERP_PAYMENT_UNIQUE_DDL, ERP_PAYMENT_CUSTOMER_INDEX_DDL, HOLOO_SYNC_LOG_DDL, HOLOO_SYNC_LOG_TIME_INDEX_DDL, ...HOLOO_SYNC_LOG_PHASE14_DDL, HOLOO_SYNC_STATE_DDL, HOLOO_SYNC_LOG_STALE_DDL, ...GEO_CUSTOMER_DDL, GEO_CUSTOMER_NH_INDEX_DDL, GEO_CUSTOMER_ST_INDEX_DDL, GEO_AREA_DDL, GEO_AREA_UNIQUE_DDL, GEO_AREA_CODE_UNIQUE_DDL, GEO_AREA_TYPE_INDEX_DDL, GEO_AREA_PARENT_INDEX_DDL]) {
++  for (const sql of [...MIGRATIONS, AUDIT_TABLE_DDL, PLANNED_VISIT_DDL, PLANNED_VISIT_INDEX_DDL, NOTIF_EVENTKEY_DDL, NOTIF_EVENTKEY_INDEX_DDL, PANEL_NOTIFICATION_DDL, PANEL_NOTIFICATION_INDEX_DDL, ASSIGNMENT_REQUEST_DDL, ASSIGNMENT_REQUEST_PENDING_INDEX_DDL, ...CUSTOMER_CITY_DDL, CHECKIN_NOTE_VERSION_DDL, CHECKIN_NOTE_VERSION_INDEX_DDL, LOCATION_PING_DDL, LOCATION_PING_LOCALID_INDEX_DDL, LOCATION_PING_ROUTE_INDEX_DDL, TRACK_STATUS_DDL, VISIT_ONE_OPEN_RECONCILE_DDL, VISIT_ONE_OPEN_INDEX_DDL, OP_EVENT_DDL, OP_EVENT_EMP_IDX_DDL, OP_EVENT_TYPE_IDX_DDL, OP_EVENT_TIME_IDX_DDL, OP_EVENT_REQUEST_ID_INDEX_DDL, VOICE_FILE_DDL, VOICE_FILE_PATH_INDEX_DDL, VOICE_FILE_CHECKIN_INDEX_DDL, VOICE_FILE_BACKFILL_SQL, ...CUSTOMER_360_DDL, CUSTOMER_APPLOCALID_INDEX_DDL, CUSTOMER_LINK_DDL, CUSTOMER_LINK_UNIQUE_DDL, CUSTOMER_LINK_PHYSICIAN_INDEX_DDL, PURCHASE_DDL, PURCHASE_CUSTOMER_DATE_INDEX_DDL, PURCHASE_EXTERNALID_INDEX_DDL, PURCHASE_EXTERNALID_UNIQUE_DDL, PURCHASE_ITEM_DDL, PURCHASE_ITEM_INDEX_DDL, ...TRACK_STATUS_ACK_DDL, PUSH_SUBSCRIPTION_DDL, ...HOLOO_CUSTOMER_DDL, HOLOO_CUSTOMER_ERPCODE_INDEX_DDL, ERP_CUSTOMER_DDL, ...ERP_CUSTOMER_PHASE152_DDL, ...ERP_CUSTOMER_PHASE155_DDL, ERP_CUSTOMER_UNIQUE_DDL, ERP_CUSTOMER_ACTIVE_INDEX_DDL, ERP_PRODUCT_DDL, ERP_PRODUCT_UNIQUE_DDL, ERP_PAYMENT_DDL, ERP_PAYMENT_UNIQUE_DDL, ERP_PAYMENT_CUSTOMER_INDEX_DDL, HOLOO_SYNC_LOG_DDL, HOLOO_SYNC_LOG_TIME_INDEX_DDL, ...HOLOO_SYNC_LOG_PHASE14_DDL, HOLOO_SYNC_STATE_DDL, HOLOO_SYNC_LOG_STALE_DDL, ...GEO_CUSTOMER_DDL, GEO_CUSTOMER_NH_INDEX_DDL, GEO_CUSTOMER_ST_INDEX_DDL, GEO_AREA_DDL, GEO_AREA_UNIQUE_DDL, GEO_AREA_CODE_UNIQUE_DDL, GEO_AREA_TYPE_INDEX_DDL, GEO_AREA_PARENT_INDEX_DDL, ...CUSTOMER_SEARCH_PHASE157_DDL]) {
+     try {
+       await db.$executeRawUnsafe(sql)
+       applied++
+diff --git a/src/lib/customer-search-fields.ts b/src/lib/customer-search-fields.ts
+new file mode 100644
+index 0000000..ee9b734
+--- /dev/null
++++ b/src/lib/customer-search-fields.ts
+@@ -0,0 +1,65 @@
++/**
++ * The searchable-field registry + shared constants — CLIENT-SAFE (no db
++ * import): both the server search service (src/lib/customer-search.ts)
++ * and the two panel consumers (customers tab + new-visit picker) import
++ * THIS module, so the field list, labels, page sizes and sort keys have
++ * exactly ONE definition (Phase 15.7).
++ *
++ * Every field maps to REAL columns of the data model (Customer + the
++ * linked Holoo mirror ErpCustomer via LEFT JOIN) — nothing synthetic:
++ * fields that do not exist in the model are not listed.
++ */
++export interface CustomerSearchFieldDef {
++  /** stable key used on the wire (fields=a,b) */
++  key: string
++  /** Persian label for the UI */
++  label: string
++  /** SQL column expressions searched for this field (server-side use;
++   *  matched with contains-LIKE — a row matching ANY selected field
++   *  matches). 'c.' = Customer, 'e.' = ErpCustomer (LEFT JOIN). */
++  exprs: string[]
++  /** phone-style matching for this field (digits-only on both sides) */
++  phone?: boolean
++}
++
++export const CUSTOMER_SEARCH_FIELDS: CustomerSearchFieldDef[] = [
++  { key: 'name', label: 'نام', exprs: ['c."name"'] },
++  { key: 'lastName', label: 'نام خانوادگی', exprs: ['c."lastName"'] },
++  { key: 'title', label: 'عنوان / نام شرکت', exprs: ['c."title"', 'c."specialty"'] },
++  { key: 'managerName', label: 'مدیر / مسئول', exprs: ['c."managerName"'] },
++  { key: 'phone', label: 'موبایل / تلفن اصلی', exprs: ['c."phone"'], phone: true },
++  { key: 'phone2', label: 'تلفن ثابت', exprs: ['c."phone2"'], phone: true },
++  { key: 'address', label: 'آدرس', exprs: ['c."address"', 'c."district"'] },
++  { key: 'city', label: 'شهر', exprs: ['c."city"'] },
++  { key: 'province', label: 'استان', exprs: ['c."province"'] },
++  { key: 'postalCode', label: 'کد پستی', exprs: ['c."postalCode"'], phone: true },
++  { key: 'code', label: 'کد مشتری (هلو)', exprs: ['c."erpCode"', 'e."code"'], phone: true },
++  { key: 'sarfasl', label: 'کد سرفصل هلو', exprs: ['e."bedSarfasl"', 'e."besSarfasl"'], phone: true },
++  { key: 'nationalId', label: 'کد ملی', exprs: ['e."nationalId"'], phone: true },
++  { key: 'economicId', label: 'شناسه اقتصادی', exprs: ['e."economicId"'], phone: true },
++]
++
++export const CUSTOMER_SEARCH_FIELD_KEYS: string[] = CUSTOMER_SEARCH_FIELDS.map((f) => f.key)
++
++export const CUSTOMER_SEARCH_FIELD_LABELS: Record<string, string> = Object.fromEntries(
++  CUSTOMER_SEARCH_FIELDS.map((f) => [f.key, f.label]),
++)
++
++/** Parse + sanitize the `fields` parameter: unknown keys dropped; empty
++ *  result → ALL fields (the documented default). Duplicates removed. */
++export function parseSearchFields(raw: string | null | undefined): string[] {
++  if (!raw) return [...CUSTOMER_SEARCH_FIELD_KEYS]
++  const wanted = [...new Set(
++    raw.split(',').map((k) => k.trim()).filter((k) => CUSTOMER_SEARCH_FIELD_KEYS.includes(k)),
++  )]
++  return wanted.length ? wanted : [...CUSTOMER_SEARCH_FIELD_KEYS]
++}
++
++export const CUSTOMER_SEARCH_SORTS: Record<string, { col: string; label: string }> = {
++  name: { col: 'c."name" COLLATE NOCASE', label: 'نام' },
++  lastName: { col: 'c."lastName" COLLATE NOCASE', label: 'نام خانوادگی' },
++  createdAt: { col: 'c."createdAt"', label: 'تاریخ ثبت' },
++  updatedAt: { col: 'c."updatedAt"', label: 'آخرین به‌روزرسانی' },
++}
++
++export const CUSTOMER_SEARCH_PAGE_SIZES = [25, 50, 100, 200] as const
+diff --git a/src/lib/customer-search.ts b/src/lib/customer-search.ts
+new file mode 100644
+index 0000000..a9cee60
+--- /dev/null
++++ b/src/lib/customer-search.ts
+@@ -0,0 +1,270 @@
++import { db } from '@/lib/db'
++import {
++  CUSTOMER_SEARCH_FIELDS,
++  CUSTOMER_SEARCH_FIELD_KEYS,
++  CUSTOMER_SEARCH_SORTS,
++} from './customer-search-fields'
++
++export { parseSearchFields } from './customer-search-fields'
++export { CUSTOMER_SEARCH_PAGE_SIZES } from './customer-search-fields'
++
++/**
++ * Customer search — the ONE shared server-side search service for the
++ * panel (Phase 15.7, part 3/4/5/6).
++ *
++ * Used by BOTH consumers — the customers tab AND the new-visit form's
++ * customer picker — over the SAME API route (GET /api/customers/search)
++ * so an identical query + field selection produces IDENTICAL results in
++ * both places. There is exactly ONE search implementation: this lib.
++ *
++ * DESIGN (per the phase instruction):
++ *  * SERVER-SIDE everything: filtering, normalization, pagination
++ *    (LIMIT/OFFSET), and sorting all happen in SQL — the browser never
++ *    receives the full customer table, and never filters it in JS.
++ *  * NORMALIZATION is symmetric: the query is normalized in JS and every
++ *    searched column is normalized IN SQL with the identical REPLACE
++ *    chain (ی/ي, ک/ك, ا/أ/إ/آ, ة/ه, zero-width chars, Persian/Arabic
++ *    digits → ASCII) so a stored Arabic-YEH matches a typed Persian YEH
++ *    and vice versa. Partial (contains) matching via LIKE — never
++ *    equality-only.
++ *  * PHONE-STYLE queries additionally collapse to digits-only on both
++ *    sides (separators like + - ( ) space are dropped) so «۰۹۱۲…»,
++ *    «+98 912…» and «9121234567» all find the same row.
++ *  * FIELD SELECTION: the default is ALL fields; the caller may restrict
++ *    to any subset (multi-select). A record matching several fields is
++ *    returned ONCE (the WHERE is a single OR over the selected fields —
++ *    one row can only match once).
++ *  * INDEXES: contains-style LIKE '%…%' cannot use B-tree indexes (see
++ *    the phase report §7 — the honest evaluation). The indexes that DO
++ *    matter for this surface are added in this phase (name/createdAt/
++ *    updatedAt/active) and serve the ORDER BY + common filters; the scan
++ *    over the LIKE predicate is measured in the phase's perf test (2,300
++ *    rows: ~1-3 ms — SQLite table scans at MedPad scale).
++ *  * SECURITY: field keys and sort keys are validated against WHITELISTS
++ *    (never interpolated unsanitized); every VALUE is bound as a
++ *    parameter ($queryRaw tagged template) — SQL-injection-safe. The
++ *  route layer enforces admin auth + row scoping before this runs.
++ */
++
++// ── normalization (shared by query side AND — as the identical chain —
++//    the SQL column side) ─────────────────────────────────────────────
++
++/** Persian/Arabic character + digit folding for search. Applied to the
++ *  user's query on the server (and mirrored by sqlNormExpr below). */
++export function normalizeSearchText(s: string): string {
++  return s
++    .replace(/[\u200B-\u200F\u2060\uFEFF]/g, '') // zero-width joiners/marks/BOM
++    .replace(/[\u0640]/g, '') // tatweel/kashida
++    .replace(/ي/g, 'ی') // Arabic YEH → Persian YE
++    .replace(/ك/g, 'ک') // Arabic KAF → Persian KAF
++    .replace(/[أإآ]/g, 'ا')
++    .replace(/ة/g, 'ه')
++    .replace(/ؤ/g, 'و')
++    .replace(/ئ/g, 'ی')
++    .replace(/ٱ/g, 'ا')
++    .replace(/[۰٠]/g, '0')
++    .replace(/[۱١]/g, '1')
++    .replace(/[۲٢]/g, '2')
++    .replace(/[۳٣]/g, '3')
++    .replace(/[۴٤]/g, '4')
++    .replace(/[۵٥]/g, '5')
++    .replace(/[۶٦]/g, '6')
++    .replace(/[۷٧]/g, '7')
++    .replace(/[۸٨]/g, '8')
++    .replace(/[۹٩]/g, '9')
++    .replace(/\s+/g, ' ')
++    .trim()
++}
++
++/** Digits-only phone-form of a query (separators +86 / +98 / ( ) - space
++ *  dropped). Used when the query looks phone-like — the SAME collapse is
++ *  applied to phone-ish columns in SQL so both sides meet as digits. */
++export function normalizePhoneQuery(s: string): string {
++  return normalizeSearchText(s).replace(/[^0-9]/g, '')
++}
++
++// ── SQL normalization chain (the EXACT mirror of normalizeSearchText) ─
++
++const SQL_NORM_CHARS: ReadonlyArray<[string, string]> = [
++  ['\u200B', ''], ['\u200C', ''], ['\u200D', ''], ['\u200E', ''], ['\u200F', ''], ['\u2060', ''], ['\uFEFF', ''],
++  ['\u0640', ''],
++  ['ي', 'ی'], ['ك', 'ک'], ['أ', 'ا'], ['إ', 'ا'], ['آ', 'ا'], ['ة', 'ه'], ['ؤ', 'و'], ['ئ', 'ی'], ['ٱ', 'ا'],
++  ['۰', '0'], ['٠', '0'], ['۱', '1'], ['١', '1'], ['۲', '2'], ['٢', '2'], ['۳', '3'], ['٣', '3'],
++  ['۴', '4'], ['٤', '4'], ['۵', '5'], ['٥', '5'], ['۶', '6'], ['٦', '6'], ['۷', '7'], ['٧', '7'],
++  ['۸', '8'], ['٨', '8'], ['۹', '9'], ['٩', '9'],
++]
++
++/** The REPLACE() chain over a column expression, mirroring
++ *  normalizeSearchText (chars + digits; spaces are matched by LIKE's
++ *  %…% so no explicit collapse needed on the column side). */
++export function sqlNormExpr(col: string): string {
++  let e = `COALESCE(${col}, '')`
++  for (const [from, to] of SQL_NORM_CHARS) e = `REPLACE(${e}, ${q(from)}, ${q(to)})`
++  return e
++}
++
++/** Digits-only folding for phone-style columns (same collapse as
++ *  normalizePhoneQuery, applied in SQL). */
++export function sqlDigitsExpr(col: string): string {
++  // strip every non-digit by replacing the known separators + the
++  // whitespace class; SQLite has no regexp — the separator set covers the
++  // real-world phone formatting (space, dash, dot, parens, slash, +).
++  let e = sqlNormExpr(col)
++  for (const ch of [' ', '-', '.', '(', ')', '/', '+']) e = `REPLACE(${e}, ${q(ch)}, '')`
++  return e
++}
++
++function q(s: string): string {
++  // SQL string literal for the fixed (never user-supplied) constants
++  return "'" + s.replace(/'/g, "''") + "'"
++}
++
++// ── the search execution ──────────────────────────────────────────────
++
++export interface CustomerSearchParams {
++  /** the search phrase (already raw — normalized here) */
++  q: string
++  /** selected field keys (empty/undefined = all fields) */
++  fields?: string[]
++  /** 1-based page number */
++  page: number
++  /** page size (allowed 25/50/100/200 — enforced by the route) */
++  pageSize: number
++  /** sort key (whitelist: name|lastName|createdAt|updatedAt) */
++  sort?: string
++  /** asc | desc */
++  order?: 'asc' | 'desc'
++  /** optional equality filters (the tab's existing filter bar) */
++  type?: string
++  active?: 'all' | 'active' | 'inactive'
++  city?: string
++  /** only customers assigned to this employee */
++  employeeId?: string
++  /** only customers with NO assignment */
++  unassigned?: boolean
++}
++
++export interface CustomerSearchOutcome {
++  /** matched rows TOTAL (for the pager) */
++  total: number
++  /** the current page's customer ids (ordered) */
++  ids: string[]
++  /** 1-based current page */
++  page: number
++  pageSize: number
++  /** total pages (≥1 — an empty result is page 1 of 1) */
++  pages: number
++  /** the actual normalized query used (evidence for the perf report) */
++  normalizedQ: string
++  /** which fields were searched */
++  fields: string[]
++}
++
++/** Execute the shared search (ids only — the caller hydrates the rows via
++ *  Prisma with the SAME include shape as the classic list route). Throws
++ *  only on DB failure (the route maps that to a Persian 500). */
++export async function searchCustomers(params: CustomerSearchParams): Promise<CustomerSearchOutcome> {
++  const allFieldDefs = CUSTOMER_SEARCH_FIELDS
++  const wantedKeys = (params.fields ?? []).filter((k) => CUSTOMER_SEARCH_FIELD_KEYS.includes(k))
++  const activeFields = wantedKeys.length ? allFieldDefs.filter((f) => wantedKeys.includes(f.key)) : allFieldDefs
++
++  const normalizedQ = normalizeSearchText(params.q ?? '')
++  const digitsQ = normalizePhoneQuery(params.q ?? '')
++  const digitsLike = digitsQ.length >= 3 ? digitsQ : null
++
++  const whereParts: string[] = []
++  const values: Array<string | number> = []
++
++  if (normalizedQ) {
++    // one OR across every selected field; phone-style fields additionally
++    // get the digits-only LIKE so formatted numbers still match
++    const likes: string[] = []
++    for (const f of activeFields) {
++      for (const col of f.exprs) {
++        likes.push(`${sqlNormExpr(col)} LIKE ${ph(values, `%${normalizedQ}%`)}`)
++        if (f.phone && digitsLike) {
++          likes.push(`${sqlDigitsExpr(col)} LIKE ${ph(values, `%${digitsLike}%`)}`)
++        }
++      }
++    }
++    whereParts.push('(' + likes.join(' OR ') + ')')
++  }
++
++  if (params.type && params.type !== 'all') {
++    whereParts.push(`c."type" = ${ph(values, params.type)}`)
++  }
++  if (params.active === 'active') whereParts.push('c."active" = 1')
++  if (params.active === 'inactive') whereParts.push('c."active" = 0')
++  if (params.city && params.city !== 'all') {
++    whereParts.push(`${sqlNormExpr('c."city"')} = ${ph(values, normalizeSearchText(params.city))}`)
++  }
++  if (params.employeeId) {
++    whereParts.push(
++      `EXISTS (SELECT 1 FROM "Assignment" a WHERE a."customerId" = c."id" AND a."employeeId" = ${ph(values, params.employeeId)})`,
++    )
++  }
++  if (params.unassigned) {
++    whereParts.push(`NOT EXISTS (SELECT 1 FROM "Assignment" a WHERE a."customerId" = c."id")`)
++  }
++
++  const whereSql = whereParts.length ? 'WHERE ' + whereParts.join(' AND ') : ''
++
++  const pageSize = Math.max(1, Math.min(500, Math.floor(params.pageSize)))
++  const page = Math.max(1, Math.floor(params.page))
++  const offset = (page - 1) * pageSize
++
++  const sortKey = params.sort && CUSTOMER_SEARCH_SORTS[params.sort] ? params.sort : 'createdAt'
++  const orderDir = params.order === 'desc' ? 'DESC' : 'ASC'
++  const sortCol = CUSTOMER_SEARCH_SORTS[sortKey].col
++  // deterministic paging: the tie-breaker is the primary key
++  const orderBy = `${sortCol} ${orderDir}, c."id" ${orderDir}`
++
++  // count query (same WHERE, no ORDER BY — SQLite counts either way)
++  const countRows = await db.$queryRawUnsafe<Array<{ n: bigint | number }>>(
++    buildSql(`SELECT COUNT(*) AS n FROM "Customer" c LEFT JOIN "ErpCustomer" e ON e."erpCode" = c."erpCode" ${whereSql}`, values),
++    ...values,
++  )
++  const total = Number(countRows[0]?.n ?? 0)
++
++  // page query — ids only (hydration happens via Prisma afterwards).
++  // pageSize/page/offset are validated integers here — inlined as safe
++  // literals (Prisma raw binding of LIMIT is flaky across engines).
++  const pageValues = [...values]
++  const rows = await db.$queryRawUnsafe<Array<{ id: string }>>(
++    buildSql(
++      `SELECT c."id" FROM "Customer" c LEFT JOIN "ErpCustomer" e ON e."erpCode" = c."erpCode" ${whereSql} ORDER BY ${orderBy} LIMIT ${pageSize} OFFSET ${offset}`,
++      pageValues,
++    ),
++    ...pageValues,
++  )
++
++  const pages = Math.max(1, Math.ceil(total / pageSize))
++  return {
++    total,
++    ids: rows.map((r) => r.id),
++    page: Math.min(page, pages),
++    pageSize,
++    pages,
++    normalizedQ,
++    fields: activeFields.map((f) => f.key),
++  }
++}
++
++/** positional placeholder counter for the built SQL (SQLite '?') */
++function ph(values: Array<string | number>, v: string): string {
++  values.push(v)
++  return '?'
++}
++
++/** interpolate NOTHING user-supplied: only whitelisted identifiers and the
++ *  fixed REPLACE constants land in the text; every value is a '?' bound
++ *  through $queryRawUnsafe's parameter binding (same engine as the
++ *  tagged template — kept as a helper so the two calls stay identical). */
++function buildSql(sql: string, values: Array<string | number>): string {
++  // sanity guard: the statement's '?' count must equal the bound values
++  const marks = (sql.match(/\?/g) ?? []).length
++  if (marks !== values.length) {
++    throw new Error(`search SQL placeholder mismatch (${marks} markers vs ${values.length} values)`)
++  }
++  return sql
++}
+diff --git a/src/lib/holoo-sync.ts b/src/lib/holoo-sync.ts
+index f9d6c0c..713abbe 100644
+--- a/src/lib/holoo-sync.ts
++++ b/src/lib/holoo-sync.ts
+@@ -16,6 +16,8 @@ import {
+   fBool,
+   holooContentHash,
+   holooSafeError,
++  extractItems,
++  isPlainObject,
+ } from './holoo'
+ 
+ /**
+@@ -258,8 +260,18 @@ export async function getHolooSyncCheckpoint(source: HolooSourceKey): Promise<Ho
+ }
+ 
+ /** Persist a checkpoint + stamp lastSuccessAt. Called ONLY after the
+- *  source's data batch was processed and committed. */
+-async function saveHolooSyncCheckpoint(source: HolooSourceKey, cp: HolooSourceCheckpoint): Promise<void> {
++ *  source's data batch was processed and committed.
++ *  Phase 15.7 (Task 2.2) — a checkpoint write is NO LONGER silently
++ *  swallowed: on failure the function returns the SAFE error message
++ *  (null = saved) and the caller marks the section `checkpoint_failed`
++ *  (its own visible state, distinct from the fetch/processing state) and
++ *  demotes the section to at most 'partial' so a run with an unsaved
++ *  checkpoint is never reported as a complete success. Data safety is
++ *  unchanged: the data rows were already committed BEFORE this call, so
++ *  nothing is lost — only the resume edge failed to advance, and the next
++ *  run re-covers the same window idempotently (upserts by the stable key,
++ *  never duplicates). */
++async function saveHolooSyncCheckpoint(source: HolooSourceKey, cp: HolooSourceCheckpoint): Promise<string | null> {
+   const now = new Date()
+   try {
+     await db.holooSyncState.upsert({
+@@ -267,13 +279,35 @@ async function saveHolooSyncCheckpoint(source: HolooSourceKey, cp: HolooSourceCh
+       update: { checkpoint: JSON.stringify(cp), lastSuccessAt: now, lastAttemptAt: now, updatedAt: now },
+       create: { source, checkpoint: JSON.stringify(cp), lastSuccessAt: now, lastAttemptAt: now, updatedAt: now },
+     })
+-  } catch {
+-    /* checkpoint persistence is best-effort DIAGNOSTIC state — a failed
+-       write never fails the sync itself; the next run simply does another
+-       window/full pass (correctness is never lost, only efficiency). */
++    return null
++  } catch (e) {
++    // honesty over silence: the SAFE (credential-free) message is returned
++    // to the caller — surfaced in the section report + run errors, never
++    // swallowed, and never fatal for the data already saved.
++    return holooSafeError(e)
+   }
+ }
+ 
++/** Apply the Phase 15.7 checkpoint-failure verdict to a section: the
++ *  section keeps its fetch/processing counters but its state degrades to
++ *  'partial' (a run with an unsaved checkpoint is NOT a complete success)
++ *  and a distinct `checkpoint: 'checkpoint_failed'` marker + Persian note
++ *  + run error make the cause visible. Returns true when applied. */
++function applyCheckpointFailure(
++  sec: HolooSectionReport,
++  sourceFa: string,
++  safeErr: string | null,
++  addError: (e: unknown) => void,
++): boolean {
++  sec.checkpoint = 'checkpoint_failed'
++  const why = safeErr ? ` (${safeErr})` : ''
++  const msg = `ذخیره ایستگاه افزایشی منبع «${sourceFa}» ناموفق بود${why} — داده‌های همین اجرا ذخیره شده اما ایستگاه جلو نرفت؛ اجرای بعدی همان بازه را دوباره پوشش می‌دهد (بدون رکورد تکراری)`
++  sec.note = sec.note ? `${sec.note}؛ ${msg}` : msg
++  if (sec.status === 'success') sec.status = 'partial'
++  addError(msg)
++  return true
++}
++
+ /** Record an attempt WITHOUT advancing the window (a failed/incomplete
+  *  source leaves its checkpoint edge exactly where it was). */
+ async function markHolooSyncAttempt(source: HolooSourceKey): Promise<void> {
+@@ -327,13 +361,23 @@ export async function holooSourceStates(): Promise<HolooSourceStateView[]> {
+ }
+ 
+ /** Is a periodic FULL reconciliation due for this source?
+- *  reconcileDays <= 0 disables the periodic pass (pure windows); a missing
+- *  lastFullAt (first run after the Phase 15.6 upgrade) is always due. */
++ *  Phase 15.7 (Task 2.1) — the order of these two checks is the FIX:
++ *  a MISSING lastFullAt (no successful full pass EVER — first run after
++ *  install/upgrade) is ALWAYS due, even when reconcileDays = 0. The zero
++ *  value only disables the PERIODIC pass AFTER a successful full pass.
++ *  Pre-15.7 the `reconcileDays <= 0` check came first, so a fresh install
++ *  with reconcileDays=0 skipped its FIRST full pass and jumped straight
++ *  to windowed reads over a book it had never read — banned. Semantics:
++ *    No successful full pass (no lastFullAt) => full pass REQUIRED;
++ *    successful full pass + reconcileDays = 0 => no periodic full pass.
++ *  lastFullAt itself is stamped ONLY by a genuinely-COMPLETED full pass
++ *  (a failed/partial one leaves it unset — the next run retries), and an
++ *  incremental/window pass NEVER stamps it (see the section code below). */
+ function fullReconcileDue(cp: HolooSourceCheckpoint | null, reconcileDays: number): boolean {
+-  if (reconcileDays <= 0) return false
+-  if (!cp?.lastFullAt) return true
++  if (!cp?.lastFullAt) return true // never had a successful full pass → due NOW
++  if (reconcileDays <= 0) return false // zero disables only the PERIODIC pass
+   const last = Date.parse(cp.lastFullAt)
+-  if (!Number.isFinite(last)) return true
++  if (!Number.isFinite(last)) return true // corrupt timestamp → honestly due
+   return Date.now() - last > reconcileDays * DAY_MS
+ }
+ 
+@@ -394,7 +438,139 @@ export function chooseSarfasl(
+   return { sarfasl: null, side: null }
+ }
+ 
+-// ── Jalali/Gregorian/epoch tolerant date parsing ─────────────────────
++// ── Phase 15.7 (Task 2.3) — the precise GetCustPay response classification
++//
++// The owner's live evidence (Phase 15.5): 2,298 requests answered HTTP 200
++// with the body `{}` — the old code counted that as "unrecognized" at best
++// or nothing at all, with no per-request evidence of WHAT came back. The
++// sync now classifies EVERY per-Sarfasl response into EXACTLY one of TEN
++// states before any processing decision, and publishes the class of each
++// request (counters + per-request diagnostics for the failed/unknown ones
++// only — no credentials, no PII, no response VALUES are ever logged).
++export type GetCustPayClass =
++  | 'valid_records'      // 200 + recognized business list with ≥1 payment record
++  | 'valid_no_records'   // 200 + recognized list, but NO record carries payment fields
++  | 'valid_empty_list'   // 200 + recognized EMPTY business list (e.g. {"CustPay":[]})
++  | 'empty_object'       // 200 + `{}` — UNKNOWN (NOT proof of a zero balance!)
++  | 'null_body'          // 200 + literal null
++  | 'string_body'        // 200 + a string body (no known contract)
++  | 'unknown_structure'  // 200 + an object we cannot map to any known contract
++  | 'service_error'      // 200 + a service error envelope (State/ErrorCode/…)
++  | 'http_error'         // non-2xx HTTP status (fetch threw)
++  | 'timeout'            // network timeout (fetch threw)
++
++export const GETCUSTPAY_CLASSES: readonly GetCustPayClass[] = [
++  'valid_records', 'valid_no_records', 'valid_empty_list', 'empty_object',
++  'null_body', 'string_body', 'unknown_structure', 'service_error',
++  'http_error', 'timeout',
++]
++
++export const GETCUSTPAY_CLASSES_FA: Record<GetCustPayClass, string> = {
++  valid_records: 'پاسخ معتبر دارای رکورد پرداخت',
++  valid_no_records: 'پاسخ معتبر بدون رکورد پرداخت',
++  valid_empty_list: 'پاسخ معتبر خالی',
++  empty_object: 'پاسخ خالی {} (ناشناخته)',
++  null_body: 'پاسخ null',
++  string_body: 'پاسخ رشته‌ای',
++  unknown_structure: 'ساختار ناشناخته',
++  service_error: 'خطای سرویس',
++  http_error: 'خطای HTTP',
++  timeout: 'مهلت پاسخ (Timeout)',
++}
++
++/** The service-error envelope keys (case-insensitive; a 200 body whose
++ *  keys are a subset of these and carry no business wrapper). */
++const SERVICE_ERROR_KEYS = new Set(['state', 'errorcode', 'error', 'message', 'err', 'errormessage'])
++/** Payment-record field hints — a record with ANY of these (case-insensitive)
++ *  counts as a payment record for the classification. */
++const PAYMENT_FIELD_HINTS = new Set([
++  'price', 'amount', 'mandeh', 'mande', 'balance', 'date', 'docdate',
++  'code', 'sanadcode', 'doccode', 'name', 'comment', 'description',
++])
++
++/** Classify ONE GetCustPay response body + extraction result.
++ *  Pure (no IO) — exported for unit tests. The HTTP-status dimension is
++ *  folded in by the caller (http_error/timeout only arrive as throws). */
++export function classifyGetCustPayBody(
++  raw: unknown,
++  extraction: { kind: string; count: number },
++): GetCustPayClass {
++  if (raw === null) return 'null_body'
++  if (typeof raw === 'string') return 'string_body'
++  if (Array.isArray(raw)) {
++    // a direct array IS the documented business list
++    if (raw.length === 0) return 'valid_empty_list'
++    const objItems = raw.filter(isPlainObject)
++    return objItems.length > 0 && hasPaymentRecords(objItems) ? 'valid_records' : 'valid_no_records'
++  }
++  if (typeof raw !== 'object') return 'unknown_structure' // number/boolean/…
++  const keys = Object.keys(raw as Record<string, unknown>)
++  if (keys.length === 0) return 'empty_object' // `{}` — NEVER a zero-balance proof
++  const lower = keys.map((k) => k.toLowerCase())
++  // service-error envelope: all keys are error-ish and no business wrapper
++  const allService = lower.every((k) => SERVICE_ERROR_KEYS.has(k))
++  if (allService) return 'service_error'
++  // recognized extraction paths (array/wrapped/single) → the business list
++  if (extraction.kind === 'array' || extraction.kind === 'wrapped' || extraction.kind === 'single') {
++    if (extraction.count === 0) return 'valid_empty_list'
++    const items = extractItems(raw)
++    return hasPaymentRecords(items) ? 'valid_records' : 'valid_no_records'
++  }
++  return 'unknown_structure'
++}
++
++function hasPaymentRecords(items: Record<string, unknown>[]): boolean {
++  return items.some((rec) => Object.keys(rec).some((k) => PAYMENT_FIELD_HINTS.has(k.toLowerCase())))
++}
++
++/** One FAILED/UNKNOWN per-Sarfasl request's structured diagnostic — the
++ *  11 evidence items of the Phase 15.7 Task 2.3 contract, all
++ *  non-sensitive (field NAMES and counts only — never values, never the
++ *  Authorization header, never the response body itself). */
++export interface GetCustPayDiag {
++  /** the requested Sarfasl account code (an accounting code, not PII) */
++  sarfasl: string
++  /** HTTP status (null = request threw before a response) */
++  httpStatus: number | null
++  /** JS type of the parsed body: object/array/string/null/number/… */
++  bodyType: string
++  /** top-level key NAMES (≤8) */
++  keys: string[]
++  /** top-level key count */
++  keyCount: number
++  /** records present in the response as received (null = unknowable) */
++  received: number | null
++  /** extracted (valid, plain-object) record count */
++  extracted: number
++  /** approximate body length (JSON.stringify length — size evidence) */
++  bodyLen: number
++  /** the assigned classification */
++  klass: GetCustPayClass
++  /** why nothing was applied (short Persian reason) */
++  reason: string
++  /** how many customers share this Sarfasl (affected scope) */
++  customers: number
++}
++
++export const GETCUSTPAY_DIAG_CAP = 40
++
++/** The Persian reason for a classification outcome (why nothing/only
++ *  partial evidence was applied to the balance). */
++export function getGetCustPayReasonFa(k: GetCustPayClass): string {
++  switch (k) {
++    case 'valid_records': return 'رکوردها استخراج و ذخیره شد'
++    case 'valid_no_records': return 'ساختار معتبر بود اما رکوردی با فیلد پرداخت نداشت — ماندهٔ قبلی دست نخورد'
++    case 'valid_empty_list': return 'لیست خالی معتبر — ماندهٔ قبلی دست نخورد (خالی به‌عنوان صفر تعبیر نشد)'
++    case 'empty_object': return 'پاسخ {} ناشناخته است — به‌عنوان ماندهٔ صفر تفسیر نشد و دادهٔ قبلی حفظ شد'
++    case 'null_body': return 'پاسخ null — دادهٔ قبلی حفظ شد'
++    case 'string_body': return 'پاسخ رشته‌ای بدون قرارداد — دادهٔ قبلی حفظ شد'
++    case 'unknown_structure': return 'ساختار پاسخ شناسایی نشد — دادهٔ قبلی حفظ شد'
++    case 'service_error': return 'سرویس خطا گزارش کرد — دادهٔ قبلی حفظ شد'
++    case 'http_error': return 'درخواست با خطای HTTP ناموفق بود — دادهٔ قبلی حفظ شد'
++    case 'timeout': return 'درخواست در مهلت زمانی جواب نگرفت — دادهٔ قبلی حفظ شد'
++  }
++}
++
+ export function parseHolooDate(v: unknown, fallback: Date): Date {
+   if (v === null || v === undefined) return fallback
+   if (typeof v === 'number' && Number.isFinite(v)) {
+@@ -517,6 +693,25 @@ export interface HolooSectionReport {
+   sarfaslBed?: number
+   sarfaslBes?: number
+   noSarfasl?: number
++  /** ── Phase 15.7 (Task 2.2) — the checkpoint write's OWN state, reported
++   *  independently of the fetch/process status above:
++   *  'saved'          the resume edge + lastFullAt advanced durably;
++   *  'checkpoint_failed' the data batch was processed but the checkpoint
++   *                   write failed (see note + errors — next run re-covers
++   *                   the window idempotently). Absent = no checkpoint
++   *  semantics for this section/pass (not_run / changed-accounts passes). */
++  checkpoint?: 'saved' | 'checkpoint_failed'
++  /** ── Phase 15.7 (Task 2.3) — payments-only: the GetCustPay response
++   *  classification counters (10 classes; see GETCUSTPAY_CLASSES_FA) and
++   *  per-request diagnostics for the FAILED/UNKNOWN requests only (bounded,
++   *  credential/PII-free: sarfasl code, http status, shape, keys, counts). */
++  payClasses?: Record<string, number>
++  payDiag?: GetCustPayDiag[]
++  /** ── Phase 15.7 (Task 2.4) — payments-only: the Sarfasl codes whose
++   *  request failed (bounded ≤ 40) — per-sarfasl errors are individually
++   *  visible and retryable on the next pass, and they never affect the
++   *  other Sarfasls' stored results. */
++  failedSarfasls?: string[]
+ }
+ 
+ /** Phase 15.5 — one invoice date window's independent result. */
+@@ -1042,7 +1237,10 @@ async function doSync(
+         if (sec.strategy === 'full' || sec.strategy === 'window-fallback') {
+           next.lastFullAt = new Date().toISOString()
+         }
+-        await saveHolooSyncCheckpoint('customers', next)
++        // Phase 15.7 (Task 2.2) — a failed checkpoint write is VISIBLE
++        const saveErr = await saveHolooSyncCheckpoint('customers', next)
++        if (saveErr) applyCheckpointFailure(sec, 'مشتریان', saveErr, addError)
++        else sec.checkpoint = 'saved'
+       } else {
+         await markHolooSyncAttempt('customers')
+       }
+@@ -1199,7 +1397,10 @@ async function doSync(
+         if (sec.strategy === 'full' || sec.strategy === 'window-fallback') {
+           next.lastFullAt = new Date().toISOString()
+         }
+-        await saveHolooSyncCheckpoint('products', next)
++        // Phase 15.7 (Task 2.2) — a failed checkpoint write is VISIBLE
++        const saveErr = await saveHolooSyncCheckpoint('products', next)
++        if (saveErr) applyCheckpointFailure(sec, 'کالاها', saveErr, addError)
++        else sec.checkpoint = 'saved'
+       } else {
+         await markHolooSyncAttempt('products')
+       }
+@@ -1486,7 +1687,10 @@ async function doSync(
+       if (!isIncrementalBattery) {
+         next.lastFullAt = new Date().toISOString()
+       }
+-      await saveHolooSyncCheckpoint('invoices', next)
++      // Phase 15.7 (Task 2.2) — a failed checkpoint write is VISIBLE
++      const saveErr = await saveHolooSyncCheckpoint('invoices', next)
++      if (saveErr) applyCheckpointFailure(sec, 'فاکتورها', saveErr, addError)
++      else sec.checkpoint = 'saved'
+     } else {
+       await markHolooSyncAttempt('invoices')
+     }
+@@ -1645,12 +1849,61 @@ async function doSync(
+     // Phase 15.6 — batched unchanged touch for ErpPayment rows (the
+     // per-row lastSyncedAt write is replaced by ONE updateMany per run)
+     const unchangedPaymentIds: string[] = []
++    // Phase 15.7 (Task 2.3/2.4) — the per-request classification ledger:
++    // EVERY request is counted into exactly one of the 10 classes; the
++    // failed/unknown ones additionally leave the 11-item structured
++    // diagnostic (no PII, no response values). The shared-Sarfasl rule
++    // stays: ONE request per UNIQUE account code, applied to EVERY
++    // customer sharing it; a failing Sarfasl never blocks the others and
++    // is individually listed (failedSarfasls — visible + retryable next
++    // pass).
++    const payClasses: Record<string, number> = {}
++    const payDiag: GetCustPayDiag[] = []
++    const failedSarfasls: string[] = []
++    // Phase 15.7 — requests with NO usable response (thrown OR answered
++    // an unknown/error class). Counted ONCE per request — never double
++    // counted through both the catch and the class ledger.
++    let unusableRequests = 0
++    const UNUSABLE_CLASSES: ReadonlySet<string> = new Set([
++      'empty_object', 'null_body', 'string_body', 'unknown_structure', 'service_error',
++    ])
++    const classDiag = (klass: GetCustPayClass, reason: string | null, pay: HolooListResult | null, he: HolooError | null, sarfasl: string) => {
++      payClasses[klass] = (payClasses[klass] ?? 0) + 1
++      const keepDiag = klass !== 'valid_records' && klass !== 'valid_no_records' && klass !== 'valid_empty_list'
++      if (keepDiag && payDiag.length < GETCUSTPAY_DIAG_CAP) {
++        const raw = pay?.raw
++        const keys = isPlainObject(raw) ? Object.keys(raw).slice(0, 8) : []
++        const bodyLen = (() => {
++          try {
++            return raw === undefined ? 0 : JSON.stringify(raw)?.length ?? 0
++          } catch {
++            return -1
++          }
++        })()
++        payDiag.push({
++          sarfasl,
++          httpStatus: he?.status ?? pay?.status ?? null,
++          bodyType: Array.isArray(raw) ? 'array' : raw === null ? 'null' : typeof raw,
++          keys,
++          keyCount: keys.length,
++          received: pay?.extraction.receivedCount ?? null,
++          extracted: pay?.extraction.count ?? 0,
++          bodyLen,
++          klass,
++          reason: reason ?? getGetCustPayReasonFa(klass),
++          customers: sarfaslToCustomers.get(sarfasl)?.length ?? 0,
++        })
++      }
++      if (keepDiag && failedSarfasls.length < 40 && !failedSarfasls.includes(sarfasl)) failedSarfasls.push(sarfasl)
++    }
+     for (const sarfasl of uniqueSarfasls) {
++      let pay: HolooListResult | null = null
++      let he: HolooError | null = null
+       try {
+         // the DOCUMENTED request: ONLY `code` = the Sarfasl account code.
+         // `customerErpCode` (undocumented, pre-15.5) is GONE — a
+         // non-contract parameter is not sent on a guess.
+-        const pay = await client.get('Report/GetCustPay', { code: sarfasl })
++        pay = await client.get('Report/GetCustPay', { code: sarfasl })
+         if (pay.extraction.kind === 'unrecognized') unrecognizedPay++
+         if (sec.httpStatus === null) sec.httpStatus = pay.status
+         sec.received = (sec.received ?? 0) + (pay.extraction.receivedCount ?? 0)
+@@ -1658,6 +1911,11 @@ async function doSync(
+         if (pay.extraction.pagination?.detected && !sec.pagination?.detected) {
+           sec.pagination = pay.extraction.pagination
+         }
++        // ── Phase 15.7 classification of THIS response (before any data
++        //    decision — the ledger is filled even when nothing is stored)
++        const klass = classifyGetCustPayBody(pay.raw, pay.extraction)
++        classDiag(klass, null, pay, null, sarfasl)
++        if (UNUSABLE_CLASSES.has(klass)) unusableRequests++
+         // the report belongs to EVERY customer sharing this Sarfasl
+         for (const erpCode of sarfaslToCustomers.get(sarfasl) ?? []) {
+           const fallbackDate = new Date()
+@@ -1700,12 +1958,13 @@ async function doSync(
+               sec.unchanged++
+             }
+           }
+-          // refresh the customer's balance from the report — ONLY on a
+-          // successfully extracted report (Phase 15.6: an unrecognized or
+-          // failed response NEVER overwrites a previously verified balance;
+-          // pay.items is empty for unrecognized bodies so latestMandeh stays
+-          // null and the guard below is structural)
+-          if (pay.extraction.kind !== 'unrecognized' && latestMandeh !== null) {
++          // refresh the customer's balance from the report — ONLY when the
++          // classified response carried actual payment records with a Mandeh
++          // field (Phase 15.7: unknown/empty/error classes NEVER overwrite
++          // a previously verified balance — `{}` in particular is NOT a
++          // zero-balance proof; old balances are kept until a VALID record
++          // arrives).
++          if (klass === 'valid_records' && latestMandeh !== null) {
+             await db.erpCustomer.update({
+               where: { erpCode },
+               data: { mandeh: latestMandeh, lastSyncedAt: new Date() },
+@@ -1715,11 +1974,28 @@ async function doSync(
+       } catch (e) {
+         addError(e)
+         sec.fetchErrors = (sec.fetchErrors ?? 0) + 1
++        he = e instanceof HolooError ? e : null
++        unusableRequests++
++        // Phase 15.7 — the thrown dimension folds into the classification
++        // ledger (http_error / timeout / network → per-request diag)
++        const klass: GetCustPayClass = he
++          ? he.kind === 'timeout'
++            ? 'timeout'
++            : he.kind === 'http' || he.kind === 'auth'
++              ? 'http_error'
++              : 'unknown_structure'
++          : 'unknown_structure'
++        classDiag(klass, he ? `[${he.kind}] ${he.message.slice(0, 80)}` : null, null, he, sarfasl)
+       }
+       processed++
+       if (processed % HEARTBEAT_EVERY === 0) await heartbeat()
+       await new Promise((r) => setTimeout(r, paymentDelayMs()))
+     }
++    // Phase 15.7 — publish the ledger on the section (counters ALWAYS; the
++    // ≤40 failed/unknown diags + ≤40 failed Sarfasls as bounded evidence)
++    sec.payClasses = payClasses
++    sec.payDiag = payDiag
++    sec.failedSarfasls = failedSarfasls
+     sec.fetchMs = Date.now() - t0
+     // Task 12.1 — unextractable per-Sarfasl reports are ONE honest summary
+     // error (per-report spam would drown the 20-error cap)
+@@ -1745,26 +2021,43 @@ async function doSync(
+     // failing means the section did NOTHING useful (error); SOME failing =
+     // partial. Customers without a Sarfasl never became requests — they are
+     // honest noSarfasl evidence, not failures, not successes.
+-    const failedFetches = (sec.fetchErrors ?? 0) + unrecognizedPay
++    // Phase 15.7 — `unusableRequests` is the exact per-request failure
++    // count (thrown requests + answered-but-unusable bodies: {} / null /
++    // string / unknown structure / service error) — never double counted.
++    const unknownClasses = (payClasses['empty_object'] ?? 0) + (payClasses['null_body'] ?? 0) +
++      (payClasses['string_body'] ?? 0) + (payClasses['unknown_structure'] ?? 0) +
++      (payClasses['service_error'] ?? 0) + (payClasses['http_error'] ?? 0) + (payClasses['timeout'] ?? 0)
++    const failedFetches = unusableRequests
+     if (uniqueSarfasls.length > 0 && failedFetches >= uniqueSarfasls.length) {
+       sec.status = 'error'
+-      sec.note = `گزارش پرداخت هیچ‌یک از ${uniqueSarfasls.length} سرفصل این اجرا دریافت نشد`
++      sec.note = `گزارش پرداخت هیچ‌یک از ${uniqueSarfasls.length} سرفصل این اجرا قابل استفاده نبود`
+     } else {
+       sec.status = failedFetches > 0 ? 'partial' : 'success'
+     }
++    if (unknownClasses > 0 && sec.status !== 'error') {
++      sec.note = sec.note
++        ? `${sec.note}؛ ${unknownClasses} پاسخ GetCustPay قابل تفسیر نبود (ماندهٔ قبلی حفظ شد)`
++        : `${unknownClasses} پاسخ GetCustPay قابل تفسیر نبود (ماندهٔ قبلی حفظ شد)`
++    }
+     if (capped) sec.note = sec.note ?? `سقف ${PAYMENT_MAX_CUSTOMERS} مشتری`
+     // Phase 15.6 — checkpoint: ONLY a CLEAN FULL reconciliation advances
+     // lastFullAt (a partial/incomplete pass retries the full read next
+     // time — never past a failed batch; a changed-accounts pass has no
+     // checkpoint semantics to advance: the change set is recomputed from
+     // the invoices of each run).
++    // Phase 15.7 (Task 2.2) — the save itself is now tracked: a failed
++    // checkpoint write marks the section 'checkpoint_failed' + 'partial'
++    // (never a complete success without the durable edge) — the DATA of
++    // this run is already committed and is never rolled back.
+     if (fullPass && sec.status === 'success' && uniqueSarfasls.length > 0) {
+-      await saveHolooSyncCheckpoint('payments', {
++      const saveErr = await saveHolooSyncCheckpoint('payments', {
+         v: 1,
+         ...payCp,
+         lastFullAt: new Date().toISOString(),
+         lastReceived: sec.received ?? 0,
+       })
++      if (saveErr) applyCheckpointFailure(sec, 'پرداخت‌ها', saveErr, addError)
++      else sec.checkpoint = 'saved'
+     } else if (fullPass) {
+       await markHolooSyncAttempt('payments')
+     }
+@@ -2018,6 +2311,23 @@ function parseSections(s: string | null): Record<string, HolooSectionView> | nul
+         sarfaslBed: typeof r.sarfaslBed === 'number' ? r.sarfaslBed : undefined,
+         sarfaslBes: typeof r.sarfaslBes === 'number' ? r.sarfaslBes : undefined,
+         noSarfasl: typeof r.noSarfasl === 'number' ? r.noSarfasl : undefined,
++        // ── Phase 15.7 fields (defensive: older rows simply lack them) —
++        // the checkpoint write's OWN state, the GetCustPay class ledger,
++        // the bounded per-request diagnostics, and the failed-Sarfasl list
++        checkpoint:
++          r.checkpoint === 'saved' || r.checkpoint === 'checkpoint_failed'
++            ? r.checkpoint
++            : undefined,
++        payClasses:
++          r.payClasses && typeof r.payClasses === 'object' && !Array.isArray(r.payClasses)
++            ? (r.payClasses as Record<string, number>)
++            : undefined,
++        payDiag: Array.isArray(r.payDiag)
++          ? (r.payDiag as GetCustPayDiag[]).slice(0, GETCUSTPAY_DIAG_CAP)
++          : undefined,
++        failedSarfasls: Array.isArray(r.failedSarfasls)
++          ? (r.failedSarfasls as string[]).slice(0, 40)
++          : undefined,
+       }
+     }
+     return Object.keys(out).length ? out : null
+diff --git a/src/lib/holoo.ts b/src/lib/holoo.ts
+index b24237d..9a55ca2 100644
+--- a/src/lib/holoo.ts
++++ b/src/lib/holoo.ts
+@@ -424,7 +424,7 @@ const RECORD_FIELD_HINTS = new Set([
+   'economicid', 'mobile', 'tel', 'city', 'ostan', 'address', 'email',
+ ])
+ 
+-function isPlainObject(v: unknown): v is Record<string, unknown> {
++export function isPlainObject(v: unknown): v is Record<string, unknown> {
+   return !!v && typeof v === 'object' && !Array.isArray(v)
+ }
+ 

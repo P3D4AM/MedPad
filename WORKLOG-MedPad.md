@@ -2290,3 +2290,21 @@ Z2 همه-بی‌کلید → «ناموفق» صادق + نام فیلدها + 
 - **تست‌های واقعی:** safety ۳۲/۳۲ (S9 با P156_SAFETY_FULL=1 شامل ۹۲/۹۲) · فاز ۱۵.۶ ۹۲/۹۲ (پیش‌فرض) · upgrade ۲۴/۲۴ · فاز ۱۵.۵ ۴۲/۴۲ · zero-sync ۵۴/۵۴ · kardex ۸۲/۸۲ · parity ۵۹/۵۹ · test-holoo ۱۹۰/۱۹۰ · discovery ۴۰+۳۲ · run-all ALL-SUITES-PASS (۱۱ سوئیت؛ ارتقا در آن dev.8→dev.9 واقعی) · build EQUIVALENT + hardening ۸۰/۸۰ + tsc CLEAN. `main` دست‌نخورده؛ فقط develop.
 - **نسخه:** APP-VERSION/install.mjs/wizard.mjs/server-manager.mjs = 1.9.16-dev.9؛ install.bat (CRLF=۱۹۲ حفظ)؛ README/PROGRESS/CHECKLIST به‌روز. گزارش: `HOLOO-PHASE15.6.1-AUDIT-FIX-REPORT-fa.md`. بدون APK جدید (صفر تغییر اندروید)؛ بدون وصلهٔ زنجیره (صفر تغییر پنل).
 - **رکورد انتشار v1.9.16-dev.9 (Dec 17):** Pre-release id **486445191** (تگ روی کامیت `b5b4092`؛ ۵ asset: ZIP ۱۴۶٬۴۰۶٬۴۴۲ بایت / ۳٬۲۳۰ مدخل SHA-256 `9a78274c…44a5a` + SHA256SUMS + SHA1SUMS + `HOLOO-PHASE15.6.1-AUDIT-FIX-REPORT-fa.md` + `HOLOO-PHASE15.6-LIVE-TEST-GUIDE-fa.md` dev.9) — هر ۵ asset دانلود-برگشتی هش/حجم/unzip -t تأیید؛ digest گیت‌هاب ZIP دقیقاً SHA-256 محلی؛ develop = `b5b4092`؛ `main` دست‌نخورده؛ بدون force-push؛ بدون APK جدید.
+
+## Task 82 — فاز ۱۵.۷: تکمیل اصلاحات قابلیت اطمینان سینک هلو + بهینه‌سازی/جستجوی مشتریان (دستور مالک Dec 20) — v1.9.16-dev.10
+
+مأموریت (نسخهٔ توسعه‌یافتهٔ فاز ۱۵.۷): اصلاحات ریشه‌ای ۲.۱–۲.۷ سینک هلو + صفحه‌بندی سرور-سایت تب مشتریان + جستجوی پیشرفتهٔ AJAX + API جستجوی مشترک + استفادهٔ مشترک در فرم بازدید جدید + بهینه‌سازی دیتابیس + تست‌های الزامی + Build/بسته/انتشار v1.9.16-dev.10.
+
+### انجام‌شده
+- **هم‌ترازی اولیه (بخش ۱ دستور):** کلون محلی ۵۴ کامیت عقب بود؛ تغییرات uncommitted فقط فایل‌های فاز ۱۱ بود که بایت‌به‌بایت با ریموت یکسان بودند (hash dc617ee…) → حفظ در stash@{0} + بکاپ فایل؛ هم‌ترازی با fast-forward (بدون reset --hard/force)؛ working tree تمیز؛ **فاز ۱۵.۷ از قبل پیاده نشده بود** — پیاده‌سازی از صفر روی کد ۱۵.۶.
+- **(۲.۱) fullReconcileDue:** ترتیب بررسی‌ها — `!lastFullAt` پیش از `reconcileDays<=0`؛ Full Pass اولیه حتی با ۰؛ Full ناقص مهر نمی‌زند (Retry کامل)؛ افزایشی هرگز lastFullAt نمی‌زند.
+- **(۲.۲) Checkpoint:** saveHolooSyncCheckpoint پیام امن برمی‌گرداند؛ `checkpoint_failed` مستقل + تنزل ناقص + یادداشت فارسی + خطای اجرا؛ داده حفظ؛ بازیابی idempotent (`saved`).
+- **(۲.۳) GetCustPay:** classifyGetCustPayBody (۱۰ طبقه) + payClasses + payDiag (۱۱ قلم، بدون PII، سقف ۴۰) + failedSarfasls (≤۴۰)؛ `{}` هرگز صفر نیست؛ استنتاج وضعیت پاسخ‌های ناشناخته = شکست.
+- **(۲.۵) UI HolooTab:** ستون ایستگاه + دفتر طبقه‌بندی + سرفصل‌های ناموفق + خطای درخواست + شفاف‌سازی موفق-کلی.
+- **(بخش‌های ۳–۷) جستجو:** customer-search.ts + customer-search-fields.ts (۱۴ فیلد واقعی) + route /api/customers/search؛ CustomersTab بازنویسی (AJAX/Debounce ۳۰۰ms/AbortController/صفحه‌بندی ۲۵/۵۰/۱۰۰/۲۰۰/مرتب‌سازی سرور-سایت/انتخابگر فیلد/حفظ فیلترها)؛ CustomerSearchPicker مشترک در PlansTab (فرم بازدید + فیلتر مشتری؛ حذف fetch کل)؛ ایندکس‌های name/lastName/createdAt/updatedAt/active/type + ErpCustomer.code (schema + DDL بوت CUSTOMER_SEARCH_PHASE157_DDL).
+- **سوئیت‌های جدید:** `test-holoo-phase157.sh` **۶۴/۶۴** (A1-A5/B1-B2/C1-C5/D1-D3/E1-E4 — همهٔ ۲۰ سناریوی الزامی؛ mock خاموش/raw mode افزوده شد) و `test-customer-search157.sh` **۴۶/۴۶** (S1-S20 + P1/S2 + تزریق SQL + 401 + عملکرد: خالی ۶ms/نام ۳۸۷ms/آدرس ۱۸۰ms/تلفن ۵۷۵ms روی ۲٬۵۰۶ مشتری مصنوعی؛ همیشه ≤pageSize ردیف).
+- **رگرسیون:** holoo ۱۹۰/۱۹۰ · phase155 ۴۲/۴۲ · **phase156 ۹۲/۹۲ (اصلاح fullReconcileDue سازگار)** · customer360 ۴۶/۴۶ · planned-visit ۵۰/۵۰ · v1912 ۴۶/۴۶ · functional-core ۳۴/۳۴.
+- **بیلد:** زنجیرهٔ ۳۱-پچی fresh (تولیدپذیر) — tsc CLEAN · next build موفق · **hardening ۹۴/۹۴** (۱۴ بررسی جدید) · باندل در app/panel/.next ترویج شد؛ نسخه‌ها → dev.10.
+- **مستندات:** `HOLOO-PHASE15.7-RELIABILITY-FIX-REPORT-fa.md` (۱۹ پرسش اجباری) · `HOLOO-PHASE15.7-GUIDES-fa.md` (۵ راهنمای الزامی) · `docs/CUSTOMER-SEARCH-API-fa.md` · README-fa/PROGRESS/CHECKLIST.
+- **محدودیت‌های صادقانه:** تست زندهٔ هلو انجام نشد (دسترسی نداریم؛ Window-Request ≠ Verified-Incremental اعلام می‌شود)؛ LIKE از ایندکس استفاده نمی‌کند (مستند + اندازه‌گیری)؛ بدون APK جدید؛ مصرف حافظهٔ مرورگر اندازه‌گیری مستقیم نشد (شواهد جانشین: ≤۵۰ ردیف/پاسخ).
+- **رکورد انتشار v1.9.16-dev.10 (Dec 20):** در ادامه ثبت می‌شود (Release/تگ/چک‌سام پس از انتشار در PROGRESS/اینجا تکمیل شد).

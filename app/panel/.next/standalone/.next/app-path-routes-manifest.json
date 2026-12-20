@@ -47,6 +47,7 @@
   "/api/customers/[id]/profile/route": "/api/customers/[id]/profile",
   "/api/customers/[id]/route": "/api/customers/[id]",
   "/api/customers/route": "/api/customers",
+  "/api/customers/search/route": "/api/customers/search",
   "/api/employees/[id]/deactivate/route": "/api/employees/[id]/deactivate",
   "/api/employees/[id]/reactivate/route": "/api/employees/[id]/reactivate",
   "/api/employees/[id]/route": "/api/employees/[id]",

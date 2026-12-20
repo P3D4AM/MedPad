@@ -430,6 +430,12 @@
       "namedRegex": "^/api/customers(?:/)?$"
     },
     {
+      "page": "/api/customers/search",
+      "regex": "^/api/customers/search(?:/)?$",
+      "routeKeys": {},
+      "namedRegex": "^/api/customers/search(?:/)?$"
+    },
+    {
       "page": "/api/employees",
       "regex": "^/api/employees(?:/)?$",
       "routeKeys": {},

@@ -372,6 +372,10 @@ const server = http.createServer((req, res) => {
       // failure, NEVER "successfully fetched empty payments".
       const pm = (state.modes && state.modes.GetCustPay) || 'real'
       if (pm === 'emptyobj') return json(200, {})
+      // Phase 15.7 — 'raw': serve state.rawGetCustPay AS-IS (null body,
+      // a JSON string, a service-error envelope, an unknown object …)
+      // so the classification suite can exercise EVERY response class.
+      if (pm === 'raw') return json(200, state.rawGetCustPay)
       if (state.failPay) return json(500, { error: 'simulated GetCustPay outage (MOCK)' })
       // Phase 15.5 — the DOCUMENTED parameter ONLY: `code` = کد سرفصل.
       // (the pre-15.5 undocumented customerErpCode spelling is no longer

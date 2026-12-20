@@ -138,7 +138,24 @@
 #           parameter is removed. The connection battery grows to 9 probes:
 #           T1-b (7-day window, no type) + T1-c (window+type) invoice
 #           probes and the P2 Bed/Bes Sarfasl pair — the owner's live
-#           experiments, one click — last)
+#           experiments, one click) →
+#           phase15-7-reliability-customer-search (Task / Phase 15.7, Dec
+#           2026: the sync-RELIABILITY root fixes + the shared customer
+#           search. fullReconcileDue ORDER fixed (no lastFullAt ⇒ full pass
+#           required even when reconcileDays=0 — zero only disables the
+#           PERIODIC pass); saveHolooSyncCheckpoint failures are no longer
+#           swallowed (checkpoint_failed state + ناقص + Persian note —
+#           fetch success and checkpoint save are two independent states);
+#           every GetCustPay response classified into TEN states ({} is
+#           NEVER a zero-balance proof — old balances kept until a VALID
+#           record arrives) with per-request non-PII diagnostics + failed
+#           Sarfasl lists; the tab shows per-source checkpoint state +
+#           the class ledger. Customers tab: the full-list fetch is GONE —
+#           a shared server-side search (/api/customers/search: normalized
+#           ی/ك/digits folding on BOTH sides, contains-LIKE, field picker,
+#           25/50/100/200 server pagination, sort in SQL, injection-safe)
+#           used identically by the customers tab AND the new-visit
+#           form's AJAX picker — last)
 #
 # This script performs the WHOLE reproducible pipeline and verifies it:
 #   1. fresh extraction of the base source (git archive)
@@ -174,7 +191,7 @@ set -euo pipefail
 REPO_ROOT="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 WORK="${2:-$REPO_ROOT/panel-build}"
 BASE_REF="bd9c80b:medpad-full-1.9/inst-stage/panel-src"
-CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity phase15-4-holoo-zero-sync phase15-5-holoo-invoice-payment phase15-6-incremental-sync"
+CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity phase15-4-holoo-zero-sync phase15-5-holoo-invoice-payment phase15-6-incremental-sync phase15-7-reliability-customer-search"
 
 # RESUME mode (sandbox convenience): with MEDPAD_BUILD_RESUME=1 an existing
 # $WORK/src with node_modules (from an interrupted run — e.g. a sandbox that
@@ -205,7 +222,7 @@ fi
 if [ "$RESUME" = "1" ]; then
   say "2/9 RESUME — patch chain already applied (verified by the marker below)"
 else
-  say "2/9 applying 30-patch chain"
+  say "2/9 applying 31-patch chain"
   cd "$WORK/src"
   for p in $CHAIN; do
     patchfile="$REPO_ROOT/patches/panel-src-$p.patch"
@@ -415,6 +432,52 @@ grep -q "هیچ‌یک از " "$WORK/src/src/lib/holoo-sync.ts" \
 grep -q "STRATEGY_FA" "$WORK/src/src/components/panel/HolooTab.tsx" \
   || die "phase15.6 missing: the Persian strategy labels in the tab"
 
+# phase 15.7 (Task — Holoo sync reliability root fixes + shared search)
+grep -q "if (!cp?.lastFullAt) return true" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.7 missing: the first-full-pass priority fix"
+grep -q "checkpoint_failed" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.7 missing: the checkpoint-failure state"
+grep -q "applyCheckpointFailure" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.7 missing: the checkpoint-failure verdict"
+grep -q "classifyGetCustPayBody" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.7 missing: the GetCustPay classification"
+grep -q "empty_object" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.7 missing: the {} unknown class (never a zero balance)"
+grep -q "failedSarfasls" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.7 missing: per-Sarfasl failure evidence"
+grep -q "GETCUSTPAY_DIAG_CAP" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase15.7 missing: the bounded diagnostics cap"
+[ -f "$WORK/src/src/lib/customer-search.ts" ] || die "phase15.7 missing: customer-search.ts"
+[ -f "$WORK/src/src/lib/customer-search-fields.ts" ] || die "phase15.7 missing: customer-search-fields.ts"
+grep -q "normalizeSearchText" "$WORK/src/src/lib/customer-search.ts" \
+  || die "phase15.7 missing: the symmetric query normalization"
+grep -q "sqlNormExpr" "$WORK/src/src/lib/customer-search.ts" \
+  || die "phase15.7 missing: the SQL-side normalization chain"
+[ -f "$WORK/src/src/app/api/customers/search/route.ts" ] \
+  || die "phase15.7 missing: the shared search route"
+grep -q "pageHydrate" "$WORK/src/src/app/api/customers/search/route.ts" \
+  || die "phase15.7 missing: the page-only hydration"
+[ -f "$WORK/src/src/components/panel/CustomerSearchPicker.tsx" ] \
+  || die "phase15.7 missing: the shared AJAX picker"
+grep -q "/api/customers/search" "$WORK/src/src/components/panel/CustomersTab.tsx" \
+  || die "phase15.7 missing: the tab's server-side search"
+grep -q "api/customers', { cache: 'no-store' }" "$WORK/src/src/components/panel/CustomersTab.tsx" \
+  && die "phase15.7 VIOLATION: the customers tab still fetches the full list"
+grep -q "api/customers', { cache: 'no-store' }" "$WORK/src/src/components/panel/PlansTab.tsx" \
+  && die "phase15.7 VIOLATION: PlansTab still fetches the full customer list"
+grep -q "CUSTOMER_SEARCH_FIELD_KEYS" "$WORK/src/src/components/panel/CustomerSearchPicker.tsx" \
+  || die "phase15.7 missing: the shared field registry in the picker"
+grep -q "CUSTOMER_SEARCH_PHASE157_DDL" "$WORK/src/src/instrumentation.ts" \
+  || die "phase15.7 missing: the search-index boot DDL"
+grep -qF '@@index([name])' "$WORK/src/prisma/schema.prisma" \
+  || die "phase15.7 missing: the Customer name index in the schema"
+grep -q "خطای ذخیره ایستگاه" "$WORK/src/src/components/panel/HolooTab.tsx" \
+  || die "phase15.7 missing: the checkpoint-state column in the tab"
+grep -q "طبقه‌بندی پاسخ‌های GetCustPay" "$WORK/src/src/components/panel/HolooTab.tsx" \
+  || die "phase15.7 missing: the class ledger in the tab"
+grep -q "همهٔ منابع، نه تک‌منبع" "$WORK/src/src/components/panel/HolooTab.tsx" \
+  || die "phase15.7 missing: the last-success wording clarification"
+
 cd "$WORK/src"
 
 # ── 3. npm install ──────────────────────────────────────────────────────────
@@ -578,7 +641,22 @@ chk "holoo 15.4 sync timeout knob"      "grep -rq 'MEDPAD_HOLOO_SYNC_TIMEOUT_MS'
 chk "holoo 15.4 payment pacing knob"    "grep -rq 'MEDPAD_HOLOO_PAYMENT_DELAY_MS' .next/server --include='*.js'"
 chk "holoo 15.4 skip-evidence text"     "grep -rq 'نام فیلدهای رکورد پاسخ' .next/server --include='*.js'"
 chk "holoo 15.4 all-skipped verdict"    "grep -rq 'هیچ رکوردی پردازش یا ذخیره نشد' .next/server --include='*.js'"
-echo "   hardening: PASS=$P FAIL=$F / 80"
+# phase 15.7 (sync reliability + shared search): the new states must ship
+chk "holoo 15.7 checkpoint_failed state" "grep -rq 'checkpoint_failed' .next/server --include='*.js'"
+chk "holoo 15.7 checkpoint-failure note" "grep -rq 'ذخیره ایستگاه افزایشی' .next/server --include='*.js'"
+chk "holoo 15.7 GetCustPay classes"     "grep -rq 'empty_object' .next/server --include='*.js' && grep -rq 'service_error' .next/server --include='*.js'"
+chk "holoo 15.7 {} never zero-balance"   "grep -rq 'به‌عنوان ماندهٔ صفر تفسیر نشد' .next/server --include='*.js'"
+chk "holoo 15.7 failed-sarfasl text"    "grep -rq 'سرفصل‌های ناموفق این اجرا' --include='*.js' ."
+chk "holoo 15.7 last-success wording"    "grep -rq 'نه تک‌منبع' --include='*.js' ."
+chk "api: customers search"             "[ -f .next/server/app/api/customers/search/route.js ]"
+chk "search route normalization"        "grep -rq 'normalizedQ' .next/server --include='*.js'"
+chk "search SQL REPLACE chain"          "grep -rq 'REPLACE(' .next/server --include='*.js'"
+chk "search page-only hydration"        "grep -rq 'tookMs' .next/server --include='*.js' && grep -rq 'lastVisitAt' .next/server --include='*.js'"
+chk "customers tab: server search UI"    "grep -rq 'customers/search' --include='*.js' ."
+chk "customers tab: field picker UI"    "grep -rq 'فیلدهای جستجو' --include='*.js' ."
+chk "customers tab: pagination UI"      "grep -rq 'صفحهٔ بعدی' --include='*.js' ."
+chk "plans tab: shared picker UI"       "grep -rq 'همان جستجوی تب مشتریان' --include='*.js' ."
+echo "   hardening: PASS=$P FAIL=$F / 94"
 LAST_HARDENING="$P/$F PASS"
 [ "$F" -eq 0 ] || die "hardening checks failed"
 
