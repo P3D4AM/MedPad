@@ -208,6 +208,13 @@ export interface HolooEndpointProbe {
   wrapper?: string | null
   count?: number
   firstRecordKeys?: string[]
+  /** Phase 17 (mission §3 — the per-probe evidence list) — the raw body's
+   *  JS type, its JSON length in bytes, and the REAL top-level key count +
+   *  first ≤8 key NAMES. Field names/counts only — never values. */
+  bodyType?: string
+  bodyLen?: number
+  keyCount?: number
+  keys?: string[]
   /** Phase 15.4 — the QUERY parameters the probe actually sent (echoed for
    *  evidence, e.g. Kardex code/count; account codes are non-sensitive —
    *  they already travel in the request URL). Present only when params were
@@ -363,7 +370,10 @@ export class HolooClient {
     const shortClient = new HolooClient(this.cfg, { timeoutMs })
     const startedAt = Date.now()
     try {
-      const { extraction } = await shortClient.get(path, params)
+      const { raw, extraction } = await shortClient.get(path, params)
+      const allKeys = raw && typeof raw === 'object' && !Array.isArray(raw)
+        ? Object.keys(raw as Record<string, unknown>)
+        : []
       return {
         path,
         ok: true,
@@ -375,6 +385,12 @@ export class HolooClient {
         wrapper: extraction.wrapper,
         count: extraction.count,
         firstRecordKeys: extraction.firstRecordKeys,
+        // Phase 17 (mission §3) — the missing evidence items: body type,
+        // body length, and the REAL top-level key count + names (≤8 shown)
+        bodyType: Array.isArray(raw) ? 'array' : raw === null ? 'null' : typeof raw,
+        bodyLen: (() => { try { return JSON.stringify(raw)?.length ?? 0 } catch { return -1 } })(),
+        keyCount: allKeys.length,
+        keys: allKeys.slice(0, 8),
         pagination: extraction.pagination,
       }
     } catch (e) {

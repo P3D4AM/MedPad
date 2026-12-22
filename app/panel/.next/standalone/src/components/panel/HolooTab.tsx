@@ -57,6 +57,10 @@ interface HolooSettingsPublic {
   overlapDays: number
   /** Phase 15.6 — periodic full-reconciliation interval (days; 0=off) */
   reconcileDays: number
+  /** Phase 17 — bounded concurrent GetCustPay requests (1|2|4) */
+  paymentConcurrency: number
+  /** Phase 17 — transient GetCustPay retry budget (0..2) */
+  paymentRetries: number
   hasPassword: boolean
   configured: boolean
   isHttp: boolean
@@ -125,8 +129,42 @@ interface SectionView {
     klass: string
     reason: string
     customers: number
+    /** Phase 17 — full per-sample metadata (mission §5.5) */
+    side?: 'bed' | 'bes'
+    elapsedMs?: number
+    httpMs?: number
+    attempts?: number
+    chartHit?: 'in' | 'out' | null
+    chartForm?: 'exact' | 'numeric' | null
   }>
   failedSarfasls?: string[]
+  /** Phase 17 — the EXPLICIT totals (separate from the ≤40 samples) */
+  payTotals?: {
+    requests: number
+    valid: number
+    unknown: number
+    emptyObject: number
+    samples: number
+    dropped: number
+    emptyOutOfChart: number
+    emptyInChart: number
+    outOfChart: number
+    chart: 'fetched' | 'failed'
+  }
+  /** Phase 17 — the measured timing statistics */
+  payTiming?: {
+    count: number
+    httpMs: { mean: number; median: number; p90: number; p95: number; p99: number; min: number; max: number }
+    totalDelayMs: number
+    totalHttpMs: number
+    totalProcMs: number
+    concurrency: number
+    retries: number
+    retriedRequests: number
+    duplicateDispatchBlocked: number
+  }
+  /** Phase 17 — the live chart-of-accounts count evidence */
+  chartCount?: number
 }
 
 interface SyncLogView {
@@ -295,6 +333,8 @@ export default function HolooTab() {
     incrementalEnabled: true,
     overlapDays: 2,
     reconcileDays: 7,
+    paymentConcurrency: 1,
+    paymentRetries: 0,
     enabled: false,
   })
   const [saving, setSaving] = useState(false)
@@ -308,6 +348,32 @@ export default function HolooTab() {
     bedSarfasl: string
     besSarfasl: string
     note: string
+  } | null>(null)
+  // Phase 17 (mission §3) — the root-cause investigation battery result
+  const [investigation, setInvestigation] = useState<{
+    ok: boolean
+    note: string
+    targets: Array<{
+      sarfasl: string
+      role: 'empty' | 'valid-control'
+      probes: Array<{
+        path: string
+        ok: boolean
+        status: number
+        elapsedMs: number
+        shape: string
+        kind?: string
+        wrapper?: string | null
+        count?: number
+        bodyType?: string
+        bodyLen?: number
+        keyCount?: number
+        keys?: string[]
+        errorKind?: string
+        error?: string
+        params?: Record<string, string | number>
+      }>
+    }>
   } | null>(null)
   const [testError, setTestError] = useState<string | null>(null)
   const [products, setProducts] = useState<ProductRow[] | null>(null)
@@ -337,6 +403,8 @@ export default function HolooTab() {
                 incrementalEnabled: j.settings.incrementalEnabled ?? true,
                 overlapDays: j.settings.overlapDays ?? 2,
                 reconcileDays: j.settings.reconcileDays ?? 7,
+                paymentConcurrency: j.settings.paymentConcurrency ?? 1,
+                paymentRetries: j.settings.paymentRetries ?? 0,
                 enabled: j.settings.enabled,
               }
             : f,
@@ -370,6 +438,8 @@ export default function HolooTab() {
         incrementalEnabled: form.incrementalEnabled,
         overlapDays: form.overlapDays,
         reconcileDays: form.reconcileDays,
+        paymentConcurrency: form.paymentConcurrency,
+        paymentRetries: form.paymentRetries,
       }
       if (form.password) body.password = form.password
       const r = await fetch('/api/admin/holoo/settings', {
@@ -393,6 +463,7 @@ export default function HolooTab() {
     setTesting(true)
     setProbes(null)
     setBedBesSample(null)
+    setInvestigation(null)
     setTestError(null)
     try {
       const r = await fetch('/api/admin/holoo/test', { method: 'POST' })
@@ -404,6 +475,7 @@ export default function HolooTab() {
       }
       setProbes(j.endpoints || [])
       setBedBesSample(j.bedBesSample ?? null)
+      setInvestigation(j.investigation ?? null)
       toast({ title: 'اتصال به هلو برقرار شد', description: 'نتیجهٔ کاوش Endpointها را ببینید' })
     } catch (e) {
       setTestError(e instanceof Error ? e.message : String(e))
@@ -640,6 +712,40 @@ export default function HolooTab() {
               مستند است و هنوز روی سرویس شما تأیید زنده نشده — به همین دلیل هر {faNum(form.reconcileDays)} روز یک دریافت کامل آشتی‌سازی
               انجام می‌شود و اگر فیلتر مؤثر نباشد، چیزی از دست نمی‌رود.
             </p>
+            {/* ── Phase 17 (mission §6) — the payment request shaping knobs.
+                Defaults (1 و 0) keep the exact pre-17 sequential behavior;
+                higher concurrency needs the owner's own capacity check. */}
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="holoo-pay-conc">هم‌زمانی درخواست‌های پرداخت (۱ / ۲ / ۴)</Label>
+                <Input
+                  id="holoo-pay-conc"
+                  type="number"
+                  min={1}
+                  max={4}
+                  step={1}
+                  value={form.paymentConcurrency}
+                  onChange={(e) => setForm((f) => ({ ...f, paymentConcurrency: Number(e.target.value) }))}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="holoo-pay-retries">تلاش مجدد خطاهای گذرا (۰ تا ۲)</Label>
+                <Input
+                  id="holoo-pay-retries"
+                  type="number"
+                  min={0}
+                  max={2}
+                  step={1}
+                  value={form.paymentRetries}
+                  onChange={(e) => setForm((f) => ({ ...f, paymentRetries: Number(e.target.value) }))}
+                />
+              </div>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              درخواست‌های GetCustPay همیشه «یک درخواست به‌ازای هر سرفصل یکتا» می‌مانند — هم‌زمانی فقط صبرِ بین درخواست‌ها را
+              هم‌پوشان می‌کند. مقدار بالاتر از ۱ را فقط پس از اطمینان از ظرفیت سرویس هلو خودتان فعال کنید؛ تلاش مجدد فقط
+              برای خطای گذرا (مهلت پاسخ/شبکه) است و پاسخ {} یا نامشکل هرگز تلاش مجدد نمی‌شود و در اجرای بعدی دوباره پرسیده می‌شود.
+            </p>
             <div className="flex items-center justify-between rounded-lg border p-3">
               <div className="space-y-0.5">
                 <Label htmlFor="holoo-incremental">سینک افزایشی (پنجره‌های ایستگاه‌دار)</Label>
@@ -787,6 +893,59 @@ export default function HolooTab() {
                   ))}
                 </TableBody>
               </Table>
+              {/* ── Phase 17 (mission §3) — the root-cause investigation
+                  battery result: the controlled comparison of empty-`{}`
+                  codes against valid controls (GetCustPay re-ask +
+                  GetSarfasl existence + one-row Kardex). */}
+              {investigation && investigation.targets.length > 0 && (
+                <details className="rounded-lg border p-3" open>
+                  <summary className="cursor-pointer text-xs font-medium">
+                    بررسی علت پاسخ‌های خالی GetCustPay — مقایسهٔ کدهای خالی با کدهای کنترل معتبر
+                  </summary>
+                  <p dir="rtl" className="mt-1 text-[10px] leading-4 text-muted-foreground">{investigation.note}</p>
+                  <Table className="mt-2">
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>نقش</TableHead>
+                        <TableHead>Sarfasl</TableHead>
+                        <TableHead>آزمون</TableHead>
+                        <TableHead>نتیجه</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {investigation.targets.map((t) =>
+                        t.probes.map((p, i) => (
+                          <TableRow key={`${t.sarfasl}-${i}`}>
+                            <TableCell className="text-[10px]">
+                              {i === 0 ? (
+                                t.role === 'empty'
+                                  ? <Badge variant="destructive">پاسخ خالی</Badge>
+                                  : <Badge variant="default">کنترل معتبر</Badge>
+                              ) : ''}
+                            </TableCell>
+                            <TableCell dir="ltr" className="font-mono text-[10px]">{t.sarfasl}</TableCell>
+                            <TableCell dir="ltr" className="font-mono text-[10px]">{p.path}</TableCell>
+                            <TableCell>
+                              <span dir="ltr" className="text-[10px]">
+                                {p.ok ? 'OK' : `خطا${p.errorKind ? ` (${p.errorKind})` : ''}`} · HTTP {p.status || '—'} · {faNum(p.elapsedMs)}ms
+                                {p.ok ? ` · ${p.bodyType ?? '?'} · len ${faNum(p.bodyLen ?? 0)}` : ''}
+                                {p.keyCount !== undefined ? ` · keys ${faNum(p.keyCount)}${p.keys?.length ? `(${p.keys.join(', ')})` : ''}` : ''}
+                                {p.count !== undefined ? ` · count ${faNum(p.count)}` : ''}
+                                {p.wrapper ? ` · wrapper ${p.wrapper}` : ''}
+                              </span>
+                              {p.error && <span dir="rtl" className="block text-[10px] text-red-700 dark:text-red-300">{p.error}</span>}
+                            </TableCell>
+                          </TableRow>
+                        )),
+                      )}
+                    </TableBody>
+                  </Table>
+                  <p dir="rtl" className="mt-1 text-[10px] leading-4 text-muted-foreground">
+                    تفسیر: اگر برای کدِ خالی، «GetSarfasl?code» هم تهی بود آن کد به‌عنوان سرفصل حساب وجود ندارد؛ اگر پُر بود و کاردکس رکورد داشت،
+                    حساب موجود است ولی این گزارش داده‌ای برایش ندارد. کدهای کنترل باید در هر سه آزمون رفتار متفاوت و سالم نشان دهند.
+                  </p>
+                </details>
+              )}
             </div>
           )}
         </CardContent>
@@ -871,22 +1030,61 @@ export default function HolooTab() {
                           {s.note && <span className="max-w-56 text-[10px] leading-4 text-muted-foreground">{s.note}</span>}
                           {key === 'payments' && s.payClasses && (() => {
                             // Phase 15.7 (Task 2.3) — the GetCustPay
-                            // classification ledger, Persian-labeled
+                            // classification ledger, Persian-labeled.
+                            // Phase 17 (mission §5) — the totals/timing
+                            // header (total ≠ stored samples) + the FULL
+                            // per-sample metadata + safe export.
                             const entries = Object.entries(s.payClasses!).filter(([, n]) => (n ?? 0) > 0)
                             if (!entries.length) return null
                             const unknownTotal = entries
                               .filter(([k]) => k !== 'valid_records' && k !== 'valid_no_records' && k !== 'valid_empty_list')
                               .reduce((a, [, n]) => a + (n ?? 0), 0)
+                            const t = s.payTotals
+                            const tm = s.payTiming
                             return (
-                              <details className="max-w-72" open={unknownTotal > 0}>
+                              <details className="max-w-80" open={unknownTotal > 0}>
                                 <summary className="cursor-pointer text-[10px] text-muted-foreground">
                                   طبقه‌بندی پاسخ‌های GetCustPay: {entries.map(([k, n]) => `${GETCUSTPAY_CLASSES_FA[k] ?? k} ${faNum(n ?? 0)}`).join('، ')}
                                 </summary>
+                                {t && (
+                                  <div dir="rtl" className="mt-1 space-y-0.5 text-[10px] text-muted-foreground">
+                                    <div>
+                                      کل درخواست‌ها {faNum(t.requests)} · معتبر {faNum(t.valid)} · نامشخص/خطا {faNum(t.unknown)} · پاسخ {} واقعی {faNum(t.emptyObject)}
+                                    </div>
+                                    <div>
+                                      نمونه‌های ذخیره‌شده {faNum(t.samples)}{t.dropped > 0 ? <> · <span className="text-amber-700 dark:text-amber-400">{faNum(t.dropped)} نمونه به‌علت سقف ۴۰ از نمایش خارج شد</span></> : null}
+                                      {t.chart === 'fetched' && (
+                                        <> · چارت حساب‌های هلو (GetSarfasl){s.chartCount !== undefined ? `: ${faNum(s.chartCount)} حساب` : ''}
+                                        {t.emptyObject > 0 && (
+                                          <span className={t.emptyOutOfChart > 0 ? 'text-red-700 dark:text-red-400' : ''}>
+                                            {' '}· از پاسخ‌های {}: {faNum(t.emptyOutOfChart)} مربوط به کد خارج از چارت، {faNum(t.emptyInChart)} مربوط به حساب موجود
+                                          </span>
+                                        )}</>
+                                      )}
+                                      {t.chart === 'failed' && <> · <span className="text-amber-700 dark:text-amber-400">چارت سرفصل‌ها این اجرا دریافت نشد — بررسی تقاطعی انجام نشد</span></>}
+                                    </div>
+                                  </div>
+                                )}
+                                {tm && tm.count > 0 && (
+                                  <div dir="rtl" className="mt-1 text-[10px] text-muted-foreground">
+                                    زمان پاسخ‌ها: میانگین {faNum(tm.httpMs.mean)}ms · میانه {faNum(tm.httpMs.median)}ms · P90 {faNum(tm.httpMs.p90)}ms · P95 {faNum(tm.httpMs.p95)}ms · P99 {faNum(tm.httpMs.p99)}ms
+                                    {' '}· کل HTTP {faNum(tm.totalHttpMs)}ms · تأخیر ثابت {faNum(tm.totalDelayMs)}ms · پردازش {faNum(tm.totalProcMs)}ms
+                                    {tm.concurrency > 1 ? ` · هم‌زمانی ${faNum(tm.concurrency)}` : ' · ترتیبی'}
+                                    {tm.retriedRequests > 0 ? ` · ${faNum(tm.retriedRequests)} درخواست با تلاش مجدد` : ''}
+                                  </div>
+                                )}
                                 {s.payDiag && s.payDiag.length > 0 && (
                                   <ul className="mt-1 space-y-0.5" dir="ltr">
                                     {s.payDiag.map((d, i) => (
                                       <li key={i} className="text-[10px] text-muted-foreground">
-                                        <span dir="rtl" className="text-amber-700 dark:text-amber-400">{d.klass}</span> · sarfasl {d.sarfasl} · HTTP {d.httpStatus ?? '—'} · {d.bodyType}{d.keys.length ? `(${d.keys.join(', ')})` : ''} · len {faNum(d.bodyLen)} · customers {faNum(d.customers)}
+                                        <span dir="rtl" className="text-amber-700 dark:text-amber-400">{d.klass}</span> · sarfasl {d.sarfasl}
+                                        {d.side ? ` · ${d.side === 'bed' ? 'بدهکار' : 'بستانکار'}` : ''}
+                                        {d.chartHit !== undefined && d.chartHit !== null ? ` · chart:${d.chartHit === 'in' ? 'در چارت' : 'خارج از چارت'}${d.chartForm ? ` (${d.chartForm})` : ''}` : ''}
+                                        {' '}· HTTP {d.httpStatus ?? '—'} · {d.bodyType}
+                                        {d.keys.length ? `(${d.keys.join(', ')}${d.keyCount > d.keys.length ? ` … کل ${faNum(d.keyCount)} کلید` : ''})` : d.keyCount > 0 ? `(کل ${faNum(d.keyCount)} کلید)` : ''}
+                                        {' '}· len {faNum(d.bodyLen)} · received {d.received ?? '—'} · extracted {faNum(d.extracted)} · customers {faNum(d.customers)}
+                                        {d.attempts !== undefined && d.attempts > 1 ? ` · attempts ${faNum(d.attempts)}` : ''}
+                                        {d.httpMs !== undefined && d.httpMs >= 0 ? ` · http ${faNum(d.httpMs)}ms` : ''}
                                         <span dir="rtl" className="block">{d.reason}</span>
                                       </li>
                                     ))}
@@ -897,6 +1095,25 @@ export default function HolooTab() {
                                     سرفصل‌های ناموفق این اجرا ({faNum(s.failedSarfasls.length)}): {s.failedSarfasls.join('، ')} — اجرای بعدی دوباره درخواست می‌کند
                                   </span>
                                 )}
+                                {/* Phase 17 (mission §5.4) — SAFE diagnostics
+                                    export (JSON/CSV) — codes/counts/timings
+                                    only; no tokens, no PII, no values. */}
+                                <div className="mt-1 flex flex-wrap gap-1.5" dir="rtl">
+                                  <a
+                                    className="inline-flex h-6 items-center rounded border px-2 text-[10px] text-muted-foreground hover:bg-accent"
+                                    href="/api/admin/holoo/paydiag?format=json"
+                                    download="holoo-paydiag.json"
+                                  >
+                                    دریافت خروجی دیاگنوستیک (JSON)
+                                  </a>
+                                  <a
+                                    className="inline-flex h-6 items-center rounded border px-2 text-[10px] text-muted-foreground hover:bg-accent"
+                                    href="/api/admin/holoo/paydiag?format=csv"
+                                    download="holoo-paydiag.csv"
+                                  >
+                                    دریافت خروجی دیاگنوستیک (CSV)
+                                  </a>
+                                </div>
                               </details>
                             )
                           })()}

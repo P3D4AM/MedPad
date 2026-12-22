@@ -10,6 +10,7 @@
   "/api/admin/backup/ops/route": "app/api/admin/backup/ops/route.js",
   "/api/admin/backup/restore/route": "app/api/admin/backup/restore/route.js",
   "/api/admin/events/route": "app/api/admin/events/route.js",
+  "/api/admin/holoo/paydiag/route": "app/api/admin/holoo/paydiag/route.js",
   "/api/admin/holoo/products/route": "app/api/admin/holoo/products/route.js",
   "/api/admin/holoo/reset-sync-state/route": "app/api/admin/holoo/reset-sync-state/route.js",
   "/api/admin/holoo/settings/route": "app/api/admin/holoo/settings/route.js",

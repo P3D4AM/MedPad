@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { isAdmin } from '@/lib/auth'
 import { writeAudit } from '@/lib/audit'
+import { db } from '@/lib/db'
 import { getHolooConfig, isConfigured, clearHolooToken } from '@/lib/holoo-config'
 import { HolooClient, HolooError, fStr, holooSafeError, invoiceProbeTimeoutMs, probeTimeoutMs, type HolooEndpointProbe } from '@/lib/holoo'
 import { KARDEX_DEFAULT_COUNT, statementTimeoutMs } from '@/lib/holoo-kardex-service'
@@ -274,6 +275,89 @@ export async function POST() {
   if (kardexCode) {
     pKardex.params = { code: kardexCode, count: KARDEX_DEFAULT_COUNT }
   }
+  // ── Phase 17 (mission §3) — the ROOT-CAUSE INVESTIGATION battery ────
+  // BOUNDED (≤3 empty + ≤2 valid codes × ≤3 probes = ≤11 extra requests),
+  // READ-ONLY, and driven by the LAST sync run's OWN evidence: for a code
+  // that answered `{}` and a control code that answered valid records,
+  // re-ask GetCustPay (reproducibility), ask the DOCUMENTED per-account
+  // existence check (GetSarfasl?code=…), and for the empty ones ask the
+  // bounded Kardex probe (count=1 — any movement at all for that account).
+  // Interpretation guide (returned to the UI with the data):
+  //   GetCustPay `{}` + GetSarfasl?code empty  → the code is not a live
+  //     Sarfasl account (same signature the pre-15.5 ErpCode era produced)
+  //   GetCustPay `{}` + GetSarfasl?code non-empty + Kardex non-empty →
+  //     account exists WITH movement but no GetCustPay payment data
+  //   control code behaves the opposite way → the difference between the
+  //     successful and failing accounts is the account itself, not the wire
+  let investigation: {
+    ok: boolean
+    note: string
+    targets: Array<{
+      sarfasl: string
+      role: 'empty' | 'valid-control'
+      probes: HolooEndpointProbe[]
+    }>
+  } = { ok: false, note: '', targets: [] }
+  try {
+    const lastRun = await db.holooSyncLog.findFirst({ orderBy: { startedAt: 'desc' } })
+    const sections = lastRun?.sections
+      ? (JSON.parse(lastRun.sections) as Record<string, { payDiag?: Array<{ sarfasl: string; klass: string }>; failedSarfasls?: string[]; validSarfasls?: string[] }>)
+      : null
+    const pay = sections?.payments ?? null
+    const emptyCodes: string[] = []
+    for (const d of pay?.payDiag ?? []) {
+      if (d?.klass === 'empty_object' && typeof d.sarfasl === 'string' && !emptyCodes.includes(d.sarfasl)) {
+        emptyCodes.push(d.sarfasl)
+        if (emptyCodes.length >= 3) break
+      }
+    }
+    for (const f of pay?.failedSarfasls ?? []) {
+      if (emptyCodes.length >= 3) break
+      if (typeof f === 'string' && f && !emptyCodes.includes(f)) emptyCodes.push(f)
+    }
+    const validCodes = (pay?.validSarfasls ?? [])
+      .filter((v) => typeof v === 'string' && v && !emptyCodes.includes(v))
+      .slice(0, 2)
+    if (emptyCodes.length > 0) {
+      const targets: Array<{ sarfasl: string; role: 'empty' | 'valid-control'; probes: HolooEndpointProbe[] }> = []
+      for (const code of emptyCodes) {
+        const probes2: HolooEndpointProbe[] = []
+        const p1 = await client.probe('Report/GetCustPay', { code })
+        p1.params = { code }
+        probes2.push(p1)
+        const p2 = await client.probe('Report/GetSarfasl', { code }, { timeoutMs: statementTimeoutMs() })
+        p2.params = { code }
+        probes2.push(p2)
+        const p3 = await client.probe('Report/GetKardexSarfasl', { code, count: 1 }, { timeoutMs: statementTimeoutMs() })
+        p3.params = { code, count: 1 }
+        probes2.push(p3)
+        targets.push({ sarfasl: code, role: 'empty', probes: probes2 })
+      }
+      for (const code of validCodes) {
+        const probes2: HolooEndpointProbe[] = []
+        const p1 = await client.probe('Report/GetCustPay', { code })
+        p1.params = { code }
+        probes2.push(p1)
+        const p2 = await client.probe('Report/GetSarfasl', { code }, { timeoutMs: statementTimeoutMs() })
+        p2.params = { code }
+        probes2.push(p2)
+        targets.push({ sarfasl: code, role: 'valid-control', probes: probes2 })
+      }
+      investigation = {
+        ok: true,
+        note: 'بررسی علت پاسخ‌های {}: کدهای نمونه (تا ۳ کد پاسخ‌خالی از آخرین سینک + کدهای کنترل معتبر) هرکدام با GetCustPay مجدد + آزمون وجود کد در چارت (GetSarfasl?code) + کاردکس تک‌ردیفی بررسی شد — اگر GetSarfasl برای کد خالی تهی بود، آن کد به‌عنوان سرفصل وجود ندارد؛ اگر پُر بود و کاردکس رکورد داشت، حساب موجود است ولی دادهٔ پرداخت ندارد',
+        targets,
+      }
+    } else {
+      investigation = {
+        ok: false,
+        note: 'در آخرین اجرای سینک نمونهٔ پاسخ خالی ثبت نشده بود — بررسی اختصاصی انجام نشد (پس از یک اجرای سینک با پاسخ خالی دوباره تست بگیرید)',
+        targets: [],
+      }
+    }
+  } catch {
+    investigation = { ok: false, note: 'آخرین گزارش سینک قابل خواندن نبود — بررسی اختصاصی انجام نشد', targets: [] }
+  }
   await writeAudit({
     action: 'holoo.test',
     targetType: 'holoo',
@@ -288,6 +372,8 @@ export async function POST() {
     // data the admin already sees) and BOTH account codes under test.
     // null = no Sarfasl-bearing customer existed at all.
     bedBesSample,
+    // ── Phase 17 (mission §3) — the root-cause investigation battery
+    investigation,
     probeTimeouts: { default: probeTimeoutMs(), invoice: invoiceProbeTimeoutMs() },
   })
 }

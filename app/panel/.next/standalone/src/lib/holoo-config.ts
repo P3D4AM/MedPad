@@ -67,6 +67,12 @@ const KEYS = {
   incremental: 'holoo.incremental',
   overlapDays: 'holoo.overlapDays',
   reconcileDays: 'holoo.reconcileDays',
+  // ── Phase 17 (mission §6.5–§6.9) — payments request shaping: bounded
+  // concurrency + transient retry. Defaults keep the pre-17 behavior
+  // (sequential, no retry) — the owner opts in after evaluating their own
+  // Holoo service capacity.
+  paymentConcurrency: 'holoo.paymentConcurrency',
+  paymentRetries: 'holoo.paymentRetries',
 } as const
 
 export const HOLOO_INTERVAL_MIN = 1
@@ -96,6 +102,15 @@ export const HOLOO_INV_LOOKBACK_DEFAULT = 365
 export const HOLOO_INV_TYPE_DEFAULT = '2'
 export const HOLOO_INV_TYPE_MIN = 1
 export const HOLOO_INV_TYPE_MAX = 6
+// ── Phase 17 (mission §6) — payment request shaping bounds. Concurrency
+// is restricted to the conservative 1/2/4 ladder (mission §6.6: evaluate
+// 1, 2 and 4 — only with confirmed service capacity); the default 1 is
+// byte-compatible with the pre-17 sequential behavior. Retry budget 0..2:
+// timeout/network ONLY, backoff+jitter; default 0 = off (pre-17 behavior).
+export const HOLOO_PAY_CONCURRENCY_DEFAULT = 1
+export const HOLOO_PAY_CONCURRENCY_ALLOWED: readonly number[] = [1, 2, 4]
+export const HOLOO_PAY_RETRIES_DEFAULT = 0
+export const HOLOO_PAY_RETRIES_MAX = 2
 // ── Phase 15.6 (Task 80) — incremental sync bounds. incrementalEnabled
 // default TRUE (the phase's core architecture); the windowed reads stay
 // bounded + checkpointed and every failure path falls back safely. The
@@ -143,6 +158,16 @@ export interface HolooConfig {
    *  pass re-fetches EVERYTHING — the safety net for change-date filters
    *  that may behave differently on the real service. */
   reconcileDays: number
+  /** Phase 17 (mission §6.5–§6.6) — bounded concurrent GetCustPay
+   *  requests (1 | 2 | 4; default 1 = the pre-17 sequential behavior).
+   * Requests stay ONE per unique Sarfasl — concurrency only overlaps the
+   * WAITING, never the request count. */
+  paymentConcurrency: number
+  /** Phase 17 (mission §6.8–§6.9) — transient retry budget for GetCustPay
+   *  (0..2, default 0 = off). Timeout/network ONLY — a `{}`/unknown/
+   *  HTTP-status ANSWER is never retried; failed Sarfasls are re-asked on
+   *  the NEXT run (no negative cache). */
+  paymentRetries: number
   /** informational: the configured URL is plain HTTP (no TLS) */
   isHttp: boolean
 }
@@ -160,6 +185,8 @@ export interface HolooConfigPublic {
   incrementalEnabled: boolean
   overlapDays: number
   reconcileDays: number
+  paymentConcurrency: number
+  paymentRetries: number
   hasPassword: boolean
   configured: boolean
   isHttp: boolean
@@ -247,7 +274,7 @@ async function readPassword(): Promise<{ wire: string; error: string | null }> {
 
 /** Read the full config (safe defaults for missing/corrupt rows). */
 export async function getHolooConfig(): Promise<HolooConfig> {
-  const [enabled, baseUrl, dbname, username, intervalMin, invWindow, invLookback, invType, incremental, overlapDays, reconcileDays, pw] = await Promise.all([
+  const [enabled, baseUrl, dbname, username, intervalMin, invWindow, invLookback, invType, incremental, overlapDays, reconcileDays, payConc, payRetries, pw] = await Promise.all([
     readKey(KEYS.enabled),
     readKey(KEYS.baseUrl),
     readKey(KEYS.dbname),
@@ -259,6 +286,8 @@ export async function getHolooConfig(): Promise<HolooConfig> {
     readKey(KEYS.incremental),
     readKey(KEYS.overlapDays),
     readKey(KEYS.reconcileDays),
+    readKey(KEYS.paymentConcurrency),
+    readKey(KEYS.paymentRetries),
     readPassword(),
   ])
   const rawInterval = Number(intervalMin)
@@ -300,6 +329,17 @@ export async function getHolooConfig(): Promise<HolooConfig> {
       rawReconcile >= HOLOO_RECONCILE_MIN && rawReconcile <= HOLOO_RECONCILE_MAX
       ? Math.trunc(rawReconcile)
       : HOLOO_RECONCILE_DEFAULT
+  // Phase 17 — same safe-default discipline for the payment shaping knobs
+  const rawPayConc = Number(payConc)
+  const paymentConcurrency = HOLOO_PAY_CONCURRENCY_ALLOWED.includes(rawPayConc)
+    ? rawPayConc
+    : HOLOO_PAY_CONCURRENCY_DEFAULT
+  const rawPayRetries = Number(payRetries)
+  const paymentRetries =
+    Number.isFinite(rawPayRetries) && Math.trunc(rawPayRetries) === rawPayRetries &&
+      rawPayRetries >= 0 && rawPayRetries <= HOLOO_PAY_RETRIES_MAX
+      ? Math.trunc(rawPayRetries)
+      : HOLOO_PAY_RETRIES_DEFAULT
   const normalizedBase = baseUrl.trim().replace(/\/+$/, '')
   return {
     enabled: enabled === '1',
@@ -315,6 +355,8 @@ export async function getHolooConfig(): Promise<HolooConfig> {
     incrementalEnabled,
     overlapDays: safeOverlapDays,
     reconcileDays: safeReconcileDays,
+    paymentConcurrency,
+    paymentRetries,
     isHttp: /^http:\/\//i.test(normalizedBase),
   }
 }
@@ -338,6 +380,8 @@ export function sanitizeHolooConfig(c: HolooConfig): HolooConfigPublic {
     incrementalEnabled: c.incrementalEnabled,
     overlapDays: c.overlapDays,
     reconcileDays: c.reconcileDays,
+    paymentConcurrency: c.paymentConcurrency,
+    paymentRetries: c.paymentRetries,
     hasPassword: !!(c.passwordWire || c.passwordError),
     configured: isConfigured(c),
     isHttp: c.isHttp,
@@ -365,6 +409,10 @@ export interface HolooConfigPatch {
   overlapDays?: unknown
   /** Phase 15.6 — periodic full-reconciliation interval (days). Undefined = keep current. */
   reconcileDays?: unknown
+  /** Phase 17 — bounded concurrent GetCustPay requests (1|2|4). Undefined = keep current. */
+  paymentConcurrency?: unknown
+  /** Phase 17 — transient retry budget for GetCustPay (0..2). Undefined = keep current. */
+  paymentRetries?: unknown
 }
 
 /** Validate + persist a settings patch. Throws Persian errors; returns the
@@ -455,6 +503,20 @@ export async function saveHolooConfig(patch: HolooConfigPatch): Promise<HolooCon
     }
     next.reconcileDays = n
   }
+  if (patch.paymentConcurrency !== undefined) {
+    const n = typeof patch.paymentConcurrency === 'string' ? Number(String(patch.paymentConcurrency).trim()) : Number(patch.paymentConcurrency)
+    if (!HOLOO_PAY_CONCURRENCY_ALLOWED.includes(n)) {
+      throw new Error(`هم‌زمانی درخواست پرداخت فقط یکی از مقادیر ${HOLOO_PAY_CONCURRENCY_ALLOWED.join('، ')} می‌تواند باشد — مقدار پیش‌فرض ۱ (ترتیبی) است و مقادیر بالاتر را فقط پس از اطمینان از ظرفیت سرویس هلو فعال کنید`)
+    }
+    next.paymentConcurrency = n
+  }
+  if (patch.paymentRetries !== undefined) {
+    const n = typeof patch.paymentRetries === 'string' ? Number(String(patch.paymentRetries).trim()) : Number(patch.paymentRetries)
+    if (!Number.isFinite(n) || Math.trunc(n) !== n || n < 0 || n > HOLOO_PAY_RETRIES_MAX) {
+      throw new Error(`بازهٔ تلاش مجدد پرداخت باید عددی صحیح بین 0 و ${HOLOO_PAY_RETRIES_MAX} باشد (فقط خطاهای گذرا: مهلت پاسخ/شبکه؛ پاسخ {} یا نامشخص هرگز تلاش مجدد نمی‌شود)`)
+    }
+    next.paymentRetries = n
+  }
 
   // The stored password is written ONLY when a new password was provided:
   //  * new password      → fresh AES-256-GCM envelope (creates the key file)
@@ -481,6 +543,8 @@ export async function saveHolooConfig(patch: HolooConfigPatch): Promise<HolooCon
   await writeKey(KEYS.incremental, next.incrementalEnabled ? '1' : '0')
   await writeKey(KEYS.overlapDays, String(next.overlapDays))
   await writeKey(KEYS.reconcileDays, String(next.reconcileDays))
+  await writeKey(KEYS.paymentConcurrency, String(next.paymentConcurrency))
+  await writeKey(KEYS.paymentRetries, String(next.paymentRetries))
   if (credentialsChanged) await clearHolooToken()
   return next
 }

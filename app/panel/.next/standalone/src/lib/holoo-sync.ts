@@ -481,12 +481,27 @@ export const GETCUSTPAY_CLASSES_FA: Record<GetCustPayClass, string> = {
 /** The service-error envelope keys (case-insensitive; a 200 body whose
  *  keys are a subset of these and carry no business wrapper). */
 const SERVICE_ERROR_KEYS = new Set(['state', 'errorcode', 'error', 'message', 'err', 'errormessage'])
-/** Payment-record field hints — a record with ANY of these (case-insensitive)
- *  counts as a payment record for the classification. */
-const PAYMENT_FIELD_HINTS = new Set([
-  'price', 'amount', 'mandeh', 'mande', 'balance', 'date', 'docdate',
-  'code', 'sanadcode', 'doccode', 'name', 'comment', 'description',
+/** STRONG payment-record field hints (case-insensitive). A record counts
+ *  as a PAYMENT record only when it carries one of these amount/balance-
+ *  bearing fields — the documented GetCustPay record is exactly
+ *  {Code, Name, Price, Date, Mandeh} (official PDF §9), so `price` and
+ *  `mandeh` are THE strong hints; the rest are documented Holoo money
+ *  fields observed on sibling endpoints (Kardex Bed/Bes, Customer
+ *  Mandeh/Credit). Mission §4.4: an identity-only field (name/code/date/
+ *  comment/description) is NOT proof of a valid payment record. */
+const PAYMENT_FIELD_STRONG = new Set([
+  'price', 'mandeh', 'mande', 'amount', 'balance', 'bed', 'bes',
+  'credit', 'debit', 'bedehkari', 'bestankari',
 ])
+/** WEAK identity fields — recognized but never sufficient alone (they
+ *  exist on almost every Holoo record of every kind). Kept as an explicit
+ *  list so the policy is auditable, not implicit. */
+const PAYMENT_FIELD_WEAK = new Set([
+  'code', 'name', 'date', 'docdate', 'sanadcode', 'doccode',
+  'comment', 'description',
+])
+/** (Phase 17 — the pre-17 single flat list mixed strong and weak hints:
+ *  a bare {name/code} record was counted as a payment record. Fixed.) */
 
 /** Classify ONE GetCustPay response body + extraction result.
  *  Pure (no IO) — exported for unit tests. The HTTP-status dimension is
@@ -520,13 +535,19 @@ export function classifyGetCustPayBody(
 }
 
 function hasPaymentRecords(items: Record<string, unknown>[]): boolean {
-  return items.some((rec) => Object.keys(rec).some((k) => PAYMENT_FIELD_HINTS.has(k.toLowerCase())))
+  // Phase 17 — a STRONG hint (price/mandeh/balance-bearing field) is
+  // required; weak identity fields (name/code/date/comment…) alone no
+  // longer certify a payment record (mission §4.4). Record-level payment
+  // validity and Mandeh-level balance usability stay SEPARATE decisions
+  // (mission §4.5): a valid_records class never implies a valid Mandeh.
+  return items.some((rec) =>
+    Object.keys(rec).some((k) => PAYMENT_FIELD_STRONG.has(k.toLowerCase())))
 }
 
 /** One FAILED/UNKNOWN per-Sarfasl request's structured diagnostic — the
- *  11 evidence items of the Phase 15.7 Task 2.3 contract, all
- *  non-sensitive (field NAMES and counts only — never values, never the
- *  Authorization header, never the response body itself). */
+ *  11 evidence items of the Phase 15.7 Task 2.3 contract (Phase 17 adds
+ *  five more), all non-sensitive (field NAMES and counts only — never
+ *  values, never the Authorization header, never the response body). */
 export interface GetCustPayDiag {
   /** the requested Sarfasl account code (an accounting code, not PII) */
   sarfasl: string
@@ -534,9 +555,11 @@ export interface GetCustPayDiag {
   httpStatus: number | null
   /** JS type of the parsed body: object/array/string/null/number/… */
   bodyType: string
-  /** top-level key NAMES (≤8) */
+  /** top-level key NAMES (≤8 — DISPLAY slice only) */
   keys: string[]
-  /** top-level key count */
+  /** top-level key count — THE REAL TOTAL, independent of the ≤8 display
+   *  slice (Phase 17 mission §5.3: the pre-17 code derived keyCount from
+   *  the sliced array, so >8-key bodies reported keyCount=8 — fixed) */
   keyCount: number
   /** records present in the response as received (null = unknowable) */
   received: number | null
@@ -550,9 +573,143 @@ export interface GetCustPayDiag {
   reason: string
   /** how many customers share this Sarfasl (affected scope) */
   customers: number
+  /** ── Phase 17 additions (mission §5.5 — full metadata per sample) ── */
+  /** which account side this Sarfasl was chosen from (bed/bes evidence) */
+  side: 'bed' | 'bes'
+  /** total wall time of the request INCLUDING retries+backoff (ms) */
+  elapsedMs: number
+  /** pure HTTP round-trip of the LAST attempt (ms; -1 = never answered) */
+  httpMs: number
+  /** request attempts actually made (1 = no retry; >1 = retried) */
+  attempts: number
+  /** chart cross-check: does this Sarfasl exist in the live GetSarfasl
+   *  chart? (null = chart unavailable this run) — the root-cause
+   *  discriminator for `{}` responses (mission §2) */
+  chartHit: 'in' | 'out' | null
+  /** how the chart membership matched: exact string | numeric (leading-
+   *  zero-insensitive) form | null (no chart / no hit) */
+  chartForm: 'exact' | 'numeric' | null
 }
 
 export const GETCUSTPAY_DIAG_CAP = 40
+
+// ── Phase 17 (mission §5.2/§6) — the payment-section aggregates ──────
+/** EXPLICIT totals — kept SEPARATE from the ≤40 stored samples so the UI
+ *  and the report can never mistake "samples shown" for "total events"
+ *  (mission §5.2: the total of failed/unknown answers must be visible
+ *  independently of the stored-sample count). */
+export interface GetCustPayTotals {
+  /** total GetCustPay requests dispatched in this run */
+  requests: number
+  /** requests answered a VALID class (records/empty-list/no-records) */
+  valid: number
+  /** requests answered an UNKNOWN/ERROR class */
+  unknown: number
+  /** requests answered literally `{}` (the owner's live signature) */
+  emptyObject: number
+  /** diagnostics actually STORED (≤ GETCUSTPAY_DIAG_CAP) */
+  samples: number
+  /** diagnostics NOT stored because the cap was reached */
+  dropped: number
+  /** requests that answered `{}` for a Sarfasl ABSENT from the live
+   *  GetSarfasl chart (evidence: the code does not exist as an account —
+   *  the same signature the pre-15.5 ErpCode requests produced) */
+  emptyOutOfChart: number
+  /** requests that answered `{}` for a Sarfasl PRESENT in the chart
+   *  (evidence: the account EXISTS — `{}` here is no-payment-data) */
+  emptyInChart: number
+  /** requests whose Sarfasl was absent from the chart (any class) */
+  outOfChart: number
+  /** the live chart fetch itself: 'fetched' | 'failed' (evidence-only) */
+  chart: 'fetched' | 'failed'
+}
+
+/** Per-run payment timing statistics (mission §6.1–§6.3) — measured, not
+ *  modeled: per-request HTTP elapsed, pacing delay, processing, retries. */
+export interface GetCustPayTiming {
+  count: number
+  /** per-request HTTP elapsed (final attempt) — milliseconds */
+  httpMs: {
+    mean: number; median: number; p90: number; p95: number; p99: number
+    min: number; max: number
+  }
+  /** sum of ALL pacing sleeps (the fixed-delay cost of the run) */
+  totalDelayMs: number
+  /** sum of ALL HTTP round-trips (final attempts) */
+  totalHttpMs: number
+  /** sum of response processing + DB writes */
+  totalProcMs: number
+  /** concurrency actually used (1 = sequential, the default) */
+  concurrency: number
+  /** configured transient retry budget (0 = off) */
+  retries: number
+  /** requests that needed ≥1 retry to answer */
+  retriedRequests: number
+  /** dispatch-dedupe proof: requests actually sent per unique Sarfasl */
+  duplicateDispatchBlocked: number
+}
+
+/** percentiles over the sorted array (nearest-rank); count=0 → all zeros */
+function timingStats(a: number[]): { mean: number; median: number; p90: number; p95: number; p99: number; min: number; max: number } {
+  if (!a.length) return { mean: 0, median: 0, p90: 0, p95: 0, p99: 0, min: 0, max: 0 }
+  const s = [...a].sort((x, y) => x - y)
+  const at = (q: number) => s[Math.min(s.length - 1, Math.max(0, Math.ceil(q * s.length) - 1))]
+  const mean = Math.round(a.reduce((x, y) => x + y, 0) / a.length)
+  return { mean, median: at(0.5), p90: at(0.9), p95: at(0.95), p99: at(0.99), min: s[0], max: s[s.length - 1] }
+}
+
+// ── Phase 17 (mission §2) — the Sarfasl chart cross-check ────────────
+/** The live chart of accounts, fetched ONCE per payments section via the
+ *  DOCUMENTED paramless `GET /Report/GetSarfasl` (the owner's own battery
+ *  has already verified it live: HTTP 200, the full account list). It is
+ *  EVIDENCE ONLY — it never writes anything and never gates the sync: a
+ *  failed chart fetch just disables the cross-check for this run. */
+interface SarfaslChart {
+  ok: boolean
+  count: number
+  exact: Set<string>
+  numeric: Set<string>
+  error?: string
+}
+
+async function fetchSarfaslChart(client: HolooClient): Promise<SarfaslChart> {
+  try {
+    const res = await client.get('Report/GetSarfasl', {})
+    const exact = new Set<string>()
+    const numeric = new Set<string>()
+    for (const item of res.items) {
+      const c = item && typeof item === 'object' ? String((item as Record<string, unknown>)['Code'] ?? (item as Record<string, unknown>)['code'] ?? '') : ''
+      const t = c.trim()
+      if (!t) continue
+      exact.add(t)
+      const n = t.replace(/[^0-9]/g, '').replace(/^0+/, '')
+      if (n) numeric.add(n)
+    }
+    return { ok: exact.size > 0, count: exact.size, exact, numeric }
+  } catch (e) {
+    return { ok: false, count: 0, exact: new Set<string>(), numeric: new Set<string>(), error: holooSafeError(e) }
+  }
+}
+
+/** membership test: 'exact' | 'numeric' (leading-zero-insensitive) | 'out' */
+function chartMembership(chart: SarfaslChart | null, sarfasl: string): { hit: 'in' | 'out'; form: 'exact' | 'numeric' | null } {
+  if (!chart || !chart.ok) return { hit: 'out', form: null }
+  const t = sarfasl.trim()
+  if (chart.exact.has(t)) return { hit: 'in', form: 'exact' }
+  const n = t.replace(/[^0-9]/g, '').replace(/^0+/, '')
+  if (n && chart.numeric.has(n)) return { hit: 'in', form: 'numeric' }
+  return { hit: 'out', form: null }
+}
+
+// ── Phase 17 (mission §6.5–§6.8) — bounded concurrency + retry knobs ──
+/** Allowed concurrency values — deliberately conservative (1/2/4); the
+ *  default 1 is byte-compatible with the pre-17 sequential behavior. The
+ *  owner opts in ONLY after evaluating their own service capacity. */
+export const PAYMENT_CONCURRENCY_ALLOWED: readonly number[] = [1, 2, 4]
+/** Retry budget bounds (transient timeout/network only; default 0 = off —
+ *  the pre-17 behavior). `{}`/unknown/HTTP classes are NEVER retried
+ *  (they are answers, not transient faults). */
+export const PAYMENT_RETRIES_MAX = 2
 
 /** The Persian reason for a classification outcome (why nothing/only
  *  partial evidence was applied to the balance). */
@@ -712,6 +869,23 @@ export interface HolooSectionReport {
    *  visible and retryable on the next pass, and they never affect the
    *  other Sarfasls' stored results. */
   failedSarfasls?: string[]
+  /** ── Phase 17 (mission §5.2) — payments-only: the EXPLICIT totals,
+   *  kept separate from the ≤40 stored payDiag samples (requests, valid,
+   *  unknown, real-{} count, samples stored, samples dropped, and the
+   *  chart cross-check evidence for the `{}` root-cause discriminator). */
+  payTotals?: GetCustPayTotals
+  /** ── Phase 17 (mission §6.1–§6.3) — payments-only: measured timing —
+   *  per-request HTTP percentiles (mean/median/P90/P95/P99), the total
+   *  pacing-delay cost, processing cost, concurrency used, retries. */
+  payTiming?: GetCustPayTiming
+  /** ── Phase 17 — payments-only: the live chart of accounts evidence
+   *  (count + fetch state) for the GetSarfasl cross-check. */
+  chartCount?: number
+  /** ── Phase 17 (mission §3) — payments-only: a bounded sample (≤10) of
+   *  Sarfasl codes that answered valid_records in THIS run — the CONTROL
+   *  group for the connection-test investigation battery (one click
+   *  compares an empty-`{}` code against a known-valid code). */
+  validSarfasls?: string[]
 }
 
 /** Phase 15.5 — one invoice date window's independent result. */
@@ -1781,6 +1955,8 @@ async function doSync(
     }
     // ── resolve the Sarfasl per customer + dedupe the request set
     const sarfaslToCustomers = new Map<string, string[]>()
+    // Phase 17 — the side (bed/bes) each requested code was chosen from
+    const sarfaslSide = new Map<string, 'bed' | 'bes'>()
     for (const row of rows) {
       // nullable columns (legacy rows) → the documented default is FALSE
       // (a counterparty is not assumed to be a purchaser/seller)
@@ -1799,6 +1975,9 @@ async function doSync(
       const arr = sarfaslToCustomers.get(choice.sarfasl) ?? []
       arr.push(row.erpCode)
       sarfaslToCustomers.set(choice.sarfasl, arr)
+      // Phase 17 — remember which SIDE produced each requested code (the
+      // per-request diagnostics carry it as Bed/Bes evidence, mission §2)
+      if (!sarfaslSide.has(choice.sarfasl)) sarfaslSide.set(choice.sarfasl, choice.side)
     }
     const uniqueSarfasls = [...sarfaslToCustomers.keys()]
     // sec.customers = customers whose payment report was ACTUALLY attempted
@@ -1860,6 +2039,8 @@ async function doSync(
     const payClasses: Record<string, number> = {}
     const payDiag: GetCustPayDiag[] = []
     const failedSarfasls: string[] = []
+    // Phase 17 (mission §3) — the bounded valid-sample list (control group)
+    const validSarfasls: string[] = []
     // Phase 15.7 — requests with NO usable response (thrown OR answered
     // an unknown/error class). Counted ONCE per request — never double
     // counted through both the catch and the class ledger.
@@ -1867,12 +2048,65 @@ async function doSync(
     const UNUSABLE_CLASSES: ReadonlySet<string> = new Set([
       'empty_object', 'null_body', 'string_body', 'unknown_structure', 'service_error',
     ])
-    const classDiag = (klass: GetCustPayClass, reason: string | null, pay: HolooListResult | null, he: HolooError | null, sarfasl: string) => {
+    // ── Phase 17 (mission §2) — the chart of accounts cross-check: ONE
+    //    documented, owner-verified, read-only request. It never gates
+    //    the sync; a failed fetch only disables the cross-check evidence
+    //    (and says so in the note).
+    const chart = uniqueSarfasls.length > 0 ? await fetchSarfaslChart(client) : null
+    if (chart && chart.ok) sec.chartCount = chart.count
+    // ── Phase 17 (mission §5/§6) — the timing/retry/concurrency state ──
+    let diagEligible = 0 // failed/unknown answers TOTAL (cap-independent)
+    let emptyInChart = 0
+    let emptyOutOfChart = 0
+    let outOfChart = 0
+    const httpElapsed: number[] = []
+    let totalDelayMs = 0
+    let totalProcMs = 0
+    let retriedRequests = 0
+    let duplicateDispatchBlocked = 0
+    const dispatched = new Set<string>()
+    const PACING = paymentDelayMs()
+    const CONCURRENCY = PAYMENT_CONCURRENCY_ALLOWED.includes(cfg.paymentConcurrency)
+      ? cfg.paymentConcurrency : 1
+    const RETRIES = Math.max(0, Math.min(PAYMENT_RETRIES_MAX, cfg.paymentRetries ?? 0))
+    /** transient-error retry budget: timeout/network ONLY (an ANSWER —
+     *  `{}`, unknown schema, HTTP status — is never retried: it is not a
+     *  transient fault; it stays eligible for the NEXT run, never
+     *  negative-cached). Backoff = 400ms × 2^attempt with ±25% jitter. */
+    const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+    const retryBackoffMs = (attempt: number) =>
+      Math.round(400 * Math.pow(2, attempt - 1) * (0.75 + Math.random() * 0.5))
+    const classDiag = (
+      klass: GetCustPayClass,
+      reason: string | null,
+      pay: HolooListResult | null,
+      he: HolooError | null,
+      sarfasl: string,
+      meta: { side: 'bed' | 'bes'; elapsedMs: number; httpMs: number; attempts: number },
+    ) => {
       payClasses[klass] = (payClasses[klass] ?? 0) + 1
       const keepDiag = klass !== 'valid_records' && klass !== 'valid_no_records' && klass !== 'valid_empty_list'
+      if (keepDiag) diagEligible++
+      // the root-cause discriminator: is this code a live account at all?
+      // Computed for EVERY request — these are TOTALS, deliberately cap-
+      // independent (mission §5.2: total ≠ sample; the pre-fix version
+      // counted them inside the ≤40 sample-storage branch, so a run with
+      // 1,162 `{}` answers would have stopped discriminating after the
+      // 40th stored sample — exactly the misleading note the mission
+      // forbids). The per-sample chartHit/chartForm fields still ride ONLY
+      // the stored diagnostics below.
+      const membership = chartMembership(chart, sarfasl)
+      if (chart && chart.ok) {
+        if (klass === 'empty_object') {
+          if (membership.hit === 'in') emptyInChart++
+          else emptyOutOfChart++
+        }
+        if (membership.hit === 'out') outOfChart++
+      }
       if (keepDiag && payDiag.length < GETCUSTPAY_DIAG_CAP) {
         const raw = pay?.raw
-        const keys = isPlainObject(raw) ? Object.keys(raw).slice(0, 8) : []
+        const allKeys = isPlainObject(raw) ? Object.keys(raw) : []
+        const keys = allKeys.slice(0, 8) // DISPLAY slice (≤8) — keyCount below is the REAL total
         const bodyLen = (() => {
           try {
             return raw === undefined ? 0 : JSON.stringify(raw)?.length ?? 0
@@ -1885,25 +2119,64 @@ async function doSync(
           httpStatus: he?.status ?? pay?.status ?? null,
           bodyType: Array.isArray(raw) ? 'array' : raw === null ? 'null' : typeof raw,
           keys,
-          keyCount: keys.length,
+          keyCount: allKeys.length,
           received: pay?.extraction.receivedCount ?? null,
           extracted: pay?.extraction.count ?? 0,
           bodyLen,
           klass,
           reason: reason ?? getGetCustPayReasonFa(klass),
           customers: sarfaslToCustomers.get(sarfasl)?.length ?? 0,
+          side: meta.side,
+          elapsedMs: meta.elapsedMs,
+          httpMs: meta.httpMs,
+          attempts: meta.attempts,
+          chartHit: chart && chart.ok ? membership.hit : null,
+          chartForm: chart && chart.ok ? membership.form : null,
         })
       }
       if (keepDiag && failedSarfasls.length < 40 && !failedSarfasls.includes(sarfasl)) failedSarfasls.push(sarfasl)
     }
-    for (const sarfasl of uniqueSarfasls) {
+    /** ONE Sarfasl's full lifecycle: request (with bounded transient retry),
+     *  classify, process, pace. Isolated by construction — a failure here
+     *  never blocks the other Sarfasls (mission §7). */
+    const processOne = async (sarfasl: string): Promise<void> => {
+      if (dispatched.has(sarfasl)) { duplicateDispatchBlocked++; return }
+      dispatched.add(sarfasl)
+      const side = sarfaslSide.get(sarfasl) ?? 'bed'
+      const tReq = Date.now()
       let pay: HolooListResult | null = null
       let he: HolooError | null = null
+      let finalErr: unknown = null
+      let attempts = 0
+      let lastHttpMs = -1
+      // the DOCUMENTED request: ONLY `code` = the Sarfasl account code.
+      // `customerErpCode` (undocumented, pre-15.5) is GONE — a
+      // non-contract parameter is not sent on a guess.
+      while (true) {
+        attempts++
+        const tHttp = Date.now()
+        try {
+          pay = await client.get('Report/GetCustPay', { code: sarfasl })
+          lastHttpMs = Date.now() - tHttp
+          break
+        } catch (e) {
+          lastHttpMs = Date.now() - tHttp
+          finalErr = e
+          he = e instanceof HolooError ? e : null
+          const transient = !!he && (he.kind === 'timeout' || he.kind === 'network')
+          if (transient && attempts <= RETRIES) {
+            retriedRequests++
+            await sleep(retryBackoffMs(attempts))
+            continue
+          }
+          break // final failure (or a non-transient error)
+        }
+      }
+      const elapsedMs = Date.now() - tReq
+      httpElapsed.push(Math.max(0, lastHttpMs))
+      const tProc = Date.now()
       try {
-        // the DOCUMENTED request: ONLY `code` = the Sarfasl account code.
-        // `customerErpCode` (undocumented, pre-15.5) is GONE — a
-        // non-contract parameter is not sent on a guess.
-        pay = await client.get('Report/GetCustPay', { code: sarfasl })
+        if (!pay) throw finalErr ?? new Error('request failed without an error object')
         if (pay.extraction.kind === 'unrecognized') unrecognizedPay++
         if (sec.httpStatus === null) sec.httpStatus = pay.status
         sec.received = (sec.received ?? 0) + (pay.extraction.receivedCount ?? 0)
@@ -1914,8 +2187,11 @@ async function doSync(
         // ── Phase 15.7 classification of THIS response (before any data
         //    decision — the ledger is filled even when nothing is stored)
         const klass = classifyGetCustPayBody(pay.raw, pay.extraction)
-        classDiag(klass, null, pay, null, sarfasl)
+        classDiag(klass, null, pay, null, sarfasl, { side, elapsedMs, httpMs: lastHttpMs, attempts })
         if (UNUSABLE_CLASSES.has(klass)) unusableRequests++
+        if (klass === 'valid_records' && validSarfasls.length < 10 && !validSarfasls.includes(sarfasl)) {
+          validSarfasls.push(sarfasl)
+        }
         // the report belongs to EVERY customer sharing this Sarfasl
         for (const erpCode of sarfaslToCustomers.get(sarfasl) ?? []) {
           const fallbackDate = new Date()
@@ -1963,7 +2239,9 @@ async function doSync(
           // field (Phase 15.7: unknown/empty/error classes NEVER overwrite
           // a previously verified balance — `{}` in particular is NOT a
           // zero-balance proof; old balances are kept until a VALID record
-          // arrives).
+          // arrives). Phase 17 §4.5: valid_records proves payment RECORDS
+          // (a STRONG field) — the balance still moves ONLY on a valid
+          // Mandeh field, the two decisions stay separate.
           if (klass === 'valid_records' && latestMandeh !== null) {
             await db.erpCustomer.update({
               where: { erpCode },
@@ -1985,18 +2263,75 @@ async function doSync(
               ? 'http_error'
               : 'unknown_structure'
           : 'unknown_structure'
-        classDiag(klass, he ? `[${he.kind}] ${he.message.slice(0, 80)}` : null, null, he, sarfasl)
+        classDiag(klass, he ? `[${he.kind}] ${he.message.slice(0, 80)}` : null, null, he, sarfasl, { side, elapsedMs, httpMs: lastHttpMs, attempts })
       }
+      totalProcMs += Date.now() - tProc
       processed++
       if (processed % HEARTBEAT_EVERY === 0) await heartbeat()
-      await new Promise((r) => setTimeout(r, paymentDelayMs()))
+      // pacing: sequential = the EXACT pre-17 fixed delay (byte-compatible
+      // semantics); concurrent = the same base × ±10% jitter so C workers
+      // do not synchronize into bursts (mission §6.8 — jitter)
+      const tDelay = Date.now()
+      const pace = CONCURRENCY > 1 ? Math.round(PACING * (0.9 + Math.random() * 0.2)) : PACING
+      await sleep(pace)
+      totalDelayMs += Date.now() - tDelay
+    }
+    // ── the executor: default sequential (1) = today's behavior exactly;
+    //    2/4 = a bounded worker pool over the SAME unique-Sarfasl list —
+    //    no extra requests, just less idle waiting (the owner opts in
+    //    after evaluating their own service capacity; mission §6.5–§6.6).
+    if (CONCURRENCY <= 1) {
+      for (const sarfasl of uniqueSarfasls) await processOne(sarfasl)
+    } else {
+      let next = 0
+      const worker = async (): Promise<void> => {
+        while (true) {
+          const i = next++ // JS single-threaded — the take is atomic
+          if (i >= uniqueSarfasls.length) return
+          await processOne(uniqueSarfasls[i])
+        }
+      }
+      await Promise.all(
+        Array.from({ length: Math.min(CONCURRENCY, uniqueSarfasls.length) }, () => worker()),
+      )
     }
     // Phase 15.7 — publish the ledger on the section (counters ALWAYS; the
     // ≤40 failed/unknown diags + ≤40 failed Sarfasls as bounded evidence)
     sec.payClasses = payClasses
     sec.payDiag = payDiag
     sec.failedSarfasls = failedSarfasls
+    sec.validSarfasls = validSarfasls
     sec.fetchMs = Date.now() - t0
+    // ── Phase 17 (mission §5.2/§6) — the EXPLICIT totals, kept separate
+    //    from the ≤40 stored samples, + the measured timing statistics.
+    const unknownClasses = (payClasses['empty_object'] ?? 0) + (payClasses['null_body'] ?? 0) +
+      (payClasses['string_body'] ?? 0) + (payClasses['unknown_structure'] ?? 0) +
+      (payClasses['service_error'] ?? 0) + (payClasses['http_error'] ?? 0) + (payClasses['timeout'] ?? 0)
+    const validClasses = (payClasses['valid_records'] ?? 0) + (payClasses['valid_no_records'] ?? 0) +
+      (payClasses['valid_empty_list'] ?? 0)
+    sec.payTotals = {
+      requests: dispatched.size,
+      valid: validClasses,
+      unknown: unknownClasses,
+      emptyObject: payClasses['empty_object'] ?? 0,
+      samples: payDiag.length,
+      dropped: Math.max(0, diagEligible - payDiag.length),
+      emptyOutOfChart,
+      emptyInChart,
+      outOfChart,
+      chart: chart && chart.ok ? 'fetched' : uniqueSarfasls.length > 0 ? 'failed' : 'fetched',
+    }
+    sec.payTiming = {
+      count: httpElapsed.length,
+      httpMs: timingStats(httpElapsed),
+      totalDelayMs,
+      totalHttpMs: httpElapsed.reduce((a, b) => a + b, 0),
+      totalProcMs,
+      concurrency: CONCURRENCY,
+      retries: RETRIES,
+      retriedRequests,
+      duplicateDispatchBlocked,
+    }
     // Task 12.1 — unextractable per-Sarfasl reports are ONE honest summary
     // error (per-report spam would drown the 20-error cap)
     if (unrecognizedPay > 0) {
@@ -2024,9 +2359,7 @@ async function doSync(
     // Phase 15.7 — `unusableRequests` is the exact per-request failure
     // count (thrown requests + answered-but-unusable bodies: {} / null /
     // string / unknown structure / service error) — never double counted.
-    const unknownClasses = (payClasses['empty_object'] ?? 0) + (payClasses['null_body'] ?? 0) +
-      (payClasses['string_body'] ?? 0) + (payClasses['unknown_structure'] ?? 0) +
-      (payClasses['service_error'] ?? 0) + (payClasses['http_error'] ?? 0) + (payClasses['timeout'] ?? 0)
+    // (unknownClasses computed above with the Phase 17 totals.)
     const failedFetches = unusableRequests
     if (uniqueSarfasls.length > 0 && failedFetches >= uniqueSarfasls.length) {
       sec.status = 'error'
@@ -2038,6 +2371,28 @@ async function doSync(
       sec.note = sec.note
         ? `${sec.note}؛ ${unknownClasses} پاسخ GetCustPay قابل تفسیر نبود (ماندهٔ قبلی حفظ شد)`
         : `${unknownClasses} پاسخ GetCustPay قابل تفسیر نبود (ماندهٔ قبلی حفظ شد)`
+    }
+    // ── Phase 17 (mission §2 — the ROOT-CAUSE evidence notes) ─────────
+    if (chart && chart.ok && (payClasses['empty_object'] ?? 0) > 0) {
+      // the decisive discriminator, computed from THIS deployment's live
+      // data: a `{}` for a code ABSENT from the chart of accounts is the
+      // same signature the pre-15.5 ErpCode requests produced (a code that
+      // does not exist as a Sarfasl); a `{}` for a code PRESENT in the
+      // chart means the account exists and GetCustPay simply has no
+      // payment data for it. EVIDENCE — not a final verdict on the
+      // service's internal semantics; the connection-test investigation
+      // battery (§3) settles the rest per-account.
+      const parts: string[] = []
+      if (emptyOutOfChart > 0) parts.push(`${emptyOutOfChart} پاسخ {} مربوط به سرفصل‌هایی بود که در چارت حساب‌های هلو (GetSarfasl: ${chart.count} حساب) نیامده‌اند — شواهد: کد به‌عنوان سرفصل وجود ندارد`)
+      if (emptyInChart > 0) parts.push(`${emptyInChart} پاسخ {} مربوط به سرفصل‌های موجود در چارت بود — حساب موجود؛ دادهٔ پرداخت در این گزارش نداشت`)
+      if (parts.length) {
+        sec.note = sec.note ? `${sec.note}؛ ${parts.join('؛ ')}` : parts.join('؛ ')
+      }
+    }
+    if (chart && !chart.ok && uniqueSarfasls.length > 0) {
+      sec.note = sec.note
+        ? `${sec.note}؛ چارت سرفصل‌ها (GetSarfasl) در این اجرا قابل دریافت نبود — بررسی تقاطعی انجام نشد`
+        : 'چارت سرفصل‌ها (GetSarfasl) در این اجرا قابل دریافت نبود — بررسی تقاطعی انجام نشد'
     }
     if (capped) sec.note = sec.note ?? `سقف ${PAYMENT_MAX_CUSTOMERS} مشتری`
     // Phase 15.6 — checkpoint: ONLY a CLEAN FULL reconciliation advances
@@ -2327,6 +2682,21 @@ function parseSections(s: string | null): Record<string, HolooSectionView> | nul
           : undefined,
         failedSarfasls: Array.isArray(r.failedSarfasls)
           ? (r.failedSarfasls as string[]).slice(0, 40)
+          : undefined,
+        // ── Phase 17 fields (defensive: older rows simply lack them) —
+        // the explicit totals (separate from the ≤40 samples), the
+        // measured timing statistics, and the chart-of-accounts evidence
+        payTotals:
+          r.payTotals && typeof r.payTotals === 'object' && !Array.isArray(r.payTotals)
+            ? (r.payTotals as GetCustPayTotals)
+            : undefined,
+        payTiming:
+          r.payTiming && typeof r.payTiming === 'object' && !Array.isArray(r.payTiming)
+            ? (r.payTiming as GetCustPayTiming)
+            : undefined,
+        chartCount: typeof r.chartCount === 'number' ? r.chartCount : undefined,
+        validSarfasls: Array.isArray(r.validSarfasls)
+          ? (r.validSarfasls as string[]).slice(0, 10)
           : undefined,
       }
     }

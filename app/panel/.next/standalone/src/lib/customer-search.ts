@@ -96,9 +96,12 @@ const WS_TO_SPACE: readonly string[] = [
 
 /** the documented phone separator class — stripped on BOTH sides by the
  *  digits-only phone fold (JS strips every non-digit; SQL strips exactly
- *  this class — after the shared folds above, no other separator can
- *  split digits in stored phone-like data). */
-const PHONE_SEPARATORS: readonly string[] = [' ', '-', '.', '(', ')', '/', '+']
+ *  this class after the shared folds above). Phase 17 (mission §9.1):
+ *  `_` JOINED the class — the pre-17 list lacked it while JS removed it,
+ *  so stored `051_3811_0005` never matched the digits query (the SQL side
+ *  kept the underscores). Comma/dash/NBSP are covered by SEARCH_FOLD/
+ *  WS_TO_SPACE → space → stripped here. */
+const PHONE_SEPARATORS: readonly string[] = [' ', '-', '.', '(', ')', '/', '+', '_']
 
 /** Persian/Arabic character + digit folding for search — the shared policy
  *  (audit §1.3). Applied to the user's query on the server and mirrored
@@ -139,11 +142,58 @@ export function sqlNormExpr(col: string): string {
 }
 
 /** Digits-only folding for phone-style columns (same separator class as
- *  normalizePhoneQuery, applied in SQL). */
+ *  normalizePhoneQuery, applied in SQL).
+ *
+ *  Phase 17 (mission §9.3 — the measured 817ms vs the 800ms cap): the
+ *  full SEARCH_FOLD chain includes 11 LETTER folds (ي→ی، ك→ک، …) that are
+ *  provably dead weight for a pure-digits comparison — a LIKE pattern of
+ *  digits can never match a string containing letters, so folding letters
+ *  cannot change the outcome. The digits chain therefore applies ONLY
+ *  the folds that can affect a digits-vs-digits match: zero-width/BOM/
+ *  tatweel removal, Arabic number separators, dash variants, comma/،/؛/;
+ *  → space, Persian/Arabic digits → ASCII, and the whitespace class —
+ *  then strips the separator class. Same output for any input whose
+ *  digits-form matters; ~14 REPLACE() calls lighter per column per row
+ *  (the phase-16 norm chain is what pushed the phone search past the
+ *  threshold — this recovers it WITHOUT touching the norm path that the
+ *  whitespace/name tests rely on). */
+const DIGITS_RELEVANT_FOLD: ReadonlyArray<readonly [string, string]> = SEARCH_FOLD.filter(
+  ([from]) => {
+    // keep: zero-width/BOM removals, tatweel, Arabic number separators,
+    // dash variants, comma-family → space, and the Persian/Arabic digit
+    // folds. Drop EXACTLY the 12 letter folds (by codepoint — auditable):
+    // أ 0623 · إ 0625 · آ 0627 · ٱ 0671 · ة 0629 · ؤ 0624 · ئ 0626 ·
+    // ي 064A · ك 0643 · ى 06CC · ٰ 0670 — letters cannot alter a
+    // digits-vs-digits comparison, so the REPLACEs are pure dead weight.
+    const LETTER_FOLD_CODES = new Set([0x0623, 0x0624, 0x0625, 0x0626, 0x0627, 0x0629, 0x0643, 0x064A, 0x0670, 0x0671, 0x06CC])
+    return !LETTER_FOLD_CODES.has(from.codePointAt(0) ?? -1)
+  },
+)
+
 export function sqlDigitsExpr(col: string): string {
-  let e = sqlNormExpr(col)
+  let e = `COALESCE(${col}, '')`
+  for (const [from, to] of DIGITS_RELEVANT_FOLD) e = `REPLACE(${e}, ${q(from)}, ${q(to)})`
+  for (const ch of WS_TO_SPACE) e = `REPLACE(${e}, ${q(ch)}, ' ')`
+  // run-collapse is unnecessary here: every whitespace rune → ' ' and ' '
+  // itself is stripped right below; a run collapses one rune at a time.
   for (const ch of PHONE_SEPARATORS) e = `REPLACE(${e}, ${q(ch)}, '')`
   return e
+}
+
+/** A digits-relevant NORMAL chain — the norm-chain shape (ws → ' ', run
+ *  collapse, TRIM) built from the SAME digits-relevant fold subset. Under a
+ *  PURE-digits pattern the letter folds are provably irrelevant (letters
+ *  can neither create nor destroy digit runs, so a digits-only LIKE match
+ *  is unaffected by folding them) — using this chain for every field under
+ *  pure-digit queries preserves the match outcome at ~half the cost
+ *  (mission §9.3: the Phase-16 fold chain had pushed the phone search to
+ *  817ms against the 800ms ceiling). */
+export function sqlDigitsNormExpr(col: string): string {
+  let e = `COALESCE(${col}, '')`
+  for (const [from, to] of DIGITS_RELEVANT_FOLD) e = `REPLACE(${e}, ${q(from)}, ${q(to)})`
+  for (const ch of WS_TO_SPACE) e = `REPLACE(${e}, ${q(ch)}, ' ')`
+  for (let i = 0; i < 5; i++) e = `REPLACE(${e}, '  ', ' ')`
+  return `TRIM(${e})`
 }
 
 // ── the search execution ──────────────────────────────────────────────
@@ -209,6 +259,12 @@ export async function searchCustomers(params: CustomerSearchParams): Promise<Cus
     // (digits-folding = the same fold minus the separator class), so the
     // redundant norm-LIKE is skipped — the measured cost of the shared
     // fold chain halves for phone-style searches.
+    // Phase 17 (mission §9.3): a PURE-digits pattern can match ANY field
+    // only at positions inside a digit run, and the LETTER folds can
+    // neither create nor destroy digit runs — so under a pure-digits query
+    // every field's norm chain may use the digits-relevant fold subset
+    // (identical match outcome, ~half the REPLACE() cost per row). The
+    // phone fields' digits-LIKE keeps its separator-stripping semantics.
     const pureDigits = /^[0-9]+$/.test(normalizedQ)
     const likes: string[] = []
     for (const f of activeFields) {
@@ -216,7 +272,8 @@ export async function searchCustomers(params: CustomerSearchParams): Promise<Cus
         if (pureDigits && f.phone && digitsLike) {
           likes.push(`${sqlDigitsExpr(col)} LIKE ${ph(values, `%${digitsLike}%`)}`)
         } else {
-          likes.push(`${sqlNormExpr(col)} LIKE ${ph(values, `%${normalizedQ}%`)}`)
+          const normExpr = pureDigits ? sqlDigitsNormExpr(col) : sqlNormExpr(col)
+          likes.push(`${normExpr} LIKE ${ph(values, `%${normalizedQ}%`)}`)
           if (f.phone && digitsLike) {
             likes.push(`${sqlDigitsExpr(col)} LIKE ${ph(values, `%${digitsLike}%`)}`)
           }

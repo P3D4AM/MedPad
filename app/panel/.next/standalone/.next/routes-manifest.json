@@ -298,6 +298,12 @@
       "namedRegex": "^/api/admin/events(?:/)?$"
     },
     {
+      "page": "/api/admin/holoo/paydiag",
+      "regex": "^/api/admin/holoo/paydiag(?:/)?$",
+      "routeKeys": {},
+      "namedRegex": "^/api/admin/holoo/paydiag(?:/)?$"
+    },
+    {
       "page": "/api/admin/holoo/products",
       "regex": "^/api/admin/holoo/products(?:/)?$",
       "routeKeys": {},

@@ -10,6 +10,7 @@
   "/api/admin/backup/ops/route": "/api/admin/backup/ops",
   "/api/admin/backup/restore/route": "/api/admin/backup/restore",
   "/api/admin/events/route": "/api/admin/events",
+  "/api/admin/holoo/paydiag/route": "/api/admin/holoo/paydiag",
   "/api/admin/holoo/products/route": "/api/admin/holoo/products",
   "/api/admin/holoo/reset-sync-state/route": "/api/admin/holoo/reset-sync-state",
   "/api/admin/holoo/settings/route": "/api/admin/holoo/settings",

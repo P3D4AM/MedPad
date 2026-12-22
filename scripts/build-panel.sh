@@ -223,7 +223,12 @@ BASE_REF="bd9c80b:medpad-full-1.9/inst-stage/panel-src"
 # history but is deliberately NOT in the active chain — applying both would
 # conflict; phase16 alone produced the shipped dev.11 bundle (verified:
 # 106/106 hardening checks incl. fold NBSP + dash family + backup markers).
-CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity phase15-4-holoo-zero-sync phase15-5-holoo-invoice-payment phase15-6-incremental-sync phase15-7-reliability-customer-search phase16-backup-customer-activity"
+# The 33rd slot (phase17-getcustpay-rootcause) is the GetCustPay root-cause
+# mission layer (dev.12): strong/weak payment-field hints, the real keyCount,
+# the GetSarfasl chart cross-check, bounded concurrency + transient retry,
+# per-request timing percentiles, the paydiag export, the §9.1 `_` separator
+# fix + the slim digits chain (§9.3), and the investigation battery.
+CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity phase15-4-holoo-zero-sync phase15-5-holoo-invoice-payment phase15-6-incremental-sync phase15-7-reliability-customer-search phase16-backup-customer-activity phase17-getcustpay-rootcause"
 
 # RESUME mode (sandbox convenience): with MEDPAD_BUILD_RESUME=1 an existing
 # $WORK/src with node_modules (from an interrupted run — e.g. a sandbox that
@@ -254,7 +259,7 @@ fi
 if [ "$RESUME" = "1" ]; then
   say "2/9 RESUME — patch chain already applied (verified by the marker below)"
 else
-  say "2/9 applying 32-patch chain"
+  say "2/9 applying 33-patch chain"
   cd "$WORK/src"
   for p in $CHAIN; do
     patchfile="$REPO_ROOT/patches/panel-src-$p.patch"
@@ -543,6 +548,35 @@ grep -q "data-testid=\"cust-search-input\"" "$WORK/src/src/components/panel/Cust
 grep -q "data-testid=\"picker-input\"" "$WORK/src/src/components/panel/CustomerSearchPicker.tsx" \
   || die "phase16 missing: the real-browser-UI test hooks in the picker"
 
+# phase 17 (v1.9.16-dev.12 — the GetCustPay root-cause mission): the
+# classification/diagnostic/timing layer + the §9 audit leftovers
+grep -q "PAYMENT_FIELD_STRONG" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase17 missing: the strong/weak payment-field hint split"
+grep -q "fetchSarfaslChart" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase17 missing: the GetSarfasl chart cross-check"
+grep -q "emptyOutOfChart" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase17 missing: the empty-in/out-of-chart root-cause counters"
+grep -q "PAYMENT_CONCURRENCY_ALLOWED" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase17 missing: the bounded concurrency ladder"
+grep -q "duplicateDispatchBlocked" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase17 missing: the dispatch-dedupe proof"
+grep -q "paymentConcurrency" "$WORK/src/src/lib/holoo-config.ts" \
+  || die "phase17 missing: the concurrency setting"
+grep -q "paymentRetries" "$WORK/src/src/lib/holoo-config.ts" \
+  || die "phase17 missing: the retry setting"
+[ -f "$WORK/src/src/app/api/admin/holoo/paydiag/route.ts" ] \
+  || die "phase17 missing: the paydiag export route"
+grep -q "validSarfasls" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase17 missing: the valid control-sample list"
+grep -q "investigation" "$WORK/src/src/app/api/admin/holoo/test/route.ts" \
+  || die "phase17 missing: the root-cause investigation battery"
+grep -q "keyCount: allKeys.length" "$WORK/src/src/lib/holoo-sync.ts" \
+  || die "phase17 missing: the real-keyCount fix"
+grep -q "'_'" "$WORK/src/src/lib/customer-search.ts" \
+  || die "phase17 missing: the §9.1 underscore separator fix"
+grep -q "DIGITS_RELEVANT_FOLD" "$WORK/src/src/lib/customer-search.ts" \
+  || die "phase17 missing: the §9.3 slim digits chain"
+
 cd "$WORK/src"
 
 # ── 3. npm install ──────────────────────────────────────────────────────────
@@ -734,7 +768,21 @@ chk "customers tab: server search UI"    "grep -rq 'customers/search' --include=
 chk "customers tab: field picker UI"    "grep -rq 'فیلدهای جستجو' --include='*.js' ."
 chk "customers tab: pagination UI"      "grep -rq 'صفحهٔ بعدی' --include='*.js' ."
 chk "plans tab: shared picker UI"       "grep -rq 'همان جستجوی تب مشتریان' --include='*.js' ."
-echo "   hardening: PASS=$P FAIL=$F / 94"
+# phase 17 (dev.12 — GetCustPay root-cause mission): the totals/timing/
+# chart-evidence/export layer must ship in the built server + client chunks
+chk "holoo 17 payTotals in server"       "grep -rq 'emptyOutOfChart' .next/server --include='*.js'"
+chk "holoo 17 payTiming in server"       "grep -rq 'retriedRequests' .next/server --include='*.js'"
+chk "holoo 17 chart cross-check"         "grep -rq 'chartHit' .next/server --include='*.js'"
+chk "holoo 17 chart evidence note"      "grep -rq 'چارت حساب‌های هلو' .next/server --include='*.js'"
+chk "holoo 17 concurrency setting"     "grep -rq 'holoo.paymentConcurrency' .next/server --include='*.js'"
+chk "holoo 17 retry setting"            "grep -rq 'holoo.paymentRetries' .next/server --include='*.js'"
+chk "api: holoo paydiag export"         "[ -f .next/server/app/api/admin/holoo/paydiag/route.js ]"
+chk "holoo 17 totals UI"                "grep -rq 'کل درخواست‌ها' --include='*.js' ."
+chk "holoo 17 export UI chunks"         "grep -rq 'دریافت خروجی دیاگنوستیک' --include='*.js' ."
+chk "holoo 17 investigation battery"    "grep -rq 'بررسی علت پاسخ‌های خالی' .next/server --include='*.js'"
+chk "holoo 17 timing UI"                "grep -rq 'زمان پاسخ‌ها' --include='*.js' ."
+chk "holoo 17 paydiag CSV header"        "grep -rq 'sarfasl,klass,httpStatus' .next/server --include='*.js'"
+echo "   hardening: PASS=$P FAIL=$F / 118"
 LAST_HARDENING="$P/$F PASS"
 [ "$F" -eq 0 ] || die "hardening checks failed"
 
