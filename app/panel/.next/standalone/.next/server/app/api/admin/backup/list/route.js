@@ -1,0 +1,10 @@
+var R=require("../../../../../chunks/[turbopack]_runtime.js")("server/app/api/admin/backup/list/route.js")
+R.c("server/chunks/[externals]__0y2t-p4ks84k8._.js")
+R.c("server/chunks/_0alyp0ekhhir5._.js")
+R.c("server/chunks/src_lib_holoo-secret_ts_10vfblg_xzxhr._.js")
+R.c("server/chunks/src_lib_backup_1x3tuk808ptsh._.js")
+R.c("server/chunks/[root-of-the-server]__1v1-l-83czzsr._.js")
+R.c("server/chunks/_1qrc0j7pyae0q._.js")
+R.c("server/chunks/_next-internal_server_app_api_admin_backup_list_route_actions_1j8ikxwxnlf35.js")
+R.m(3519)
+module.exports=R.m(3519).exports

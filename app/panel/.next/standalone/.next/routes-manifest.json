@@ -30,6 +30,22 @@
   },
   "dynamicRoutes": [
     {
+      "page": "/api/admin/backup/download/[name]",
+      "regex": "^/api/admin/backup/download/([^/]+?)(?:/)?$",
+      "routeKeys": {
+        "nxtPname": "nxtPname"
+      },
+      "namedRegex": "^/api/admin/backup/download/(?<nxtPname>[^/]+?)(?:/)?$"
+    },
+    {
+      "page": "/api/admin/backup/file/[name]",
+      "regex": "^/api/admin/backup/file/([^/]+?)(?:/)?$",
+      "routeKeys": {
+        "nxtPname": "nxtPname"
+      },
+      "namedRegex": "^/api/admin/backup/file/(?<nxtPname>[^/]+?)(?:/)?$"
+    },
+    {
       "page": "/api/app/customers/[id]",
       "regex": "^/api/app/customers/([^/]+?)(?:/)?$",
       "routeKeys": {
@@ -94,6 +110,22 @@
       "namedRegex": "^/api/customers/(?<nxtPid>[^/]+?)/holoo\\-statement(?:/)?$"
     },
     {
+      "page": "/api/customers/[id]/images",
+      "regex": "^/api/customers/([^/]+?)/images(?:/)?$",
+      "routeKeys": {
+        "nxtPid": "nxtPid"
+      },
+      "namedRegex": "^/api/customers/(?<nxtPid>[^/]+?)/images(?:/)?$"
+    },
+    {
+      "page": "/api/customers/[id]/notes",
+      "regex": "^/api/customers/([^/]+?)/notes(?:/)?$",
+      "routeKeys": {
+        "nxtPid": "nxtPid"
+      },
+      "namedRegex": "^/api/customers/(?<nxtPid>[^/]+?)/notes(?:/)?$"
+    },
+    {
       "page": "/api/customers/[id]/profile",
       "regex": "^/api/customers/([^/]+?)/profile(?:/)?$",
       "routeKeys": {
@@ -142,12 +174,28 @@
       "namedRegex": "^/api/employees/(?<nxtPid>[^/]+?)/tokens/revoke(?:/)?$"
     },
     {
+      "page": "/api/images/[id]",
+      "regex": "^/api/images/([^/]+?)(?:/)?$",
+      "routeKeys": {
+        "nxtPid": "nxtPid"
+      },
+      "namedRegex": "^/api/images/(?<nxtPid>[^/]+?)(?:/)?$"
+    },
+    {
       "page": "/api/media/[...path]",
       "regex": "^/api/media/(.+?)(?:/)?$",
       "routeKeys": {
         "nxtPpath": "nxtPpath"
       },
       "namedRegex": "^/api/media/(?<nxtPpath>.+?)(?:/)?$"
+    },
+    {
+      "page": "/api/notes/[id]",
+      "regex": "^/api/notes/([^/]+?)(?:/)?$",
+      "routeKeys": {
+        "nxtPid": "nxtPid"
+      },
+      "namedRegex": "^/api/notes/(?<nxtPid>[^/]+?)(?:/)?$"
     },
     {
       "page": "/api/panel/geo/nodes/[id]",
@@ -206,6 +254,42 @@
       "regex": "^/api(?:/)?$",
       "routeKeys": {},
       "namedRegex": "^/api(?:/)?$"
+    },
+    {
+      "page": "/api/admin/backup/catalog",
+      "regex": "^/api/admin/backup/catalog(?:/)?$",
+      "routeKeys": {},
+      "namedRegex": "^/api/admin/backup/catalog(?:/)?$"
+    },
+    {
+      "page": "/api/admin/backup/create",
+      "regex": "^/api/admin/backup/create(?:/)?$",
+      "routeKeys": {},
+      "namedRegex": "^/api/admin/backup/create(?:/)?$"
+    },
+    {
+      "page": "/api/admin/backup/inspect",
+      "regex": "^/api/admin/backup/inspect(?:/)?$",
+      "routeKeys": {},
+      "namedRegex": "^/api/admin/backup/inspect(?:/)?$"
+    },
+    {
+      "page": "/api/admin/backup/list",
+      "regex": "^/api/admin/backup/list(?:/)?$",
+      "routeKeys": {},
+      "namedRegex": "^/api/admin/backup/list(?:/)?$"
+    },
+    {
+      "page": "/api/admin/backup/ops",
+      "regex": "^/api/admin/backup/ops(?:/)?$",
+      "routeKeys": {},
+      "namedRegex": "^/api/admin/backup/ops(?:/)?$"
+    },
+    {
+      "page": "/api/admin/backup/restore",
+      "regex": "^/api/admin/backup/restore(?:/)?$",
+      "routeKeys": {},
+      "namedRegex": "^/api/admin/backup/restore(?:/)?$"
     },
     {
       "page": "/api/admin/events",
@@ -314,6 +398,12 @@
       "regex": "^/api/app/customers/create(?:/)?$",
       "routeKeys": {},
       "namedRegex": "^/api/app/customers/create(?:/)?$"
+    },
+    {
+      "page": "/api/app/customers/search",
+      "regex": "^/api/app/customers/search(?:/)?$",
+      "routeKeys": {},
+      "namedRegex": "^/api/app/customers/search(?:/)?$"
     },
     {
       "page": "/api/app/events",

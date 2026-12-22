@@ -1,0 +1,210 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+/* ── MedPad Design System (Customer-360 / UI-UX phase 1, Nov 2026) ──
+   A single palette drives BOTH themes. Dark is the flagship "deep-space
+   navy" (reference design): never pure black, layered surfaces, blue
+   primary + violet accent, status colors reserved for MEANING. Light is
+   the matching daylight set: soft cool-white background, white cards,
+   SAME brand hues — not an inverted dark theme.
+
+   Tokens (hex):
+     dark  : bg #0B1020 · surface #111827 · card #151E32 · raised #1C2940
+             border #26344D · primary #3B82F6 · accent #8B5CF6
+             success #10B981 · warning #F59E0B · danger #EF4444
+             text #F1F5F9 · muted #94A3B8
+     light : bg #F4F7FB · surface #FFFFFF · card #FFFFFF · raised #F1F5F9
+             border #E2E8F0 · primary #2563EB · accent #7C3AED
+             success #059669 · warning #D97706 · danger #DC2626
+             text #0F172A · muted #64748B                                             */
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: 'Vazirmatn', 'Tahoma', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, 'Courier New', monospace;
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --color-raised: var(--raised);
+  --color-brand: var(--brand);
+  --color-brand-foreground: var(--brand-foreground);
+  --color-brand2: var(--brand2);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+:root {
+  --radius: 0.75rem;
+  /* light theme — soft daylight, same brand hues as dark */
+  --background: #f4f7fb;
+  --foreground: #0f172a;
+  --card: #ffffff;
+  --card-foreground: #0f172a;
+  --raised: #f1f5f9;           /* slightly sunken/elevated neutral surface */
+  --popover: #ffffff;
+  --popover-foreground: #0f172a;
+  --primary: #2563eb;
+  --primary-foreground: #ffffff;
+  --brand: #2563eb;
+  --brand-foreground: #ffffff;
+  --brand2: #7c3aed;
+  --secondary: #eef2f7;
+  --secondary-foreground: #0f172a;
+  --muted: #eef2f7;
+  --muted-foreground: #64748b;
+  --accent: #f1f5f9;
+  --accent-foreground: #0f172a;
+  --destructive: #dc2626;
+  --success: #059669;
+  --success-foreground: #ffffff;
+  --warning: #d97706;
+  --warning-foreground: #ffffff;
+  --border: #e2e8f0;
+  --input: #dbe3ee;
+  --ring: #2563eb;
+  --chart-1: #2563eb;          /* brand blue */
+  --chart-2: #7c3aed;          /* violet     */
+  --chart-3: #059669;          /* emerald    */
+  --chart-4: #d97706;          /* amber      */
+  --chart-5: #db2777;          /* pink       */
+  --sidebar: #ffffff;
+  --sidebar-foreground: #0f172a;
+  --sidebar-primary: #2563eb;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #f1f5f9;
+  --sidebar-accent-foreground: #0f172a;
+  --sidebar-border: #e2e8f0;
+  --sidebar-ring: #2563eb;
+}
+
+.dark {
+  /* dark theme — the flagship "deep-space navy" (reference design).
+     Backgrounds are NEVER pure black: layered navy surfaces. */
+  --background: #0b1020;
+  --foreground: #f1f5f9;
+  --card: #151e32;
+  --card-foreground: #f1f5f9;
+  --raised: #1c2940;
+  --popover: #151e32;
+  --popover-foreground: #f1f5f9;
+  --primary: #3b82f6;
+  --primary-foreground: #ffffff;
+  --brand: #3b82f6;
+  --brand-foreground: #ffffff;
+  --brand2: #8b5cf6;
+  --secondary: #1c2940;
+  --secondary-foreground: #f1f5f9;
+  --muted: #1c2940;
+  --muted-foreground: #94a3b8;
+  --accent: #1c2940;
+  --accent-foreground: #f1f5f9;
+  --destructive: #ef4444;
+  --success: #10b981;
+  --success-foreground: #ffffff;
+  --warning: #f59e0b;
+  --warning-foreground: #0b1020;
+  --border: #26344d;
+  --input: #26344d;
+  --ring: #3b82f6;
+  --chart-1: #3b82f6;
+  --chart-2: #8b5cf6;
+  --chart-3: #10b981;
+  --chart-4: #f59e0b;
+  --chart-5: #ec4899;
+  --sidebar: #111827;
+  --sidebar-foreground: #f1f5f9;
+  --sidebar-primary: #3b82f6;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #1c2940;
+  --sidebar-accent-foreground: #f1f5f9;
+  --sidebar-border: #26344d;
+  --sidebar-ring: #3b82f6;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+    /* subtle brand wash at the very top of the app shell (both themes) */
+    background-image: linear-gradient(180deg, color-mix(in oklab, var(--primary) 6%, transparent) 0, transparent 340px);
+    background-attachment: fixed;
+  }
+}
+
+/* ── MedPad panel extras ─────────────────────────────── */
+.leaflet-container { font-family: inherit; }
+.mp-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+.mp-scroll::-webkit-scrollbar-thumb { background: color-mix(in oklab, var(--muted-foreground) 35%, transparent); border-radius: 8px; }
+.mp-scroll::-webkit-scrollbar-track { background: transparent; }
+audio { border-radius: 8px; }
+
+/* number typography: money/counts stay LTR + tabular, inside RTL sentences */
+.num { direction: ltr; unicode-bidi: embed; font-variant-numeric: tabular-nums; }
+
+/* KPI icon chip — the reference design's tinted rounded square */
+.icon-chip {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 2.5rem; height: 2.5rem; border-radius: 0.75rem;
+  background: color-mix(in oklab, var(--chip, var(--primary)) 14%, transparent);
+  color: var(--chip, var(--primary));
+}
+
+/* gentle enter animation for cards/sections (mission §6 — subtle motion) */
+@keyframes mp-rise {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+.mp-rise { animation: mp-rise .28s ease-out both; }
+
+/* ── v1.9.13-dev.2 (user report #3): mobile usability ──
+   1) 16px form controls on phones — iOS Safari auto-zooms into any
+      focused input rendered below 16px, which makes the whole page
+      shift/jump when tapping filters (exactly what the owner reported).
+      These rules are intentionally UNLAYERED so they win over Tailwind
+      utilities (e.g. text-sm) in the cascade.
+   2) A hard overflow guard: nothing may push the document wider than
+      the viewport — horizontal scrolling on a phone was the other half
+      of the "elements move around" report. */
+@media (max-width: 640px) {
+  input, select, textarea { font-size: 16px !important; }
+}
+/* hard overflow guard — phones must never horizontal-scroll the dashboard
+   (clip on body only: overflow-x on html breaks position:sticky in some
+   browsers; overflow:clip keeps the viewport as the scroll container) */
+body { overflow-x: clip; }

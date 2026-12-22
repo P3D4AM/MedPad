@@ -1,0 +1,3 @@
+module.exports=[63021,(r,e,s)=>{e.exports=r.x("@prisma/client-2c3a283f134fdcb6",()=>require("@prisma/client-2c3a283f134fdcb6"))},54799,(r,e,s)=>{e.exports=r.x("crypto",()=>require("crypto"))},22734,(r,e,s)=>{e.exports=r.x("fs",()=>require("fs"))},14747,(r,e,s)=>{e.exports=r.x("path",()=>require("path"))},10657,r=>{"use strict";var e=r.i(63021);let s=globalThis.prisma??new e.PrismaClient({log:["query"]});r.s(["f",0,s])}];
+
+//# sourceMappingURL=%5Broot-of-the-server%5D__1c-hhs0bsw1zg._.js.map

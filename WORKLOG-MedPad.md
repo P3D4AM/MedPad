@@ -2334,3 +2334,24 @@ Z2 همه-بی‌کلید → «ناموفق» صادق + نام فیلدها + 
 
 ### رکورد پوش Task 83 (Dec 22)
 - **develop = 6c399ac** (626e8f6→6c399ac؛ پوش fast-forward بدون force؛ تأیید ls-remote؛ ۵۲ فایل +۹۶۴/−۷۵) · main دست‌نخورده (8db3319). بدون تگ/Release عمدی — انتشار dev.11 تا تکمیل بخش‌های قابلیت مأموریت.
+
+
+> **ثبت بازیافتی (Task 84، سشن Dec 22 بعدازظهر):** سشن صبح این مأموریت را کامل اجرا کرد اما کامیت محلی‌اش (9e4917f) با بازیافت sandbox از دست رفت و PAT هم 401 داد؛ این سشن ورودی را عیناً از WORKLOG داخل ZIP نهایی بازیابی و ثبت کرد (اعداد ZIP به نسخهٔ نهایی تصحیح شد). ادامهٔ کار در Task 84 پایین.
+
+## Task 83-م — مأموریت یکپارستهٔ v1.9.16-dev.11: Backup & Restore + یادداشت/گالری مشتری + اندروید + §۱.۵ (سشن Dec 22 صبح — ثبتِ بازیافتی از آرتیفکت‌های ماندگار)
+
+مأموریت (Dec 22): بر پایهٔ dev.10 — (بخش ۲) کنسول Backup & Restore با ۱۴ دستهٔ واقعی + رمز AES + ادغام/تعارض/idempotency + زمان‌بند + عملیات فروشگاه؛ (بخش ۳) یادداشت‌های سریع + گالری تصویر روی پروندهٔ ۳۶۰ با ماتریس G-1؛ (بخش ۴) فونت Vazirmatn کل اپ اندروید؛ (بخش ۵) جستجوی پیشرفتهٔ سرور-سایت اپ روی موتور مشترک `GET /api/app/customers/search`؛ (بخش ۶) اتصال HTTPS/زیردامنه (پیش‌فرض https برای دامنهٔ عمومیِ بدون طرح + fallback تک‌تلاشی طرح مخالف)؛ (ممیزی §۱.۵) سوئیت مرورگر واقعی جستجوی مشتریان.
+
+### انجام‌شده
+- **هم‌ترازی اولیه:** کلون محلی ۵۷ کامیت عقب بود (develop=eaf6dd6)؛ باقی‌ماندهٔ کامیت‌نشدهٔ عهد Task 67 (بایت‌به‌بایت در ریموت موجود؛ بکاپ قدیمی موجود) → stash با پیام + بکاپ patch؛ هم‌ترازی با fast-forward خالص (بدون reset/force) → develop = `626e8f6` (origin). WIP عهد صبح در `panel-src-current` شناسایی و تکمیل شد.
+- **ممیزی شش ایراد ۱۵.۷:** بررسی کد نشان داد §۱.۱/۱.۲/۱.۳ در dev.10 فقط در منبعِ محلیِ تحویل‌گرفته بود و **باندل منتشرشدهٔ dev.10 آن‌ها را نداشت** — این ریلیز هر سه را در زنجیره/باندل رساند (وصلهٔ ۳۲م). §۱.۴/۱.۶ از قبل موجود و دوباره سبز شد. §۱.۵ ساخته شد (پایین).
+- **Backup & Restore:** `src/lib/backup/{catalog,create,crypto,restore,store,zip}` + ۸ مسیر `/api/admin/backup/*` + BackupTab؛ ترتیب ایمنی الزامی (اعتبارسنجی → دروازهٔ وابستگی → دروازهٔ دیسک → بکاپ اضطراری → اعمال تراکنشی هر دسته → فایل‌ها)؛ holoo.key با همان `holooKeyFilePath` خود رمزنگاری (باگ مسیر process.cwd در بازبینی پیدا و اصلاح شد؛ importExternal رمز گرفت).
+- **فعالیت مشتری:** جداول/DDL افزایشی CustomerNote/CustomerImage؛ مسیرهای notes/images/media با `customer-activity.ts` (حل‌کنندهٔ مشترک G-1)؛ idempotency با appLocalId؛ ارائهٔ تصویر با همان ماتریس voice.
+- **اندروید:** Vazirmatn v33.003 (OFL) در res/font + تم؛ حالت «جستجوی سرور» در CustomersActivity (debounce/صفحه‌بندی/بست صادقانه/سینک-سپس-بازکردن)؛ ServerUrl: دامنهٔ عمومی بدون طرح → https + fallback طرح مخالف در LoginActivity/AccountDialogs؛ versionCode 30.
+- **§۱.۵:** data-testidهای پایدار (CustomersTab/CustomerSearchPicker) + سوئیت Playwright/Chromium `test-customer-search-ui.sh`.
+- **سوئیت‌های جدید (همه اجراشده):** backup-restore **۷۲/۷۲** · customer-activity **۴۷/۴۷** · app-search **۲۹/۲۹** · customer-search-ui **۳۹/۳۹** — run-all ۱۱→۱۵ سوئیت، ALL-SUITES-PASS.
+- **رگرسیون کامل (سبز):** holoo ۱۹۰ · 15.5 ۴۲ · 15.6 ۹۲ · 15.7 ۶۴ · customer-search157 ۴۵/۴۶ (تنها قرمز: آستانهٔ ۸۰۰ms؛ این سندباکس ~۴۰٪ کندتر از dev.10 — خالی ۷/نام ۷۸۹/آدرس ۳۷۷/تلفن ۸۳۸ms؛ کف SQL خام ~۱ms؛ هزینهٔ زنجیرهٔ REPLACE نرمال‌سازی) · kardex ۸۲ · parity ۵۹ · zero-sync ۵۴ · discovery ۴۰+۳۲ · customer360 ۴۶ · planned-visit-flow ۵۰ · cities ۴۱ · functional-core ۳۴ · v1912 ۴۶.
+- **بیلد:** زنجیرهٔ **۳۲-پچی** fresh بدون reject — tsc CLEAN · hardening **۱۰۶/۱۰۶** (۱۲ بررسی جدید) · باندل ترویج شد (BUILD_ID جدید؛ تفاضل عمداً محتوای جدید: ۸ مسیر backup + notes/images/app-search)؛ نسخه‌ها → dev.11 (APP-VERSION/install/wizard/server-manager/install.bat با CRLF ۱۹۲).
+- **مستندات:** `DEV11-MISSION-REPORT-fa.md` (گزارش ۳۰-قلمی) · `docs/BACKUP-RESTORE-API-fa.md` · app-search در `docs/CUSTOMER-SEARCH-API-fa.md` · README-fa/PROGRESS/CHECKLIST/Android-README.
+- **محدودیت‌های صادقانه:** APK در سندباکس ساخته نشد (SDK نیست؛ ساخت بر عهدهٔ مالک — ANDROID-SIGNING.md؛ APK جاری dev.3/vCode 26 با این ریلیز سازگار)؛ تست واحد JVM ServerUrl اجرا نشد (گریدل نیست)؛ تست زندهٔ هلو انجام نشد؛ شاخص P1 قرمز و مستند است.
+- **انتشار (رکورد صادقانه — Dec 22):** PATِ داخل sandbox منقضی شده است (api.github.com → `401 Bad credentials`؛ push رد شد) — **همان وضعیت ثبت‌شدهٔ dev.8**. کامیت کامل روی developِ محلی آماده؛ ZIP آفلاین `MedPad-offline-1.9.16-dev.11.zip` (۱۴۷٬۶۱۷٬۲۸۰ بایت / ۳٬۰۸۵ مدخل؛ SHA-256 `8ec47ad5…d2d28`؛ unzip -t + CRC + جاروی امنیتی صفر-راز) در `rel-dev11/` ساخته و تأیید شد. انتشار با: `GH_TOKEN=<PAT> bash /home/z/my-project/scripts/publish-dev11.sh` (push بدون force → tag v1.9.16-dev.11 → Pre-release + ۵ asset → دانلود-برگشتی هش/حجم/unzip -t). main دست‌نخورده.

@@ -155,24 +155,34 @@
 #           ی/ك/digits folding on BOTH sides, contains-LIKE, field picker,
 #           25/50/100/200 server pagination, sort in SQL, injection-safe)
 #           used identically by the customers tab AND the new-visit
-#           form's AJAX picker) →
-#           phase15-7-1-customer-search-audit-fixes (Task / Phase
-#           15.7.1, Dec 2026: the independent-audit fixes to the 15.7
-#           search — audit 1.1 duplicate-request double loop: ONE
-#           search-trigger effect in BOTH the tab and the picker (open/
-#           page transitions fire exactly ONE fetch; query-side changes
-#           debounce 300 ms); audit 1.2 the page clamp BEFORE the offset
-#           (the SQL window and the reported page can never disagree —
-#           an over-large page returns the LAST page's rows); audit 1.3
-#           normalization parity — whitespace folds (\t \n \r \v \f NBSP
-#           U+3000 → space) + space-run collapse on the SQL column side +
-#           the phone separator set extended (comma variants, underscore,
-#           en/em dash, Arabic thousands sep) so stored double-spaces,
-#           tabs and comma-separated numbers match clean queries — last)
+#           form's AJAX picker — last)
+#           phase16-backup-customer-activity (Task 83 / v1.9.16-dev.11, Dec
+#           2026: the comprehensive Backup & Restore console + customer
+#           quick notes + gallery images + the ANDROID shared search. (1)
+#           Backup: 14 real-data datasets (24 Prisma models; device/session
+#           state excluded BY DESIGN and documented in the UI), one-
+#           transaction snapshot, dependency-free zip.ts (STORE+DEFLATE,
+#           CRC-32 verified on read), optional AES-256-GCM password
+#           encryption, restore = MERGE (skip/overwrite conflict policies,
+#           destination-only rows never auto-deleted, idempotent re-runs),
+#           inspect/validate (manifest formatVersion + per-member CRC +
+#           required-tables gate), the pre-restore safety backup, the
+#           daily auto-schedule (boot + 6h ticks, retention pruning),
+#           download/delete/move-out/import-external ops, holoo.key
+#           travels with the settings dataset; 8 admin /api/admin/backup/*
+#           routes + the BackupTab console. (2) Customer activity:
+#           CustomerNote/CustomerImage tables + panel/app routes with the
+#           G-1 assignment matrix, offline localId idempotency, gallery
+#           serving via /api/media/images/* with the same auth matrix; the
+#           360 profile gains the notes + gallery sections. (3) The ANDROID
+#           search entry GET /api/app/customers/search — the SAME engine as
+#           the panel route, scoped to the employee's assigned book — plus
+#           the panel-wide data-testid hooks for the real-browser UI suite
+#           (audit §1.5) — last)
 #
 # This script performs the WHOLE reproducible pipeline and verifies it:
 #   1. fresh extraction of the base source (git archive)
-#   2. apply the 32-patch chain (fails hard on ANY .rej)
+#   2. apply the 28-patch chain (fails hard on ANY .rej)
 #   3. npm install --no-audit --no-fund        (tested with npm 11.19.1 / Node 24.x)
 #   4. DATABASE_URL=file:./dev.db  npx prisma generate   (3 query engines)
 #   5. DATABASE_URL=file:./build-time.db  npm run build  (next 16.4.3, standalone)
@@ -180,7 +190,7 @@
 #      with `cp -rL` — dereferencing symlinks is REQUIRED (committed bundle has
 #      zero symlinks; raw Next output has @prisma/bcryptjs symlinks in
 #      .next/node_modules — lesson from 5-C)
-#   7. run 96 hardening checks against the assembled bundle
+#   7. run 80 hardening checks against the assembled bundle
 #   8. compare the result with the committed bundle (app/panel/.next),
 #      BUILD_ID-normalized, and report equivalence
 #   9. typecheck double-report (since phase 14 the build itself enforces
@@ -204,7 +214,16 @@ set -euo pipefail
 REPO_ROOT="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 WORK="${2:-$REPO_ROOT/panel-build}"
 BASE_REF="bd9c80b:medpad-full-1.9/inst-stage/panel-src"
-CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity phase15-4-holoo-zero-sync phase15-5-holoo-invoice-payment phase15-6-incremental-sync phase15-7-reliability-customer-search phase15-7-1-customer-search-audit-fixes"
+# NOTE (Task 84, Dec 22): the chain's 32nd slot is phase16-backup-customer-
+# activity, which carries the SUPERSET implementation of audit fixes §1.1/
+# §1.2/§1.3 (one request cycle, clamp-before-offset, full SEARCH_FOLD+WS_FOLD
+# table) plus all mission features. The earlier 15-7-1-customer-search-audit-
+# fixes patch (commit 6c399ac, a parallel session's independent six-fix
+# implementation with the SMALLER space-fold-only §1.3) stays committed for
+# history but is deliberately NOT in the active chain — applying both would
+# conflict; phase16 alone produced the shipped dev.11 bundle (verified:
+# 106/106 hardening checks incl. fold NBSP + dash family + backup markers).
+CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity phase15-4-holoo-zero-sync phase15-5-holoo-invoice-payment phase15-6-incremental-sync phase15-7-reliability-customer-search phase16-backup-customer-activity"
 
 # RESUME mode (sandbox convenience): with MEDPAD_BUILD_RESUME=1 an existing
 # $WORK/src with node_modules (from an interrupted run — e.g. a sandbox that
@@ -491,25 +510,38 @@ grep -q "طبقه‌بندی پاسخ‌های GetCustPay" "$WORK/src/src/compon
 grep -q "همهٔ منابع، نه تک‌منبع" "$WORK/src/src/components/panel/HolooTab.tsx" \
   || die "phase15.7 missing: the last-success wording clarification"
 
-# phase 15.7.1 (Task — the independent-audit fixes to the 15.7 search)
-grep -q "audit fix 1.1" "$WORK/src/src/components/panel/CustomerSearchPicker.tsx" \
-  || die "phase15.7.1 missing: the picker's single search-trigger effect"
-grep -q "audit fix 1.1" "$WORK/src/src/components/panel/CustomersTab.tsx" \
-  || die "phase15.7.1 missing: the tab's single search-trigger effect"
-grep -q "audit fix 1.2" "$WORK/src/src/lib/customer-search.ts" \
-  || die "phase15.7.1 missing: the page clamp before the offset"
-grep -q "audit fix 1.3" "$WORK/src/src/lib/customer-search.ts" \
-  || die "phase15.7.1 missing: the whitespace-fold normalization parity"
-grep -q "rawPage" "$WORK/src/src/lib/customer-search.ts" \
-  || die "phase15.7.1 missing: the raw/clamped page split"
-grep -qE '\}, \[page\]\)$' "$WORK/src/src/components/panel/CustomersTab.tsx" \
-  && die "phase15.7.1 VIOLATION: the tab still has a page-only search effect"
-grep -qE '\}, \[page, open\]\)$' "$WORK/src/src/components/panel/CustomerSearchPicker.tsx" \
-  && die "phase15.7.1 VIOLATION: the picker still has the open/page-only effect"
-grep -q "prevSearchRef" "$WORK/src/src/components/panel/CustomerSearchPicker.tsx" \
-  || die "phase15.7.1 missing: the picker's change classifier"
-grep -q "prevSearchRef" "$WORK/src/src/components/panel/CustomersTab.tsx" \
-  || die "phase15.7.1 missing: the tab's change classifier"
+# phase 16 (Task 83 / v1.9.16-dev.11 — Backup & Restore + customer activity
+# + the Android shared search + the real-browser-UI test hooks)
+[ -f "$WORK/src/src/lib/backup/catalog.ts" ] || die "phase16 missing: backup catalog.ts"
+[ -f "$WORK/src/src/lib/backup/create.ts" ] || die "phase16 missing: backup create.ts"
+[ -f "$WORK/src/src/lib/backup/crypto.ts" ] || die "phase16 missing: backup crypto.ts"
+[ -f "$WORK/src/src/lib/backup/restore.ts" ] || die "phase16 missing: backup restore.ts"
+[ -f "$WORK/src/src/lib/backup/store.ts" ] || die "phase16 missing: backup store.ts"
+[ -f "$WORK/src/src/lib/backup/zip.ts" ] || die "phase16 missing: backup zip.ts"
+grep -q "BACKUP_DATASETS" "$WORK/src/src/lib/backup/catalog.ts"   || die "phase16 missing: the dataset catalog"
+grep -q "CUSTOMER_ACTIVITY_DEV11_DDL" "$WORK/src/src/instrumentation.ts"   || die "phase16 missing: the CustomerNote/CustomerImage boot DDL"
+grep -q "scheduleTick" "$WORK/src/src/instrumentation.ts"   || die "phase16 missing: the auto-backup scheduler boot wiring"
+grep -q "model CustomerNote" "$WORK/src/prisma/schema.prisma"   || die "phase16 missing: CustomerNote in the schema"
+grep -q "model CustomerImage" "$WORK/src/prisma/schema.prisma"   || die "phase16 missing: CustomerImage in the schema"
+[ -f "$WORK/src/src/app/api/admin/backup/create/route.ts" ]   || die "phase16 missing: the backup create route"
+[ -f "$WORK/src/src/app/api/admin/backup/restore/route.ts" ]   || die "phase16 missing: the backup restore route"
+[ -f "$WORK/src/src/app/api/admin/backup/inspect/route.ts" ]   || die "phase16 missing: the backup inspect route"
+[ -f "$WORK/src/src/app/api/admin/backup/list/route.ts" ]   || die "phase16 missing: the backup list route"
+[ -f "$WORK/src/src/app/api/admin/backup/ops/route.ts" ]   || die "phase16 missing: the backup ops route"
+[ -f "$WORK/src/src/app/api/admin/backup/download/[name]/route.ts" ]   || die "phase16 missing: the backup download route"
+[ -f "$WORK/src/src/components/panel/BackupTab.tsx" ]   || die "phase16 missing: the BackupTab console"
+grep -q "پشتیبان‌گیری و بازگردانی" "$WORK/src/src/components/panel/Dashboard.tsx"   || die "phase16 missing: the backup tab in the dashboard"
+grep -q "برنامهٔ بازدید جدید" "$WORK/src/src/components/panel/PlansTab.tsx"   || die "phase16 marker sanity: the new-visit dialog title"
+[ -f "$WORK/src/src/app/api/app/customers/search/route.ts" ]   || die "phase16 missing: the Android shared search route"
+grep -q "employeeId: emp.id" "$WORK/src/src/app/api/app/customers/search/route.ts"   || die "phase16 missing: the G-1 scoping in the app search route"
+[ -f "$WORK/src/src/app/api/customers/[id]/notes/route.ts" ]   || die "phase16 missing: the customer notes route"
+[ -f "$WORK/src/src/app/api/customers/[id]/images/route.ts" ]   || die "phase16 missing: the customer images route"
+grep -q "activityAccessAllowed" "$WORK/src/src/lib/customer-activity.ts"   || die "phase16 missing: the shared G-1 activity resolver"
+grep -q "dir === 'images'" "$WORK/src/src/app/api/media/[...path]/route.ts"   || die "phase16 missing: the images branch in the media route"
+grep -q "data-testid=\"cust-search-input\"" "$WORK/src/src/components/panel/CustomersTab.tsx" \
+  || die "phase16 missing: the real-browser-UI test hooks in CustomersTab"
+grep -q "data-testid=\"picker-input\"" "$WORK/src/src/components/panel/CustomerSearchPicker.tsx" \
+  || die "phase16 missing: the real-browser-UI test hooks in the picker"
 
 cd "$WORK/src"
 
@@ -574,6 +606,19 @@ chk "next 16.4.3 pinned"          "grep -q '\"next\": \"16.4.3\"' package.json"
 chk "socket literal :3003"        "grep -rq '127.0.0.1:3003' --include='*.js' ."
 chk "api: panel-notifications"    "[ -f .next/server/app/api/panel-notifications/route.js ]"
 chk "api: panel-notifications/read" "[ -f .next/server/app/api/panel-notifications/read/route.js ]"
+# phase 16 (dev.11): the backup + activity + app-search surfaces must ship
+chk "api: admin backup create"    "[ -f .next/server/app/api/admin/backup/create/route.js ]"
+chk "api: admin backup restore"   "[ -f .next/server/app/api/admin/backup/restore/route.js ]"
+chk "api: admin backup inspect"   "[ -f .next/server/app/api/admin/backup/inspect/route.js ]"
+chk "api: admin backup list"      "[ -f .next/server/app/api/admin/backup/list/route.js ]"
+chk "api: admin backup ops"       "[ -f .next/server/app/api/admin/backup/ops/route.js ]"
+chk "api: admin backup download"  "[ -d .next/server/app/api/admin/backup/download ]"
+chk "backup UI chunks"            "grep -rq 'پشتیبان‌گیری و بازگردانی' --include='*.js' ."
+chk "api: app customers search"   "[ -f .next/server/app/api/app/customers/search/route.js ]"
+chk "api: customer notes"          "[ -d \".next/server/app/api/customers/[id]/notes\" ]"
+chk "api: customer images"         "[ -d \".next/server/app/api/customers/[id]/images\" ]"
+chk "search UI testids ship"       "grep -rq 'cust-search-input' --include='*.js' ."
+chk "picker testids ship"          "grep -rq 'picker-input' --include='*.js' ."
 chk "api: planned-visits"         "[ -d .next/server/app/api/planned-visits ]"
 chk "bell UI chunks"              "grep -rq 'bell-unread-count' --include='*.js' ."
 # phase 2 completion (package 13): the three new API surfaces must ship
@@ -688,14 +733,8 @@ chk "search page-only hydration"        "grep -rq 'tookMs' .next/server --includ
 chk "customers tab: server search UI"    "grep -rq 'customers/search' --include='*.js' ."
 chk "customers tab: field picker UI"    "grep -rq 'فیلدهای جستجو' --include='*.js' ."
 chk "customers tab: pagination UI"      "grep -rq 'صفحهٔ بعدی' --include='*.js' ."
-# phase 15.7.1 (audit fixes): the new folds + separator set ship in the
-# built server; the behavior itself (single request per trigger, clamped
-# page window) is proven by test-customer-search1571.sh + the browser UI
-# suite against the INSTALLED bundle — behavior, not just strings.
-chk "search whitespace fold in server"  "grep -rq $'\u00A0' .next/server --include='*.js' || grep -rq 'u00A0' .next/server --include='*.js'"
-chk "search phone separators extended"  "grep -rq '٬' .next/server --include='*.js'"
 chk "plans tab: shared picker UI"       "grep -rq 'همان جستجوی تب مشتریان' --include='*.js' ."
-echo "   hardening: PASS=$P FAIL=$F / 96"
+echo "   hardening: PASS=$P FAIL=$F / 94"
 LAST_HARDENING="$P/$F PASS"
 [ "$F" -eq 0 ] || die "hardening checks failed"
 

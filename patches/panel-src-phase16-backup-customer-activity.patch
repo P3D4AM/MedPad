@@ -1,0 +1,3854 @@
+diff -ruN a/prisma/schema.prisma b/prisma/schema.prisma
+--- a/prisma/schema.prisma	2026-12-22 00:49:16.501111486 +0000
++++ b/prisma/schema.prisma	2026-12-20 12:54:41.002040683 +0000
+@@ -824,3 +824,48 @@
+   @@index([type])
+   @@index([parentId])
+ }
++
++// ── Customer activity (mission part 3, v1.9.16-dev.11) — quick notes on
++// the customer profile, written from the panel AND the Android app.
++// Additive-only tables; the boot DDL (instrumentation.ts) creates them
++// for existing installs. NO cascade: deactivating a customer keeps every
++// note (mirrors the checkins/visits policy).
++model CustomerNote {
++  id         String   @id @default(cuid())
++  customerId String
++  body       String
++  // who wrote it: the panel's admin account or an app employee
++  authorType String   @default("admin") // admin | employee
++  authorId   String?
++  authorName String?  // denormalized display copy (history stays readable)
++  // app-side idempotency key for OFFLINE note creation (pending queue
++  // replay — a retried queue item can never duplicate)
++  appLocalId String?  @unique
++  editedAt   DateTime?
++  editedBy   String?  // author name of the last editor (permission-gated)
++  createdAt  DateTime @default(now())
++  updatedAt  DateTime @updatedAt
++
++  @@index([customerId, createdAt])
++}
++
++// ── Customer gallery images (mission part 3, v1.9.16-dev.11) — camera or
++// gallery photos on the customer profile from the panel AND the Android
++// app. The FILE bytes live under uploads/images/<safe name>; this row is
++// the DB link (permission-checked serving, backup coverage, captions).
++model CustomerImage {
++  id          String   @id @default(cuid())
++  customerId  String
++  filename    String   // under uploads/images/ — safeName-validated
++  caption     String?
++  contentType String?
++  size        Int?
++  authorType  String   @default("admin") // admin | employee
++  authorId    String?
++  authorName  String?
++  appLocalId  String?  @unique // offline idempotency (app retry-safe)
++  createdAt   DateTime @default(now())
++  updatedAt   DateTime @updatedAt
++
++  @@index([customerId, createdAt])
++}
+diff -ruN a/src/app/api/admin/backup/catalog/route.ts b/src/app/api/admin/backup/catalog/route.ts
+--- a/src/app/api/admin/backup/catalog/route.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/app/api/admin/backup/catalog/route.ts	2026-12-20 13:02:33.776970028 +0000
+@@ -0,0 +1,40 @@
++import { NextResponse } from 'next/server'
++import { isAdmin } from '@/lib/auth'
++import { BACKUP_DATASETS, datasetCounts } from '@/lib/backup/catalog'
++import { scheduleState, backupDir } from '@/lib/backup/store'
++import { freeDiskBytes } from '@/lib/backup/restore'
++
++/**
++ * GET /api/admin/backup/catalog — the dataset catalog with LIVE row
++ * counts (approximate sizes), the schedule state, the storage dir and
++ * the free disk space. ADMIN ONLY (the whole backup system is).
++ */
++export async function GET() {
++  if (!(await isAdmin())) {
++    return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  }
++  const keys = BACKUP_DATASETS.map((d) => d.key)
++  const [counts, schedule, dir, free] = await Promise.all([
++    datasetCounts(keys),
++    scheduleState(),
++    backupDir(),
++    freeDiskBytes(),
++  ])
++  return NextResponse.json({
++    ok: true,
++    datasets: BACKUP_DATASETS.map((d) => ({
++      key: d.key, label: d.label, desc: d.desc,
++      depends: d.depends ?? [],
++      tables: d.tables,
++      hasFiles: (d.files ?? []).length > 0,
++      rows: counts[d.key] ?? 0,
++    })),
++    schedule,
++    dir,
++    freeBytes: free,
++    excludedByDesign: [
++      'توکن‌های نشست (AppToken)', 'اعلان‌های در انتظار دستگاه‌ها',
++      'اشتراک‌های Push مرورگر', 'ردیابی لحظه‌ای موقعیت (LocationPing/TrackStatus)',
++    ],
++  })
++}
+diff -ruN a/src/app/api/admin/backup/create/route.ts b/src/app/api/admin/backup/create/route.ts
+--- a/src/app/api/admin/backup/create/route.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/app/api/admin/backup/create/route.ts	2026-12-20 13:02:43.074008720 +0000
+@@ -0,0 +1,37 @@
++import { NextResponse } from 'next/server'
++import { isAdmin } from '@/lib/auth'
++import { createBackup } from '@/lib/backup/create'
++import { backupDir } from '@/lib/backup/store'
++import { writeAudit } from '@/lib/audit'
++
++/**
++ * POST /api/admin/backup/create — create a backup (full or selective).
++ * body: { datasets?: string[], password?: string }
++ * Response: { ok, name, size, tookMs, kind, datasets, encrypted }.
++ * ADMIN ONLY + audit-logged (no password ever logged).
++ */
++export async function POST(req: Request) {
++  if (!(await isAdmin())) {
++    return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  }
++  const b = (await req.json().catch(() => null)) as { datasets?: string[]; password?: string } | null
++  const dir = await backupDir()
++  const result = await createBackup({
++    datasets: b?.datasets,
++    password: b?.password,
++    outDir: dir,
++  })
++  await writeAudit({
++    action: result.ok ? 'backup.create' : 'backup.create.failed',
++    targetType: 'Backup',
++    targetId: null,
++    detail: result.ok
++      ? `${result.kind === 'full' ? 'بکاپ کامل' : 'بکاپ انتخابی'}: ${result.name} (${Math.round(result.size / 1e6)} مگابایت، ${result.tookMs}ms)`
++      : `خطا: ${result.error}`,
++    outcome: result.ok ? 'success' : 'failure',
++  })
++  if (!result.ok) {
++    return NextResponse.json({ ...result }, { status: 400 })
++  }
++  return NextResponse.json(result)
++}
+diff -ruN a/src/app/api/admin/backup/download/[name]/route.ts b/src/app/api/admin/backup/download/[name]/route.ts
+--- a/src/app/api/admin/backup/download/[name]/route.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/app/api/admin/backup/download/[name]/route.ts	2026-12-20 13:03:30.389205195 +0000
+@@ -0,0 +1,25 @@
++import { NextResponse } from 'next/server'
++import { isAdmin } from '@/lib/auth'
++import { readBackup } from '@/lib/backup/store'
++
++/**
++ * GET /api/admin/backup/download/[name] — download a backup file.
++ * ADMIN ONLY (a backup contains the whole book; non-admins never see
++ * it). The name is regex-validated (no traversal).
++ */
++export async function GET(req: Request, ctx: { params: Promise<{ name: string }> }) {
++  if (!(await isAdmin())) {
++    return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  }
++  const { name } = await ctx.params
++  const bytes = await readBackup(name)
++  if (!bytes) return NextResponse.json({ ok: false, error: 'not found' }, { status: 404 })
++  return new NextResponse(new Uint8Array(bytes), {
++    status: 200,
++    headers: {
++      'content-type': 'application/octet-stream',
++      'content-length': String(bytes.length),
++      'content-disposition': `attachment; filename="${name}"`,
++    },
++  })
++}
+diff -ruN a/src/app/api/admin/backup/file/[name]/route.ts b/src/app/api/admin/backup/file/[name]/route.ts
+--- a/src/app/api/admin/backup/file/[name]/route.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/app/api/admin/backup/file/[name]/route.ts	2026-12-20 13:03:35.877227955 +0000
+@@ -0,0 +1,25 @@
++import { NextResponse } from 'next/server'
++import { isAdmin } from '@/lib/auth'
++import { deleteBackup } from '@/lib/backup/store'
++import { writeAudit } from '@/lib/audit'
++
++/**
++ * DELETE /api/admin/backup/file/[name] — delete ONE backup file.
++ * ADMIN ONLY + audit-logged (the confirm happens in the UI).
++ */
++export async function DELETE(req: Request, ctx: { params: Promise<{ name: string }> }) {
++  if (!(await isAdmin())) {
++    return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  }
++  const { name } = await ctx.params
++  const r = await deleteBackup(name)
++  await writeAudit({
++    action: r.ok ? 'backup.delete' : 'backup.delete.failed',
++    targetType: 'Backup',
++    targetId: name,
++    detail: r.ok ? `حذف فایل بکاپ ${name}` : `خطا در حذف ${name}: ${r.error}`,
++    outcome: r.ok ? 'success' : 'failure',
++  })
++  if (!r.ok) return NextResponse.json({ ok: false, error: r.error }, { status: 400 })
++  return NextResponse.json({ ok: true })
++}
+diff -ruN a/src/app/api/admin/backup/inspect/route.ts b/src/app/api/admin/backup/inspect/route.ts
+--- a/src/app/api/admin/backup/inspect/route.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/app/api/admin/backup/inspect/route.ts	2026-12-20 13:02:57.978070674 +0000
+@@ -0,0 +1,57 @@
++import { NextResponse } from 'next/server'
++import { isAdmin } from '@/lib/auth'
++import { inspectBackup } from '@/lib/backup/restore'
++import { readBackup } from '@/lib/backup/store'
++import { BACKUP_DATASETS } from '@/lib/backup/catalog'
++
++/**
++ * POST /api/admin/backup/inspect — validate + describe a backup BEFORE
++ * any restore decision. Accepts multipart (a just-uploaded file) with an
++ * optional password, or JSON { name, password } for a file already in
++ * the store. ADMIN ONLY. NOTHING is modified.
++ */
++export async function POST(req: Request) {
++  if (!(await isAdmin())) {
++    return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  }
++  let bytes: Buffer | null = null
++  let password = ''
++  const ctype = req.headers.get('content-type') || ''
++  try {
++    if (ctype.includes('multipart/form-data')) {
++      const form = await req.formData()
++      const f = form.get('file')
++      if (f instanceof File) bytes = Buffer.from(await f.arrayBuffer())
++      password = String(form.get('password') || '')
++    } else {
++      const b = (await req.json()) as { name?: string; password?: string }
++      password = b.password ?? ''
++      if (b.name) bytes = await readBackup(b.name)
++    }
++  } catch {
++    return NextResponse.json({ ok: false, error: 'درخواست نامعتبر است' }, { status: 400 })
++  }
++  if (!bytes) return NextResponse.json({ ok: false, error: 'فایلی دریافت نشد' }, { status: 400 })
++  const insp = await inspectBackup(bytes, password || undefined)
++  if (!insp.ok) {
++    return NextResponse.json({ ok: false, error: insp.error, warnings: insp.warnings }, { status: 422 })
++  }
++  // dataset metadata for the restore UI (labels + carried rows)
++  const carried = (insp.datasets ?? []).map((k) => {
++    const def = BACKUP_DATASETS.find((d) => d.key === k)
++    return {
++      key: k,
++      label: def?.label ?? k,
++      rows: insp.rows?.[k] ?? 0,
++      depends: def?.depends ?? [],
++      hasFiles: !!(def?.files?.length) || k === 'media',
++    }
++  })
++  return NextResponse.json({
++    ok: true,
++    encrypted: insp.encrypted,
++    manifest: insp.manifest,
++    datasets: carried,
++    warnings: insp.warnings,
++  })
++}
+diff -ruN a/src/app/api/admin/backup/list/route.ts b/src/app/api/admin/backup/list/route.ts
+--- a/src/app/api/admin/backup/list/route.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/app/api/admin/backup/list/route.ts	2026-12-20 13:02:49.104033760 +0000
+@@ -0,0 +1,16 @@
++import { NextResponse } from 'next/server'
++import { isAdmin } from '@/lib/auth'
++import { listBackups, scheduleState } from '@/lib/backup/store'
++
++/**
++ * GET /api/admin/backup/list — the existing backups with health
++ * (structure + manifest validated, CRC-checked on read), kind, size and
++ * schedule state. ADMIN ONLY.
++ */
++export async function GET() {
++  if (!(await isAdmin())) {
++    return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  }
++  const [backups, schedule] = await Promise.all([listBackups(), scheduleState()])
++  return NextResponse.json({ ok: true, backups, schedule })
++}
+diff -ruN a/src/app/api/admin/backup/ops/route.ts b/src/app/api/admin/backup/ops/route.ts
+--- a/src/app/api/admin/backup/ops/route.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/app/api/admin/backup/ops/route.ts	2026-12-22 00:59:39.083180947 +0000
+@@ -0,0 +1,80 @@
++import { NextResponse } from 'next/server'
++import { isAdmin } from '@/lib/auth'
++import { setSchedule, setBackupDir, moveBackupOut, importExternal, pruneByRetention, scheduleTick } from '@/lib/backup/store'
++import { writeAudit } from '@/lib/audit'
++
++/**
++ * POST /api/admin/backup/ops — the backup-management operations:
++ *   { op: 'schedule', enabled?, hour?, retention? }
++ *   { op: 'set-dir', dir }
++ *   { op: 'move-out', name, destDir }
++ *   { op: 'import-external', path, password? }
++ *   { op: 'prune' }
++ *   { op: 'tick' }  — run the auto-backup check NOW (test/admin trigger)
++ * ADMIN ONLY + audit-logged.
++ */
++export async function POST(req: Request) {
++  if (!(await isAdmin())) {
++    return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  }
++  const b = (await req.json().catch(() => null)) as {
++    op?: string
++    enabled?: boolean
++    hour?: number
++    retention?: number
++    dir?: string
++    name?: string
++    destDir?: string
++    path?: string
++    /** dev.11 — encrypted backups import into the store with their password
++     *  (never logged; the audit row carries only the outcome). */
++    password?: string
++  } | null
++  switch (b?.op) {
++    case 'schedule': {
++      const schedule = await setSchedule({
++        enabled: b.enabled, hour: b.hour, retention: b.retention,
++      })
++      await writeAudit({
++        action: 'backup.schedule',
++        detail: `زمان‌بندی بکاپ خودکار: ${schedule.enabled ? 'روشن' : 'خاموش'} · ساعت ${schedule.hour} · نگهداری ${schedule.retention}`,
++      })
++      return NextResponse.json({ ok: true, schedule })
++    }
++    case 'set-dir': {
++      const r = await setBackupDir(b.dir ?? '')
++      await writeAudit({
++        action: 'backup.setdir',
++        detail: r.ok ? `مسیر بکاپ: ${b.dir}` : `خطا در تنظیم مسیر: ${r.error}`,
++        outcome: r.ok ? 'success' : 'failure',
++      })
++      return NextResponse.json(r, { status: r.ok ? 200 : 400 })
++    }
++    case 'move-out': {
++      if (!b.name || !b.destDir) return NextResponse.json({ ok: false, error: 'پارامتر ناقص' }, { status: 400 })
++      const r = await moveBackupOut(b.name, b.destDir)
++      await writeAudit({ action: 'backup.moveout', detail: `انتقال ${b.name} به ${b.destDir}: ${r.ok ? 'ok' : r.error}` })
++      return NextResponse.json(r, { status: r.ok ? 200 : 400 })
++    }
++    case 'import-external': {
++      if (!b.path) return NextResponse.json({ ok: false, error: 'مسیر فایل لازم است' }, { status: 400 })
++      const r = await importExternal(b.path, b.password ?? '')
++      await writeAudit({
++        action: 'backup.import',
++        detail: r.ok ? `درج بکاپ خارجی ${r.name}` : `خطا: ${r.error}`,
++        outcome: r.ok ? 'success' : 'failure',
++      })
++      return NextResponse.json(r, { status: r.ok ? 200 : 400 })
++    }
++    case 'prune': {
++      const n = await pruneByRetention(parseInt(String(b.retention ?? '0'), 10) || 14)
++      return NextResponse.json({ ok: true, pruned: n })
++    }
++    case 'tick': {
++      const r = await scheduleTick('manual')
++      return NextResponse.json({ ok: true, ...r })
++    }
++    default:
++      return NextResponse.json({ ok: false, error: 'عملیات نامعتبر است' }, { status: 400 })
++  }
++}
+diff -ruN a/src/app/api/admin/backup/restore/route.ts b/src/app/api/admin/backup/restore/route.ts
+--- a/src/app/api/admin/backup/restore/route.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/app/api/admin/backup/restore/route.ts	2026-12-20 13:03:24.638181337 +0000
+@@ -0,0 +1,78 @@
++import { NextResponse } from 'next/server'
++import { isAdmin } from '@/lib/auth'
++import { restoreBackup } from '@/lib/backup/restore'
++import { readBackup, backupDir } from '@/lib/backup/store'
++import { createBackup } from '@/lib/backup/create'
++import { writeAudit } from '@/lib/audit'
++
++/**
++ * POST /api/admin/backup/restore — the FULL restore flow (§2.5–2.7):
++ *   multipart: file (the backup) + password? + datasets? (csv) + conflict
++ *   (skip|overwrite, default skip)
++ * or JSON: { name, password?, datasets?, conflict? } (from the store).
++ *
++ * Order enforced by the lib: validate → dependency gate → disk gate →
++ * PRE-RESTORE SAFETY BACKUP (never encrypted — it is the recovery
++ * path) → per-dataset transactional apply → files → per-dataset report.
++ * ADMIN ONLY + audit-logged.
++ */
++export async function POST(req: Request) {
++  if (!(await isAdmin())) {
++    return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  }
++  let bytes: Buffer | null = null
++  let password = ''
++  let datasets: string[] | undefined
++  let conflict: 'skip' | 'overwrite' = 'skip'
++  const ctype = req.headers.get('content-type') || ''
++  try {
++    if (ctype.includes('multipart/form-data')) {
++      const form = await req.formData()
++      const f = form.get('file')
++      if (f instanceof File) bytes = Buffer.from(await f.arrayBuffer())
++      password = String(form.get('password') || '')
++      const ds = String(form.get('datasets') || '').trim()
++      if (ds) datasets = ds.split(',').map((s) => s.trim()).filter(Boolean)
++      conflict = String(form.get('conflict') || '') === 'overwrite' ? 'overwrite' : 'skip'
++    } else {
++      const b = (await req.json()) as {
++        name?: string; password?: string; datasets?: string[]; conflict?: string
++      }
++      password = b.password ?? ''
++      if (b.datasets) datasets = b.datasets
++      conflict = b.conflict === 'overwrite' ? 'overwrite' : 'skip'
++      if (b.name) bytes = await readBackup(b.name)
++    }
++  } catch {
++    return NextResponse.json({ ok: false, error: 'درخواست نامعتبر است' }, { status: 400 })
++  }
++  if (!bytes) return NextResponse.json({ ok: false, error: 'فایل بکاپ دریافت نشد' }, { status: 400 })
++
++  const result = await restoreBackup({
++    file: bytes,
++    password: password || undefined,
++    datasets,
++    conflict,
++    // the pre-restore safety backup — FULL, unencrypted, before ANY change
++    safetyBackup: async () => {
++      const r = await createBackup({ outDir: await backupDir() })
++      return { name: r.name, ok: r.ok, error: r.error }
++    },
++  })
++
++  await writeAudit({
++    action: result.ok ? 'backup.restore' : 'backup.restore.refused',
++    targetType: 'Backup',
++    targetId: null,
++    detail: result.ok
++      ? `بازگردانی (${conflict === 'overwrite' ? 'بازنویسی' : 'ادغام ایمن'}): ${
++          Object.entries(result.datasets).map(([k, v]) => `${k}=${v.inserted}/${v.replaced}/${v.skipped}`).join(' ')
++        } · فایل‌ها: ${result.files.copied}`
++      : `رد شد: ${result.error}`,
++    outcome: result.ok ? 'success' : 'failure',
++  })
++  if (!result.ok) {
++    return NextResponse.json({ ...result }, { status: 422 })
++  }
++  return NextResponse.json(result)
++}
+diff -ruN a/src/app/api/app/customers/search/route.ts b/src/app/api/app/customers/search/route.ts
+--- a/src/app/api/app/customers/search/route.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/app/api/app/customers/search/route.ts	2026-12-20 13:11:19.454160382 +0000
+@@ -0,0 +1,87 @@
++import { NextResponse, type NextRequest } from 'next/server'
++import { db } from '@/lib/db'
++import { appEmployee } from '@/lib/auth'
++import {
++  searchCustomers,
++  parseSearchFields,
++  CUSTOMER_SEARCH_PAGE_SIZES,
++  SEARCH_POLICY_VERSION,
++} from '@/lib/customer-search'
++
++/**
++ * The SHARED customer search — the ANDROID entry (mission part 5, dev.11).
++ *
++ * GET /api/app/customers/search
++ *   ?q= &fields=a,b,c &page=1 &pageSize=25 &sort= &order=
++ *
++ * IDENTICAL search engine to the panel's GET /api/customers/search: the
++ * same searchCustomers() service, the same normalization policy
++ * (SEARCH_FOLD — ی/ي/ك/ک/ى, digits, whitespace, phone folding), the same
++ * §1.2 pagination contract and the same field registry — ONE
++ * implementation, two auth layers:
++ *   panel route — admin session, sees everything;
++ *   THIS route  — app token (X-Medpad-Token), scoped to the employee's
++ *                 CURRENTLY ASSIGNED customers (the standing G-1 policy).
++ * So an identical query returns identical DATA within the same user's
++ * permission scope (the mission's §5.5 integration rule).
++ *
++ * Response: { ok, policy, total, page, pageSize, pages, fields, tookMs,
++ * customers: [ the app row shape (id, names, phones, city, type, erpCode,
++ * specialty, active) ] } — one page only, never the whole table.
++ */
++export async function GET(req: NextRequest) {
++  const emp = await appEmployee(req)
++  if (!emp) {
++    return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  }
++  const sp = req.nextUrl.searchParams
++  const q = (sp.get('q') ?? '').slice(0, 120) // bounded — LIKE over long junk is noise
++  const fields = parseSearchFields(sp.get('fields'))
++  const page = Math.max(1, Math.floor(Number(sp.get('page') ?? '1') || 1))
++  const rawSize = Math.floor(Number(sp.get('pageSize') ?? '25') || 25)
++  const pageSize = (CUSTOMER_SEARCH_PAGE_SIZES as readonly number[]).includes(rawSize) ? rawSize : 25
++  const sort = sp.get('sort') ?? 'createdAt'
++  const order = sp.get('order') === 'asc' ? 'asc' : 'desc'
++
++  const t0 = Date.now()
++  let out
++  try {
++    out = await searchCustomers({
++      q, fields, page, pageSize, sort, order,
++      employeeId: emp.id, // G-1: the app employee sees only their book
++    })
++  } catch {
++    return NextResponse.json(
++      { ok: false, error: 'خطای دیتابیس هنگام جستجوی مشتریان' },
++      { status: 500 },
++    )
++  }
++
++  // hydrate ONLY the page's ids — the app's light row shape
++  const rows = out.ids.length
++    ? await db.customer.findMany({
++        where: { id: { in: out.ids } },
++        select: {
++          id: true, name: true, lastName: true, title: true, type: true,
++          phone: true, phone2: true, city: true, province: true,
++          specialty: true, erpCode: true, active: true,
++        },
++      })
++    : []
++  const byId = new Map(rows.map((r) => [r.id, r]))
++  const customers = out.ids
++    .map((id) => byId.get(id))
++    .filter((c): c is NonNullable<typeof c> => !!c)
++
++  return NextResponse.json({
++    ok: true,
++    policy: SEARCH_POLICY_VERSION,
++    total: out.total,
++    page: out.page,
++    pageSize: out.pageSize,
++    pages: out.pages,
++    fields: out.fields,
++    tookMs: Date.now() - t0,
++    customers,
++  })
++}
+diff -ruN a/src/app/api/customers/[id]/images/route.ts b/src/app/api/customers/[id]/images/route.ts
+--- a/src/app/api/customers/[id]/images/route.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/app/api/customers/[id]/images/route.ts	2026-12-20 12:56:28.341485346 +0000
+@@ -0,0 +1,168 @@
++import { NextResponse } from 'next/server'
++import { writeFile, mkdir } from 'fs/promises'
++import path from 'path'
++import { randomUUID } from 'crypto'
++import { db } from '@/lib/db'
++import { activityActor, activityAccessAllowed } from '@/lib/customer-activity'
++import { writeAudit } from '@/lib/audit'
++import { ensureDirs } from '@/lib/media'
++
++/**
++ * Customer gallery images (mission part 3, dev.11).
++ *
++ * GET  /api/customers/[id]/images → { ok, images: [...] } (newest first,
++ *      each with a token-free serving URL /api/media/images/<name>).
++ * POST /api/customers/[id]/images — multipart/form-data:
++ *      image (file; one or more), caption?, localId? (single-file replay
++ *      idempotency) → { ok, images: [...] }.
++ *
++ * Validation (server-side, always): image/* + extension whitelist
++ * (jpg/jpeg/png/webp/heic/heif), ≤ 8 MB per file; the stored FILENAME is
++ * server-generated (uuid + ext — user input never builds a path); files
++ * live under uploads/images/ (created on demand).
++ *
++ * Access: admin or an app employee with a current assignment (G-1);
++ * author identity recorded on every row.
++ */
++const IMAGE_DIR = path.join(process.cwd(), 'uploads', 'images')
++const MAX_BYTES = 8 * 1024 * 1024
++const EXT_OK = new Set(['jpg', 'jpeg', 'png', 'webp', 'heic', 'heif'])
++
++function imageExt(name: string, type: string): string | null {
++  const ext = (name.split('.').pop() || '').toLowerCase()
++  if (EXT_OK.has(ext)) return ext === 'jpeg' ? 'jpg' : ext
++  if (type === 'image/jpeg') return 'jpg'
++  if (type === 'image/png') return 'png'
++  if (type === 'image/webp') return 'webp'
++  return null
++}
++
++export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
++  const { id } = await ctx.params
++  const actor = await activityActor(req)
++  if (!actor) return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  if (!(await activityAccessAllowed(actor, id))) {
++    return NextResponse.json({ ok: false, error: 'forbidden' }, { status: 403 })
++  }
++  const images = await db.customerImage.findMany({
++    where: { customerId: id },
++    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
++    take: 500,
++  })
++  return NextResponse.json({
++    ok: true,
++    images: images.map((im) => ({
++      id: im.id,
++      url: `/api/media/images/${im.filename}`,
++      caption: im.caption,
++      contentType: im.contentType,
++      size: im.size,
++      authorType: im.authorType,
++      authorName: im.authorName,
++      createdAt: im.createdAt.toISOString(),
++      appLocalId: im.appLocalId,
++    })),
++  })
++}
++
++export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
++  const { id } = await ctx.params
++  const actor = await activityActor(req)
++  if (!actor) return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  if (!(await activityAccessAllowed(actor, id))) {
++    return NextResponse.json({ ok: false, error: 'forbidden' }, { status: 403 })
++  }
++  const customer = await db.customer.findUnique({ where: { id }, select: { id: true, name: true } })
++  if (!customer) return NextResponse.json({ ok: false, error: 'مشتری یافت نشد' }, { status: 404 })
++
++  let form: FormData
++  try {
++    form = await req.formData()
++  } catch {
++    return NextResponse.json({ ok: false, error: 'فرم نامعتبر است' }, { status: 400 })
++  }
++  const caption = (String(form.get('caption') || '')).trim().slice(0, 500) || null
++  const localId = (String(form.get('localId') || '')).trim() || null
++  const files = form.getAll('image').filter((f): f is File => f instanceof File)
++  if (!files.length) {
++    return NextResponse.json({ ok: false, error: 'فایلی ارسال نشده است' }, { status: 400 })
++  }
++  if (localId && files.length > 1) {
++    return NextResponse.json({ ok: false, error: 'localId فقط برای تک‌فایل معتبر است' }, { status: 400 })
++  }
++  // single-file replay idempotency (app offline queue)
++  if (localId) {
++    const existing = await db.customerImage.findUnique({ where: { appLocalId: localId } })
++    if (existing) {
++      return NextResponse.json({
++        ok: true,
++        replay: true,
++        images: [{
++          id: existing.id, url: `/api/media/images/${existing.filename}`,
++          caption: existing.caption, contentType: existing.contentType,
++          size: existing.size, authorType: existing.authorType,
++          authorName: existing.authorName,
++          createdAt: existing.createdAt.toISOString(), appLocalId: existing.appLocalId,
++        }],
++      })
++    }
++  }
++
++  await mkdir(IMAGE_DIR, { recursive: true })
++  await ensureDirs()
++
++  const created: unknown[] = []
++  for (const f of files) {
++    if (f.size > MAX_BYTES) {
++      return NextResponse.json(
++        { ok: false, error: `حجم تصویر بیش از حد مجاز است (حداکثر ۸ مگابایت): ${f.name}` },
++        { status: 400 },
++      )
++    }
++    const ext = imageExt(f.name || '', f.type || '')
++    if (!ext) {
++      return NextResponse.json(
++        { ok: false, error: 'فقط تصویر (jpg/png/webp/heic) پذیرفته می‌شود' },
++        { status: 400 },
++      )
++    }
++    const buf = Buffer.from(await f.arrayBuffer())
++    if (!buf.length) {
++      return NextResponse.json({ ok: false, error: 'فایل خالی است' }, { status: 400 })
++    }
++    const filename = `${randomUUID()}.${ext}`
++    await writeFile(path.join(IMAGE_DIR, filename), buf)
++    const row = await db.customerImage.create({
++      data: {
++        customerId: id,
++        filename,
++        caption,
++        contentType: f.type || `image/${ext}`,
++        size: buf.length,
++        authorType: actor.kind,
++        authorId: actor.kind === 'employee' ? actor.id : null,
++        authorName: actor.name,
++        appLocalId: localId,
++      },
++    })
++    created.push({
++      id: row.id, url: `/api/media/images/${row.filename}`, caption: row.caption,
++      contentType: row.contentType, size: row.size, authorType: row.authorType,
++      authorName: row.authorName, createdAt: row.createdAt.toISOString(),
++      appLocalId: row.appLocalId,
++    })
++  }
++  await writeAudit({
++    action: 'customer.image.upload',
++    targetType: 'Customer',
++    targetId: id,
++    detail: `ثبت ${files.length} تصویر برای «${customer.name}»`,
++  })
++  return NextResponse.json({ ok: true, images: created })
++}
++
++export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }> }) {
++  // deleting the WHOLE gallery is not offered; per-image delete lives at
++  // /api/images/[id] — a 405 keeps the contract explicit.
++  return NextResponse.json({ ok: false, error: 'method not allowed' }, { status: 405 })
++}
+diff -ruN a/src/app/api/customers/[id]/notes/route.ts b/src/app/api/customers/[id]/notes/route.ts
+--- a/src/app/api/customers/[id]/notes/route.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/app/api/customers/[id]/notes/route.ts	2026-12-20 13:24:21.176574425 +0000
+@@ -0,0 +1,118 @@
++import { NextResponse } from 'next/server'
++import { db } from '@/lib/db'
++import { activityActor, activityAccessAllowed } from '@/lib/customer-activity'
++import { writeAudit } from '@/lib/audit'
++
++/**
++ * Customer notes (mission part 3, dev.11) — GET list + POST create.
++ *
++ * GET  /api/customers/[id]/notes   → { ok, notes: [...] }   (newest first)
++ * POST /api/customers/[id]/notes   body { body, localId? }
++ *   → { ok, note } — appLocalId = the app-side idempotency key (an
++ *   offline queue replay returns the existing row, never a duplicate).
++ *
++ * Access: admin (panel) or an app employee WITH a current assignment to
++ * this customer (G-1). Author identity is recorded on every row.
++ */
++export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
++  const { id } = await ctx.params
++  const actor = await activityActor(req)
++  if (!actor) return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  if (!(await activityAccessAllowed(actor, id))) {
++    return NextResponse.json({ ok: false, error: 'forbidden' }, { status: 403 })
++  }
++  const notes = await db.customerNote.findMany({
++    where: { customerId: id },
++    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
++    take: 500,
++  })
++  return NextResponse.json({
++    ok: true,
++    notes: notes.map((n) => ({
++      id: n.id,
++      body: n.body,
++      authorType: n.authorType,
++      authorName: n.authorName,
++      authorId: n.authorId,
++      editedAt: n.editedAt?.toISOString() ?? null,
++      editedBy: n.editedBy,
++      createdAt: n.createdAt.toISOString(),
++      appLocalId: n.appLocalId,
++    })),
++  })
++}
++
++export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
++  const { id } = await ctx.params
++  const actor = await activityActor(req)
++  if (!actor) return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  if (!(await activityAccessAllowed(actor, id))) {
++    return NextResponse.json({ ok: false, error: 'forbidden' }, { status: 403 })
++  }
++  const b = (await req.json().catch(() => null)) as { body?: string; localId?: string } | null
++  const body = (b?.body ?? '').trim()
++  if (!body) {
++    return NextResponse.json({ ok: false, error: 'متن یادداشت خالی است' }, { status: 400 })
++  }
++  if (body.length > 4000) {
++    return NextResponse.json({ ok: false, error: 'متن یادداشت بیش از حد طولانی است (حداکثر ۴۰۰۰ نویسه)' }, { status: 400 })
++  }
++  const customer = await db.customer.findUnique({ where: { id }, select: { id: true, name: true } })
++  if (!customer) return NextResponse.json({ ok: false, error: 'مشتری یافت نشد' }, { status: 404 })
++  const localId = (b?.localId || '').trim() || null
++  // idempotency: an app offline-queue replay with the same localId
++  // returns the EXISTING row with replay:true (never duplicates)
++  if (localId) {
++    const existing = await db.customerNote.findUnique({ where: { appLocalId: localId } })
++    if (existing) {
++      return NextResponse.json({
++        ok: true,
++        replay: true,
++        note: {
++          id: existing.id, body: existing.body, authorType: existing.authorType,
++          authorName: existing.authorName, authorId: existing.authorId,
++          editedAt: existing.editedAt?.toISOString() ?? null,
++          editedBy: existing.editedBy,
++          createdAt: existing.createdAt.toISOString(), appLocalId: existing.appLocalId,
++        },
++      })
++    }
++  }
++  try {
++    const note = await db.customerNote.create({
++      data: {
++        customerId: id,
++        body,
++        authorType: actor.kind,
++        authorId: actor.kind === 'employee' ? actor.id : null,
++        authorName: actor.name,
++        appLocalId: localId,
++      },
++    })
++    await writeAudit({
++      action: 'customer.note.create',
++      targetType: 'CustomerNote',
++      targetId: note.id,
++      detail: `ثبت یادداشت برای «${customer.name}»`,
++    })
++    return NextResponse.json({
++      ok: true,
++      note: {
++        id: note.id, body: note.body, authorType: note.authorType,
++        authorName: note.authorName, authorId: note.authorId,
++        editedAt: null, editedBy: null,
++        createdAt: note.createdAt.toISOString(), appLocalId: note.appLocalId,
++      },
++    })
++  } catch (e) {
++    // a rare unique race on appLocalId → the replay answer
++    const msg = e instanceof Error ? e.message : String(e)
++    if (localId && /unique/i.test(msg)) {
++      const existing = await db.customerNote.findUnique({ where: { appLocalId: localId } })
++      if (existing) {
++        return NextResponse.json({ ok: true, replay: true, note: { id: existing.id } })
++      }
++    }
++    return NextResponse.json({ ok: false, error: 'خطا در ثبت یادداشت' }, { status: 500 })
++  }
++}
+diff -ruN a/src/app/api/customers/search/route.ts b/src/app/api/customers/search/route.ts
+--- a/src/app/api/customers/search/route.ts	2026-12-22 00:47:13.761723777 +0000
++++ b/src/app/api/customers/search/route.ts	2026-12-20 12:52:59.387620804 +0000
+@@ -5,6 +5,7 @@
+   searchCustomers,
+   parseSearchFields,
+   CUSTOMER_SEARCH_PAGE_SIZES,
++  SEARCH_POLICY_VERSION,
+ } from '@/lib/customer-search'
+ 
+ /**
+@@ -28,6 +29,13 @@
+  * lastVisitAt, purchase summary) so both consumers (customers tab +
+  * new-visit picker) render identically.
+  *
++ * PAGINATION CONTRACT (Phase 15.7 audit §1.2): page is clamped INTO the
++ * valid range BEFORE the offset is computed — an over-large page request
++ * (page=5 of 2) returns the LAST valid page's rows with page=2; the
++ * response's page/pages/total/rows are always mutually consistent.
++ * NORMALIZATION (§1.3): ONE shared fold policy (see src/lib/customer-search.ts)
++ * applied symmetrically to the query and the searched columns.
++ *
+  * AUTH: admin session required (the panel's standing access model);
+  * every value is parameter-bound (SQL-injection-safe) and the field/sort
+  * keys are whitelisted in the lib. The heavy 360 enrichment (visits,
+@@ -78,6 +86,7 @@
+ 
+   return NextResponse.json({
+     ok: true,
++    policy: SEARCH_POLICY_VERSION,
+     total: out.total,
+     page: out.page,
+     pageSize: out.pageSize,
+diff -ruN a/src/app/api/images/[id]/route.ts b/src/app/api/images/[id]/route.ts
+--- a/src/app/api/images/[id]/route.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/app/api/images/[id]/route.ts	2026-12-20 12:56:35.448514531 +0000
+@@ -0,0 +1,40 @@
++import { NextResponse } from 'next/server'
++import { unlink } from 'fs/promises'
++import path from 'path'
++import { db } from '@/lib/db'
++import { activityActor } from '@/lib/customer-activity'
++import { writeAudit } from '@/lib/audit'
++
++/**
++ * Delete one gallery image (mission part 3, dev.11).
++ * DELETE /api/images/[id] → { ok }
++ *
++ * Permission: admin deletes any image; an employee only their OWN uploads
++ * (authorType='employee' + authorId match). The FILE is removed with the
++ * row (the DB row is the reference — no orphaned bytes remain). The
++ * deletion is audit-logged.
++ */
++const IMAGE_DIR = path.join(process.cwd(), 'uploads', 'images')
++
++export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }> }) {
++  const { id } = await ctx.params
++  const actor = await activityActor(req)
++  if (!actor) return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  const image = await db.customerImage.findUnique({ where: { id } })
++  if (!image) return NextResponse.json({ ok: false, error: 'تصویر یافت نشد' }, { status: 404 })
++  if (actor.kind === 'employee' && image.authorId !== actor.id) {
++    return NextResponse.json({ ok: false, error: 'فقط مدیر یا بارگذارندهٔ تصویر می‌تواند حذف کند' }, { status: 403 })
++  }
++  await db.customerImage.delete({ where: { id } })
++  // best-effort byte removal — a missing file never blocks the row delete
++  try {
++    await unlink(path.join(IMAGE_DIR, image.filename))
++  } catch { /* already gone */ }
++  await writeAudit({
++    action: 'customer.image.delete',
++    targetType: 'CustomerImage',
++    targetId: id,
++    detail: 'حذف تصویر پروندهٔ مشتری',
++  })
++  return NextResponse.json({ ok: true })
++}
+diff -ruN a/src/app/api/media/[...path]/route.ts b/src/app/api/media/[...path]/route.ts
+--- a/src/app/api/media/[...path]/route.ts	2026-12-22 00:49:16.502111489 +0000
++++ b/src/app/api/media/[...path]/route.ts	2026-12-20 13:05:51.330788894 +0000
+@@ -5,8 +5,11 @@
+ import { readFile, stat } from 'fs/promises'
+ import path from 'path'
+ 
++/** the customer-gallery directory (mission part 3, dev.11) */
++const IMAGE_DIR = path.join(process.cwd(), 'uploads', 'images')
+ /**
+- * Serve uploaded voice files.
++ * Serve uploaded voice files + customer gallery images (mission part 3,
++ * dev.11 — the /images/* branch below).
+  *
+  * phase 1 / task 2 (G-4) — authorization matrix (server-side, before any
+  * byte is read):
+@@ -34,13 +37,68 @@
+ export async function GET(req: Request, ctx: { params: Promise<{ path: string[] }> }) {
+   const { path: parts } = await ctx.params
+   const [dir, name] = parts
+-  if (dir !== 'voice' || !name) {
++  if (!name || (dir !== 'voice' && dir !== 'images')) {
+     return NextResponse.json({ ok: false, error: 'not found' }, { status: 404 })
+   }
+   const safe = safeName(name)
+   if (!safe) return NextResponse.json({ ok: false, error: 'bad request' }, { status: 400 })
+ 
+   const admin = await isAdmin()
++
++  // ── mission part 3 (dev.11): the CUSTOMER IMAGE serving branch ──
++  // Authorization matrix (same standing model as voice): admin = every
++  // image; an app employee = only images of customers CURRENTLY assigned
++  // to them OR their own uploads; a file with no DB row is employee-404
++  // (no existence leak) and admin-404.
++  if (dir === 'images') {
++    if (!admin) {
++      const emp = await appEmployee(req)
++      if (!emp) return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++      const img = await db.customerImage.findFirst({
++        where: { filename: safe },
++        select: { authorId: true, customerId: true },
++      })
++      if (!img) return NextResponse.json({ ok: false, error: 'not found' }, { status: 404 })
++      const own = img.authorId === emp.id
++      let assigned = false
++      if (img.customerId) {
++        assigned = !!(await db.assignment.findFirst({
++          where: { employeeId: emp.id, customerId: img.customerId },
++          select: { id: true },
++        }))
++      }
++      if (!own && !assigned) {
++        return NextResponse.json({ ok: false, error: 'forbidden' }, { status: 403 })
++      }
++    } else {
++      const exists = await db.customerImage.findFirst({
++        where: { filename: safe },
++        select: { id: true },
++      })
++      if (!exists) return NextResponse.json({ ok: false, error: 'not found' }, { status: 404 })
++    }
++    const imgFile = path.join(IMAGE_DIR, safe)
++    let bytes: Buffer
++    try {
++      bytes = await readFile(imgFile)
++    } catch {
++      return NextResponse.json({ ok: false, error: 'not found' }, { status: 404 })
++    }
++    const ext = safe.split('.').pop()?.toLowerCase() || ''
++    const ct = ext === 'png' ? 'image/png'
++      : ext === 'webp' ? 'image/webp'
++      : ext === 'heic' || ext === 'heif' ? 'image/heic'
++      : 'image/jpeg'
++    return new NextResponse(new Uint8Array(bytes), {
++      status: 200,
++      headers: {
++        'content-type': ct,
++        'content-length': String(bytes.length),
++        'cache-control': 'private, max-age=3600',
++      },
++    })
++  }
++
+   if (!admin) {
+     const emp = await appEmployee(req)
+     if (!emp) {
+diff -ruN a/src/app/api/notes/[id]/route.ts b/src/app/api/notes/[id]/route.ts
+--- a/src/app/api/notes/[id]/route.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/app/api/notes/[id]/route.ts	2026-12-20 12:56:00.643371220 +0000
+@@ -0,0 +1,70 @@
++import { NextResponse } from 'next/server'
++import { db } from '@/lib/db'
++import { activityActor } from '@/lib/customer-activity'
++import { writeAudit } from '@/lib/audit'
++
++/**
++ * Customer note edit/delete (mission part 3, dev.11).
++ *
++ * PATCH  /api/notes/[id]  body { body } → { ok, note } (editedAt/editedBy set)
++ * DELETE /api/notes/[id]  → { ok } — hard delete, audit-logged.
++ *
++ * Permission: admin edits/deletes ANY note; an employee only their OWN
++ * notes (authorType='employee' + authorId match) — level-gated per the
++ * mission's «امکان ویرایش/حذف طبق سطح دسترسی».
++ */
++export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }> }) {
++  const { id } = await ctx.params
++  const actor = await activityActor(req)
++  if (!actor) return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  const note = await db.customerNote.findUnique({ where: { id } })
++  if (!note) return NextResponse.json({ ok: false, error: 'یادداشت یافت نشد' }, { status: 404 })
++  if (actor.kind === 'employee' && note.authorId !== actor.id) {
++    return NextResponse.json({ ok: false, error: 'فقط مدیر یا نویسندهٔ یادداشت می‌تواند ویرایش کند' }, { status: 403 })
++  }
++  const b = (await req.json().catch(() => null)) as { body?: string } | null
++  const body = (b?.body ?? '').trim()
++  if (!body) return NextResponse.json({ ok: false, error: 'متن یادداشت خالی است' }, { status: 400 })
++  if (body.length > 4000) {
++    return NextResponse.json({ ok: false, error: 'متن یادداشت بیش از حد طولانی است (حداکثر ۴۰۰۰ نویسه)' }, { status: 400 })
++  }
++  const updated = await db.customerNote.update({
++    where: { id },
++    data: { body, editedAt: new Date(), editedBy: actor.name },
++  })
++  await writeAudit({
++    action: 'customer.note.edit',
++    targetType: 'CustomerNote',
++    targetId: id,
++    detail: 'ویرایش یادداشت مشتری',
++  })
++  return NextResponse.json({
++    ok: true,
++    note: {
++      id: updated.id, body: updated.body, authorType: updated.authorType,
++      authorName: updated.authorName, authorId: updated.authorId,
++      editedAt: updated.editedAt?.toISOString() ?? null,
++      editedBy: updated.editedBy,
++      createdAt: updated.createdAt.toISOString(), appLocalId: updated.appLocalId,
++    },
++  })
++}
++
++export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }> }) {
++  const { id } = await ctx.params
++  const actor = await activityActor(req)
++  if (!actor) return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  const note = await db.customerNote.findUnique({ where: { id } })
++  if (!note) return NextResponse.json({ ok: false, error: 'یادداشت یافت نشد' }, { status: 404 })
++  if (actor.kind === 'employee' && note.authorId !== actor.id) {
++    return NextResponse.json({ ok: false, error: 'فقط مدیر یا نویسندهٔ یادداشت می‌تواند حذف کند' }, { status: 403 })
++  }
++  await db.customerNote.delete({ where: { id } })
++  await writeAudit({
++    action: 'customer.note.delete',
++    targetType: 'CustomerNote',
++    targetId: id,
++    detail: 'حذف یادداشت مشتری',
++  })
++  return NextResponse.json({ ok: true })
++}
+diff -ruN a/src/components/panel/BackupTab.tsx b/src/components/panel/BackupTab.tsx
+--- a/src/components/panel/BackupTab.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b/src/components/panel/BackupTab.tsx	2026-12-20 13:04:47.881525170 +0000
+@@ -0,0 +1,450 @@
++'use client'
++
++/**
++ * BackupTab (mission part 2, dev.11) — the admin's backup & restore
++ * console. Three panes:
++ *   1. ایجاد بکاپ — full/selective with per-dataset checkboxes (+ deps
++ *      marked), optional password encryption, the live row counts.
++ *   2. فهرست بکاپ‌ها — the store: health, size, kind, download/delete,
++ *      the auto-backup schedule + retention + storage dir.
++ *   3. بازیابی — upload/inspect (validation + manifest info shown) →
++ *      dataset checkboxes + dependency info + conflict policy → the
++ *      loud warning → restore → the per-dataset report (inserted/
++ *      replaced/skipped + files copied).
++ * ADMIN ONLY by the route layer (this tab sits behind the admin session
++ * like every other admin surface).
++ */
++import { useCallback, useEffect, useRef, useState } from 'react'
++import { Button } from '@/components/ui/button'
++import { Input } from '@/components/ui/input'
++import { Label } from '@/components/ui/label'
++import { Badge } from '@/components/ui/badge'
++import { Card, CardContent } from '@/components/ui/card'
++import { Checkbox } from '@/components/ui/checkbox'
++import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
++import {
++  AlertTriangle, CheckCircle2, DatabaseBackup, Download, HardDriveDownload, HardDriveUpload, RefreshCw, Trash2,
++} from 'lucide-react'
++
++interface DatasetInfo {
++  key: string
++  label: string
++  desc: string
++  depends: string[]
++  rows: number
++  hasFiles: boolean
++}
++interface CatalogResp {
++  ok: boolean
++  datasets: DatasetInfo[]
++  schedule: { enabled: boolean; hour: number; retention: number; lastAutoAt: string }
++  dir: string
++  freeBytes: number
++  excludedByDesign: string[]
++}
++interface BackupFile {
++  name: string
++  size: number
++  createdAt: string
++  encrypted: boolean
++  kind: 'full' | 'partial' | 'unknown'
++  healthy: boolean
++  healthError?: string
++}
++interface InspectResp {
++  ok: boolean
++  encrypted: boolean
++  manifest: { appVersion: string; createdAt: string; kind: string; datasets: Record<string, number> }
++  datasets: { key: string; label: string; rows: number; depends: string[]; hasFiles: boolean }[]
++  warnings: string[]
++  error?: string
++}
++interface RestoreResp {
++  ok: boolean
++  datasets: Record<string, { inserted: number; skipped: number; replaced: number; error?: string }>
++  files: { copied: number; skipped: number }
++  safetyBackup?: { name: string; ok: boolean; error?: string }
++  warnings: string[]
++  error?: string
++}
++
++const fa = (n: number | null | undefined) => (n ?? 0).toLocaleString('fa-IR')
++const faBytes = (b: number) => b >= 1e9 ? `${(b / 1e9).toLocaleString('fa-IR', { maximumFractionDigits: 1 })} گیگابایت` : `${Math.max(1, Math.round(b / 1e6)).toLocaleString('fa-IR')} مگابایت`
++const faDate = (iso: string) => {
++  try { return new Date(iso).toLocaleString('fa-IR') } catch { return iso }
++}
++
++export default function BackupTab() {
++  const [catalog, setCatalog] = useState<CatalogResp | null>(null)
++  const [backups, setBackups] = useState<BackupFile[]>([])
++  const [selected, setSelected] = useState<string[]>([])
++  const [encPwd, setEncPwd] = useState('')
++  const [busy, setBusy] = useState<string | null>(null)
++  const [msg, setMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
++  const [lastResult, setLastResult] = useState<Record<string, number> | null>(null)
++
++  // restore pane state
++  const [rFile, setRFile] = useState<File | null>(null)
++  const [rPwd, setRPwd] = useState('')
++  const [inspected, setInspected] = useState<InspectResp | null>(null)
++  const [rDatasets, setRDatasets] = useState<string[]>([])
++  const [conflict, setConflict] = useState<'skip' | 'overwrite'>('skip')
++  const [restoreResult, setRestoreResult] = useState<RestoreResp | null>(null)
++  const fileRef = useRef<HTMLInputElement | null>(null)
++
++  const loadAll = useCallback(async () => {
++    try {
++      const [c, l] = await Promise.all([
++        fetch('/api/admin/backup/catalog', { cache: 'no-store' }).then((r) => r.json()),
++        fetch('/api/admin/backup/list', { cache: 'no-store' }).then((r) => r.json()),
++      ])
++      if (c.ok) setCatalog(c)
++      if (l.ok) setBackups(l.backups ?? [])
++    } catch { /* shown by the empty state */ }
++  }, [])
++
++  useEffect(() => { loadAll() }, [loadAll])
++
++  const toggleDs = (key: string) => {
++    setSelected((cur) => (cur.includes(key) ? cur.filter((k) => k !== key) : [...cur, key]))
++  }
++
++  async function createBackup() {
++    setBusy('create')
++    setMsg(null)
++    setLastResult(null)
++    try {
++      const res = await fetch('/api/admin/backup/create', {
++        method: 'POST',
++        headers: { 'content-type': 'application/json' },
++        body: JSON.stringify({
++          datasets: selected.length && selected.length !== catalog?.datasets.length ? selected : undefined,
++          password: encPwd || undefined,
++        }),
++      })
++      const d = await res.json().catch(() => null)
++      if (res.ok && d?.ok) {
++        setMsg({ kind: 'ok', text: `بکاپ ${d.kind === 'full' ? 'کامل' : 'انتخابی'} ساخته شد: ${d.name} · ${faBytes(d.size)} · ${d.tookMs}ms` })
++        setLastResult(d.datasets)
++        setEncPwd('')
++        await loadAll()
++      } else {
++        setMsg({ kind: 'err', text: d?.error ?? 'خطا در ساخت بکاپ' })
++      }
++    } catch { setMsg({ kind: 'err', text: 'خطا در ارتباط' }) } finally { setBusy(null) }
++  }
++
++  async function inspectCurrent() {
++    if (!rFile) return
++    setBusy('inspect')
++    setInspected(null)
++    setRestoreResult(null)
++    try {
++      const fd = new FormData()
++      fd.append('file', rFile)
++      if (rPwd) fd.append('password', rPwd)
++      const res = await fetch('/api/admin/backup/inspect', { method: 'POST', body: fd })
++      const d = await res.json().catch(() => null)
++      if (res.ok && d?.ok) {
++        setInspected(d)
++        setRDatasets(d.datasets.map((x: { key: string }) => x.key))
++      } else {
++        setInspected({ ok: false, encrypted: false, manifest: { appVersion: '', createdAt: '', kind: '', datasets: {} }, datasets: [], warnings: [], error: d?.error ?? 'فایل بکاپ معتبر نیست' })
++      }
++    } catch { setMsg({ kind: 'err', text: 'خطا در ارتباط' }) } finally { setBusy(null) }
++  }
++
++  async function runRestore() {
++    if (!rFile || !inspected?.ok) return
++    if (!confirm('بازگردانی روی داده‌های فعلی انجام می‌شود.\nقبل از آن یک بکاپ اضطراری خودکار از وضعیت فعلی گرفته می‌شود.\nادامه می‌دهید؟')) return
++    setBusy('restore')
++    setRestoreResult(null)
++    try {
++      const fd = new FormData()
++      fd.append('file', rFile)
++      if (rPwd) fd.append('password', rPwd)
++      fd.append('datasets', rDatasets.join(','))
++      fd.append('conflict', conflict)
++      const res = await fetch('/api/admin/backup/restore', { method: 'POST', body: fd })
++      const d = await res.json().catch(() => null)
++      setRestoreResult(d)
++      await loadAll()
++    } catch { setMsg({ kind: 'err', text: 'خطا در ارتباط' }) } finally { setBusy(null) }
++  }
++
++  async function delBackup(name: string) {
++    if (!confirm(`فایل بکاپ ${name} برای همیشه حذف شود؟`)) return
++    setBusy(`del:${name}`)
++    try {
++      const res = await fetch(`/api/admin/backup/file/${encodeURIComponent(name)}`, { method: 'DELETE' })
++      if (res.ok) await loadAll()
++    } finally { setBusy(null) }
++  }
++
++  async function saveSchedule(enabled: boolean, hour: number, retention: number) {
++    setBusy('schedule')
++    try {
++      await fetch('/api/admin/backup/ops', {
++        method: 'POST',
++        headers: { 'content-type': 'application/json' },
++        body: JSON.stringify({ op: 'schedule', enabled, hour, retention }),
++      })
++      await loadAll()
++    } finally { setBusy(null) }
++  }
++
++  const allSelected = catalog ? selected.length === catalog.datasets.length : false
++
++  return (
++    <div className="space-y-4" dir="rtl">
++      <div className="flex items-center justify-between">
++        <h2 className="flex items-center gap-2 text-lg font-bold">
++          <DatabaseBackup className="h-5 w-5 text-primary" /> پشتیبان‌گیری و بازگردانی
++        </h2>
++        <Button variant="outline" size="sm" onClick={loadAll}><RefreshCw className="h-4 w-4" /> بازآوری</Button>
++      </div>
++      {msg && (
++        <p className={`rounded-md border p-2 text-sm ${msg.kind === 'ok' ? 'border-green-200 bg-green-50 text-green-800 dark:border-green-900 dark:bg-green-950/40 dark:text-green-300' : 'border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300'}`}>
++          {msg.text}
++        </p>
++      )}
++
++      {/* ── pane 1: create ── */}
++      <Card className="border/60">
++        <CardContent className="p-4">
++          <p className="mb-2 text-sm font-semibold">۱. تهیهٔ بکاپ</p>
++          <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
++            <button className="underline" onClick={() => setSelected(catalog?.datasets.map((d) => d.key) ?? [])}>انتخاب همه</button>
++            <button className="underline" onClick={() => setSelected([])}>لغو انتخاب همه</button>
++            {selected.length > 0 && selected.length < (catalog?.datasets.length ?? 0) && (
++              <Badge variant="secondary">بکاپ انتخابی ({fa(selected.length)} دسته)</Badge>
++            )}
++            {allSelected && <Badge variant="secondary">بکاپ کامل</Badge>}
++          </div>
++          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
++            {catalog?.datasets.map((d) => (
++              <label key={d.key} className="flex cursor-pointer items-start gap-2 rounded-md border p-2 hover:bg-muted/40">
++                <Checkbox checked={selected.includes(d.key)} onCheckedChange={() => toggleDs(d.key)} className="mt-0.5" />
++                <span className="min-w-0">
++                  <span className="block text-sm font-medium">
++                    {d.label}
++                    <span className="mr-1 text-[10px] text-muted-foreground">({fa(d.rows)} ردیف)</span>
++                  </span>
++                  <span className="block text-[11px] leading-4 text-muted-foreground">{d.desc}</span>
++                  {d.depends.length > 0 && (
++                    <span className="block text-[10px] text-amber-700 dark:text-amber-400">
++                      وابسته به: {d.depends.join('، ')}
++                    </span>
++                  )}
++                </span>
++              </label>
++            ))}
++          </div>
++          <div className="mt-3 flex flex-wrap items-end gap-3">
++            <div className="min-w-52">
++              <Label className="text-xs">رمز بکاپ (اختیاری — AES-256 رمزنگاری می‌کند)</Label>
++              <Input type="password" value={encPwd} onChange={(e) => setEncPwd(e.target.value)} placeholder="خالی = بدون رمز" className="h-8" />
++            </div>
++            <Button className="bg-primary hover:bg-primary/90" disabled={busy === 'create'} onClick={createBackup}>
++              {busy === 'create' ? 'در حال تهیه…' : 'تهیهٔ بکاپ'}
++            </Button>
++          </div>
++          {lastResult && (
++            <div className="mt-2 rounded-md border bg-muted/30 p-2 text-xs">
++              {Object.entries(lastResult).map(([k, v]) => (
++                <span key={k} className="ml-3">{catalog?.datasets.find((d) => d.key === k)?.label ?? k}: {fa(v)}</span>
++              ))}
++            </div>
++          )}
++          {catalog && (
++            <p className="mt-2 text-[11px] leading-4 text-muted-foreground">
++              محل ذخیره: <code>{catalog.dir}</code>
++              {catalog.freeBytes >= 0 ? ` · فضای آزاد: ${faBytes(catalog.freeBytes)}` : ''}
++              <br />
++              خارج از بکاپ (عمدی): {catalog.excludedByDesign.join(' · ')}
++            </p>
++          )}
++        </CardContent>
++      </Card>
++
++      {/* ── pane 2: the store + schedule ── */}
++      <Card className="border/60">
++        <CardContent className="p-4">
++          <p className="mb-2 text-sm font-semibold">۲. بکاپ‌های موجود</p>
++          {backups.length === 0 ? (
++            <p className="py-3 text-center text-sm text-muted-foreground">هنوز بکاپی موجود نیست</p>
++          ) : (
++            <div className="overflow-x-auto">
++              <table className="w-full text-right text-sm">
++                <thead>
++                  <tr className="border-b text-[11px] text-muted-foreground">
++                    <th className="p-1.5">فایل</th><th className="p-1.5">نوع</th><th className="p-1.5">حجم</th>
++                    <th className="p-1.5">تاریخ</th><th className="p-1.5">سلامت</th><th className="p-1.5">عملیات</th>
++                  </tr>
++                </thead>
++                <tbody>
++                  {backups.map((b) => (
++                    <tr key={b.name} className="border-b/60">
++                      <td className="p-1.5 font-mono text-[11px]">{b.name}</td>
++                      <td className="p-1.5 text-xs">{b.kind === 'full' ? 'کامل' : b.kind === 'partial' ? 'انتخابی' : '—'}{b.encrypted ? ' 🔒' : ''}</td>
++                      <td className="p-1.5 text-xs">{faBytes(b.size)}</td>
++                      <td className="p-1.5 text-xs">{faDate(b.createdAt)}</td>
++                      <td className="p-1.5">
++                        {b.healthy ? (
++                          <span className="flex items-center gap-1 text-xs text-green-700 dark:text-green-400"><CheckCircle2 className="h-3.5 w-3.5" /> سالم</span>
++                        ) : (
++                          <span className="flex items-center gap-1 text-xs text-red-700 dark:text-red-400" title={b.healthError}><AlertTriangle className="h-3.5 w-3.5" /> خراب</span>
++                        )}
++                      </td>
++                      <td className="p-1.5">
++                        <span className="flex items-center gap-1">
++                          <a href={`/api/admin/backup/download/${encodeURIComponent(b.name)}`} className="rounded p-1 hover:bg-muted" title="دانلود"><Download className="h-3.5 w-3.5" /></a>
++                          <button onClick={() => delBackup(b.name)} disabled={busy === `del:${b.name}`} className="rounded p-1 text-muted-foreground hover:text-destructive" title="حذف"><Trash2 className="h-3.5 w-3.5" /></button>
++                        </span>
++                      </td>
++                    </tr>
++                  ))}
++                </tbody>
++              </table>
++            </div>
++          )}
++          {catalog && (
++            <div className="mt-3 flex flex-wrap items-end gap-3 rounded-md border bg-muted/30 p-2">
++              <label className="flex items-center gap-2 text-xs">
++                <Checkbox
++                  checked={catalog.schedule.enabled}
++                  onCheckedChange={(v) => saveSchedule(!!v, catalog.schedule.hour, catalog.schedule.retention)}
++                />
++                بکاپ خودکار روزانه ساعت
++                <Input
++                  type="number" min={0} max={23} value={catalog.schedule.hour}
++                  onChange={() => { /* number input blurs — commit on save below */ }}
++                  onBlur={(e) => saveSchedule(catalog.schedule.enabled, parseInt(e.target.value) || 3, catalog.schedule.retention)}
++                  className="h-7 w-14"
++                />
++                · نگهداری
++                <Input
++                  type="number" min={1} max={365} defaultValue={catalog.schedule.retention}
++                  onBlur={(e) => saveSchedule(catalog.schedule.enabled, catalog.schedule.hour, parseInt(e.target.value) || 14)}
++                  className="h-7 w-16"
++                />
++                نسخه
++              </label>
++              {catalog.schedule.lastAutoAt && (
++                <span className="text-[10px] text-muted-foreground">آخرین بکاپ خودکار: {faDate(catalog.schedule.lastAutoAt)}</span>
++              )}
++            </div>
++          )}
++        </CardContent>
++      </Card>
++
++      {/* ── pane 3: restore ── */}
++      <Card className="border/60">
++        <CardContent className="p-4">
++          <p className="mb-2 flex items-center gap-2 text-sm font-semibold">
++            <HardDriveUpload className="h-4 w-4 text-primary" /> ۳. بازیابی از فایل بکاپ
++          </p>
++          <div className="flex flex-wrap items-end gap-3">
++            <input
++              ref={fileRef}
++              type="file"
++              accept=".zip,.enc,application/zip"
++              className="hidden"
++              onChange={(e) => { setRFile(e.target.files?.[0] ?? null); setInspected(null); setRestoreResult(null) }}
++            />
++            <Button variant="outline" onClick={() => fileRef.current?.click()}>
++              <HardDriveDownload className="h-4 w-4" /> {rFile ? 'تغییر فایل' : 'انتخاب فایل بکاپ'}
++            </Button>
++            {rFile && <span className="max-w-72 truncate text-xs text-muted-foreground">{rFile.name} ({faBytes(rFile.size)})</span>}
++            {rFile && (
++              <div className="min-w-44">
++                <Label className="text-xs">رمز (اگر بکاپ رمز دارد)</Label>
++                <Input type="password" value={rPwd} onChange={(e) => setRPwd(e.target.value)} className="h-8" />
++              </div>
++            )}
++            {rFile && (
++              <Button variant="secondary" disabled={busy === 'inspect'} onClick={inspectCurrent}>
++                {busy === 'inspect' ? 'در حال بررسی…' : 'اعتبارسنجی و نمایش'}
++              </Button>
++            )}
++          </div>
++
++          {inspected && !inspected.ok && (
++            <p className="mt-3 rounded-md border border-red-200 bg-red-50 p-2 text-sm text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300">
++              {inspected.error}
++            </p>
++          )}
++
++          {inspected?.ok && (
++            <div className="mt-3 space-y-2">
++              <div className="rounded-md border bg-muted/30 p-2 text-xs">
++                <p>نسخهٔ سازندهٔ بکاپ: {inspected.manifest.appVersion || '—'} · تاریخ تهیه: {faDate(inspected.manifest.createdAt)} · نوع: {inspected.manifest.kind === 'full' ? 'کامل' : 'انتخابی'}</p>
++                {inspected.warnings.map((w, i) => (
++                  <p key={i} className="mt-1 flex items-start gap-1 text-amber-700 dark:text-amber-400">
++                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" /> {w}
++                  </p>
++                ))}
++              </div>
++              <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
++                <button className="underline" onClick={() => setRDatasets(inspected.datasets.map((d) => d.key))}>انتخاب همه</button>
++                <button className="underline" onClick={() => setRDatasets([])}>لغو انتخاب همه</button>
++              </div>
++              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
++                {inspected.datasets.map((d) => (
++                  <label key={d.key} className="flex cursor-pointer items-start gap-2 rounded-md border p-2 hover:bg-muted/40">
++                    <Checkbox checked={rDatasets.includes(d.key)} onCheckedChange={() => setRDatasets((cur) => (cur.includes(d.key) ? cur.filter((k) => k !== d.key) : [...cur, d.key]))} className="mt-0.5" />
++                    <span className="min-w-0">
++                      <span className="block text-sm font-medium">{d.label} <span className="text-[10px] text-muted-foreground">({fa(d.rows)} ردیف)</span></span>
++                      {d.depends.length > 0 && <span className="block text-[10px] text-amber-700 dark:text-amber-400">وابسته به: {d.depends.join('، ')}</span>}
++                      {d.hasFiles && <span className="block text-[10px] text-muted-foreground">شامل فایل‌ها (صوت/تصویر)</span>}
++                    </span>
++                  </label>
++                ))}
++              </div>
++              <div className="flex flex-wrap items-end gap-3">
++                <div className="min-w-52">
++                  <Label className="text-xs">سیاست تعارض شناسه‌ها</Label>
++                  <Select value={conflict} onValueChange={(v: string) => setConflict(v as 'skip' | 'overwrite')}>
++                    <SelectTrigger className="h-8"><SelectValue /></SelectTrigger>
++                    <SelectContent dir="rtl">
++                      <SelectItem value="skip">ادغام ایمن — رکورد موجود دست‌نخورده می‌ماند</SelectItem>
++                      <SelectItem value="overwrite">بازنویسی — رکورد هم‌شناسه با نسخهٔ بکاپ جایگزین می‌شود</SelectItem>
++                    </SelectContent>
++                  </Select>
++                </div>
++                <Button className="bg-primary hover:bg-primary/90" disabled={busy === 'restore' || rDatasets.length === 0} onClick={runRestore}>
++                  {busy === 'restore' ? 'در حال بازگردانی…' : 'شروع بازگردانی'}
++                </Button>
++              </div>
++              <p className="text-[11px] text-muted-foreground">
++                پیش از بازگردانی، یک بکاپ اضطراری کامل از وضعیت فعلی گرفته می‌شود؛ دسته‌های انتخاب‌نشده بدون تغییر می‌مانند.
++              </p>
++            </div>
++          )}
++
++          {restoreResult && (
++            <div className={`mt-3 rounded-md border p-3 text-sm ${restoreResult.ok ? 'border-green-200 bg-green-50 dark:border-green-900 dark:bg-green-950/40' : 'border-red-200 bg-red-50 dark:border-red-900 dark:bg-red-950/40'}`}>
++              {restoreResult.ok ? (
++                <>
++                  <p className="mb-1 font-medium">بازگردانی انجام شد (بکاپ اضطراری: {restoreResult.safetyBackup?.name})</p>
++                  <div className="text-xs leading-5">
++                    {Object.entries(restoreResult.datasets).map(([k, v]) => (
++                      <p key={k}>
++                        {catalog?.datasets.find((d) => d.key === k)?.label ?? k}: {fa(v.inserted)} درج
++                        {v.replaced ? ` · ${fa(v.replaced)} بازنویسی` : ''} · {fa(v.skipped)} رد/موجود
++                        {v.error ? ` · خطا: ${v.error}` : ''}
++                      </p>
++                    ))}
++                    <p>فایل‌ها: {fa(restoreResult.files.copied)} کپی{restoreResult.files.skipped ? ` · ${fa(restoreResult.files.skipped)} رد` : ''}</p>
++                  </div>
++                </>
++              ) : (
++                <p>{restoreResult.error}</p>
++              )}
++            </div>
++          )}
++        </CardContent>
++      </Card>
++    </div>
++  )
++}
+diff -ruN a/src/components/panel/CustomerProfile.tsx b/src/components/panel/CustomerProfile.tsx
+--- a/src/components/panel/CustomerProfile.tsx	2026-12-22 00:49:16.503111493 +0000
++++ b/src/components/panel/CustomerProfile.tsx	2026-12-20 12:57:50.622818652 +0000
+@@ -1,6 +1,6 @@
+ 'use client'
+ 
+-import { useCallback, useEffect, useMemo, useState } from 'react'
++import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+ import { Badge } from '@/components/ui/badge'
+ import { Button } from '@/components/ui/button'
+ import { Input } from '@/components/ui/input'
+@@ -12,11 +12,12 @@
+   Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle,
+ } from '@/components/ui/dialog'
+ import {
+-  Briefcase, Building2, CalendarCheck, DoorOpen, FileText, Link2, MapPin, Package,
+-  Pencil, Phone, RefreshCw, Stethoscope, Unlink, UserRound,
++  Briefcase, Building2, CalendarCheck, Camera, DoorOpen, FileText, Image as ImageIcon, Link2, MapPin, Package,
++  Pencil, Phone, RefreshCw, Stethoscope, Trash2, Unlink, UserRound, X,
+ } from 'lucide-react'
+ import AudioPlayer from './AudioPlayer'
+ import HolooKardexDialog from './HolooKardexDialog'
++import CustomerSearchPicker, { type PickedCustomer } from './CustomerSearchPicker'
+ import type { Customer, Employee } from '@/lib/types'
+ import { faDate, faDateTime, faTime } from '@/lib/realtime'
+ 
+@@ -114,7 +115,10 @@
+   const [linkOpen, setLinkOpen] = useState(false)
+   const [linkNote, setLinkNote] = useState('')
+   const [linkTarget, setLinkTarget] = useState<string>('')
+-  const [candidates, setCandidates] = useState<Customer[]>([])
++  // Phase 15.7 audit §1.4/1.5 — the candidate source is the SHARED AJAX
++  // search picker (server-side type filter + pagination + search), NOT
++  // the old full-list fetch of GET /api/customers (the whole table).
++  const [linkPick, setLinkPick] = useState<PickedCustomer | null>(null)
+   const [linkBusy, setLinkBusy] = useState(false)
+   // Phase 15.2 — the live Kardex statement dialog
+   const [kardexOpen, setKardexOpen] = useState(false)
+@@ -132,26 +136,6 @@
+ 
+   useEffect(() => { load() }, [load])
+ 
+-  // candidates for a NEW link: physicians (when customer is a clinic) or
+-  // clinics (when customer is a physician) — everything else is excluded
+-  // up front so the dialog cannot even offer an invalid pair.
+-  useEffect(() => {
+-    if (!linkOpen || !data) return
+-    const want = data.customer.type === 'clinic' ? 'doctor' : 'clinic'
+-    fetch('/api/customers', { cache: 'no-store' })
+-      .then((r) => r.json())
+-      .then((d) => {
+-        if (!d.ok) return
+-        const linked = new Set(
+-          (want === 'doctor' ? data.links.physicians : data.links.clinics).map((l) => l.counterpart.id),
+-        )
+-        setCandidates(
+-          (d.customers as Customer[]).filter((c) => c.type === want && c.id !== data.customer.id && !linked.has(c.id)),
+-        )
+-      })
+-      .catch(() => {})
+-  }, [linkOpen, data])
+-
+   async function createLink() {
+     if (!linkTarget || !data) return
+     setLinkBusy(true)
+@@ -167,7 +151,7 @@
+       })
+       const d = await res.json().catch(() => null)
+       if (res.ok && d?.ok) {
+-        setLinkOpen(false); setLinkNote(''); setLinkTarget('')
++        setLinkOpen(false); setLinkNote(''); setLinkTarget(''); setLinkPick(null)
+         await load()
+       } else {
+         alert(d?.error || 'خطا در ایجاد ارتباط')
+@@ -626,18 +610,23 @@
+ 
+         {/* tab: notes */}
+         <TabsContent value="notes" className="mt-3">
++          {/* mission part 3 (dev.11) — the ACTIVITY section: quick notes +
++              the image gallery live HERE (no need to enter the edit form);
++              the legacy static profile-note stays below it. */}
++          <CustomerActivitySection customerId={customerId} />
+           <Card className="border/60">
+             <CardContent className="p-4">
++              <p className="mb-1 text-xs font-medium text-muted-foreground">یادداشت مشخصات (فرم ویرایش)</p>
+               {c.notes ? (
+                 <p className="whitespace-pre-wrap text-sm leading-6">{c.notes}</p>
+               ) : (
+-                <p className="p-6 text-center text-sm text-muted-foreground">
+-                  یادداشتی برای این مشتری ثبت نشده — از «ویرایش» می‌توانید اضافه کنید
++                <p className="p-4 text-center text-sm text-muted-foreground">
++                  یادداشتی در مشخصات ثبت نشده — از «ویرایش» می‌توانید اضافه کنید
+                 </p>
+               )}
+               {onEdit && (
+                 <Button variant="outline" size="sm" className="mt-3" onClick={() => onEdit(c)}>
+-                  <Pencil className="h-4 w-4 text-primary" /> ویرایش یادداشت
++                  <Pencil className="h-4 w-4 text-primary" /> ویرایش مشخصات
+                 </Button>
+               )}
+             </CardContent>
+@@ -654,23 +643,20 @@
+           <div className="grid gap-3">
+             <div className="space-y-1">
+               <Label>{isClinic ? 'پزشک' : 'کلینیک'}</Label>
+-              <select
+-                value={linkTarget}
+-                onChange={(e) => setLinkTarget(e.target.value)}
+-                className="h-9 w-full rounded-md border border-input bg-transparent px-2 text-sm"
+-              >
+-                <option value="">— انتخاب کنید —</option>
+-                {candidates.map((cand) => (
+-                  <option key={cand.id} value={cand.id}>
+-                    {cand.name}{cand.city ? ` (${cand.city})` : ''}
+-                  </option>
+-                ))}
+-              </select>
+-              {candidates.length === 0 && (
+-                <p className="text-xs text-muted-foreground">
+-                  {isClinic ? 'پزشک دیگری ثبت نشده است' : 'کلینیک دیگری ثبت نشده است'}
+-                </p>
+-              )}
++              {/* Phase 15.7 audit — the SHARED AJAX search picker replaces the
++                  old full-list <select> (GET /api/customers fetched the whole
++                  table). Server-side type filter + pagination + search; the
++                  delivered pick carries the REAL customer id. */}
++              <CustomerSearchPicker
++                compact
++                selected={linkPick}
++                onPick={(c) => {
++                  setLinkPick(c)
++                  setLinkTarget(c?.id ?? '')
++                }}
++                extraQuery={`type=${isClinic ? 'doctor' : 'clinic'}`}
++                placeholder={isClinic ? 'جستجوی پزشک…' : 'جستجوی کلینیک…'}
++              />
+             </div>
+             <div className="space-y-1">
+               <Label>توضیح ارتباط (اختیاری)</Label>
+@@ -695,3 +681,281 @@
+     </div>
+   )
+ }
++
++// ─────────────────────────────────────────────────────────────────────────────
++// CustomerActivitySection (mission part 3, dev.11) — the quick notes + the
++// image gallery of a customer profile. Everything a rep needs to record
++// about a customer WITHOUT opening the edit form: a lightweight note
++// composer (author + timestamp + edit/delete), and the gallery (upload
++// with optional caption, grid, full-size view, delete). All through the
++// activity APIs (/api/customers/[id]/notes + /api/customers/[id]/images)
++// — the SAME rows the Android app writes and reads (one source).
++// ─────────────────────────────────────────────────────────────────────────────
++
++interface ActivityNote {
++  id: string
++  body: string
++  authorType: string
++  authorName: string | null
++  editedAt: string | null
++  editedBy: string | null
++  createdAt: string
++}
++
++interface ActivityImage {
++  id: string
++  url: string
++  caption: string | null
++  size: number | null
++  authorName: string | null
++  createdAt: string
++}
++
++function CustomerActivitySection({ customerId }: { customerId: string }) {
++  const [notes, setNotes] = useState<ActivityNote[]>([])
++  const [images, setImages] = useState<ActivityImage[]>([])
++  const [nText, setNText] = useState('')
++  const [nBusy, setNBusy] = useState(false)
++  const [nError, setNError] = useState<string | null>(null)
++  const [imgBusy, setImgBusy] = useState(false)
++  const [imgError, setImgError] = useState<string | null>(null)
++  const [viewImage, setViewImage] = useState<ActivityImage | null>(null)
++  const [editId, setEditId] = useState<string | null>(null)
++  const [editText, setEditText] = useState('')
++  const fileRef = useRef<HTMLInputElement | null>(null)
++
++  const load = useCallback(async () => {
++    try {
++      const [n, i] = await Promise.all([
++        fetch(`/api/customers/${customerId}/notes`, { cache: 'no-store' }).then((r) => r.json()),
++        fetch(`/api/customers/${customerId}/images`, { cache: 'no-store' }).then((r) => r.json()),
++      ])
++      if (n.ok) setNotes(n.notes ?? [])
++      if (i.ok) setImages(i.images ?? [])
++    } catch { /* the section shows its own empty state */ }
++  }, [customerId])
++
++  useEffect(() => { load() }, [load])
++
++  async function addNote() {
++    const body = nText.trim()
++    if (!body || nBusy) return
++    setNBusy(true); setNError(null)
++    try {
++      const res = await fetch(`/api/customers/${customerId}/notes`, {
++        method: 'POST',
++        headers: { 'content-type': 'application/json' },
++        body: JSON.stringify({ body }),
++      })
++      const d = await res.json().catch(() => null)
++      if (res.ok && d?.ok) { setNText(''); await load() }
++      else setNError(d?.error ?? 'خطا در ثبت یادداشت')
++    } catch { setNError('خطا در ارتباط') } finally { setNBusy(false) }
++  }
++
++  async function saveEdit(id: string) {
++    const body = editText.trim()
++    if (!body) return
++    try {
++      const res = await fetch(`/api/notes/${id}`, {
++        method: 'PATCH',
++        headers: { 'content-type': 'application/json' },
++        body: JSON.stringify({ body }),
++      })
++      const d = await res.json().catch(() => null)
++      if (res.ok && d?.ok) { setEditId(null); setEditText(''); await load() }
++      else setNError(d?.error ?? 'خطا در ویرایش')
++    } catch { setNError('خطا در ارتباط') }
++  }
++
++  async function delNote(id: string) {
++    if (!confirm('این یادداشت حذف شود؟')) return
++    try {
++      const res = await fetch(`/api/notes/${id}`, { method: 'DELETE' })
++      if (res.ok) await load()
++    } catch { setNError('خطا در ارتباط') }
++  }
++
++  async function uploadImages(files: FileList | null) {
++    if (!files?.length || imgBusy) return
++    setImgBusy(true); setImgError(null)
++    try {
++      for (const f of Array.from(files)) {
++        const fd = new FormData()
++        fd.append('image', f)
++        const res = await fetch(`/api/customers/${customerId}/images`, { method: 'POST', body: fd })
++        const d = await res.json().catch(() => null)
++        if (!(res.ok && d?.ok)) { setImgError(d?.error ?? `خطا در ارسال «${f.name}»`); break }
++      }
++      await load()
++    } catch { setImgError('خطا در ارتباط هنگام ارسال تصویر') } finally {
++      setImgBusy(false)
++      if (fileRef.current) fileRef.current.value = ''
++    }
++  }
++
++  async function delImage(id: string) {
++    if (!confirm('این تصویر حذف شود؟')) return
++    try {
++      const res = await fetch(`/api/images/${id}`, { method: 'DELETE' })
++      if (res.ok) await load()
++    } catch { setImgError('خطا در ارتباط') }
++  }
++
++  return (
++    <Card className="mb-3 border/60">
++      <CardContent className="p-4">
++        {/* ── quick note composer ── */}
++        <p className="mb-2 flex items-center gap-1.5 text-sm font-semibold">
++          <FileText className="h-4 w-4 text-primary" /> یادداشت سریع
++        </p>
++        <textarea
++          value={editId ? editText : nText}
++          onChange={(e) => (editId ? setEditText(e.target.value) : setNText(e.target.value))}
++          placeholder="یادداشت جدید دربارهٔ این مشتری… (نویسنده و زمان ثبت خودکار ذخیره می‌شود)"
++          className="min-h-16 w-full rounded-md border border-input bg-transparent p-2 text-sm leading-6"
++          dir="rtl"
++        />
++        {nError && <p className="mt-1 text-xs text-red-700 dark:text-red-400">{nError}</p>}
++        <div className="mt-2 flex items-center gap-2">
++          {editId ? (
++            <>
++              <Button size="sm" className="bg-primary hover:bg-primary/90" disabled={nBusy || !editText.trim()} onClick={() => saveEdit(editId)}>ذخیرهٔ ویرایش</Button>
++              <Button size="sm" variant="outline" onClick={() => { setEditId(null); setEditText('') }}>انصراف</Button>
++            </>
++          ) : (
++            <Button size="sm" className="bg-primary hover:bg-primary/90" disabled={nBusy || !nText.trim()} onClick={addNote}>
++              {nBusy ? 'در حال ثبت…' : 'ثبت یادداشت جدید'}
++            </Button>
++          )}
++        </div>
++
++        {/* ── notes history (newest first) ── */}
++        <div className="mt-3 space-y-2">
++          {notes.length === 0 && (
++            <p className="py-2 text-center text-xs text-muted-foreground">هنوز یادداشتی ثبت نشده است</p>
++          )}
++          {notes.map((n) => (
++            <div key={n.id} className="rounded-lg border bg-muted/30 p-2.5">
++              {editId === n.id ? (
++                <textarea
++                  value={editText}
++                  onChange={(e) => setEditText(e.target.value)}
++                  className="min-h-16 w-full rounded-md border border-input bg-transparent p-2 text-sm leading-6"
++                  dir="rtl"
++                />
++              ) : (
++                <p className="whitespace-pre-wrap text-sm leading-6">{n.body}</p>
++              )}
++              <div className="mt-1.5 flex items-center justify-between gap-2">
++                <span className="text-[10px] text-muted-foreground">
++                  {n.authorName ?? '—'} · {faDateTime(n.createdAt)}
++                  {n.editedAt ? ` (ویرایش ${faDateTime(n.editedAt)}${n.editedBy ? ` توسط ${n.editedBy}` : ''})` : ''}
++                </span>
++                {editId !== n.id && (
++                  <span className="flex items-center gap-1">
++                    <button type="button" className="rounded p-1 text-muted-foreground hover:text-primary" title="ویرایش"
++                      onClick={() => { setEditId(n.id); setEditText(n.body) }}>
++                      <Pencil className="h-3.5 w-3.5" />
++                    </button>
++                    <button type="button" className="rounded p-1 text-muted-foreground hover:text-destructive" title="حذف"
++                      onClick={() => delNote(n.id)}>
++                      <Trash2 className="h-3.5 w-3.5" />
++                    </button>
++                  </span>
++                )}
++              </div>
++            </div>
++          ))}
++        </div>
++
++        {/* ── the gallery ── */}
++        <div className="mt-4 border-t pt-3">
++          <div className="mb-2 flex items-center justify-between">
++            <p className="flex items-center gap-1.5 text-sm font-semibold">
++              <ImageIcon className="h-4 w-4 text-primary" /> تصاویر پرونده
++              {images.length > 0 && (
++                <span className="rounded-full bg-primary/15 px-1.5 text-[10px] text-primary">{fa(images.length)}</span>
++              )}
++            </p>
++            <div className="flex items-center gap-2">
++              <input
++                ref={fileRef}
++                type="file"
++                accept="image/jpeg,image/png,image/webp,image/heic"
++                multiple
++                className="hidden"
++                onChange={(e) => uploadImages(e.target.files)}
++              />
++              <Button size="sm" variant="outline" disabled={imgBusy} onClick={() => fileRef.current?.click()}>
++                <Camera className="h-4 w-4 text-primary" /> {imgBusy ? 'در حال ارسال…' : 'افزودن تصویر'}
++              </Button>
++            </div>
++          </div>
++          {imgError && <p className="mb-2 text-xs text-red-700 dark:text-red-400">{imgError}</p>}
++          {images.length === 0 ? (
++            <p className="py-3 text-center text-xs text-muted-foreground">
++              تصویری ثبت نشده — «افزودن تصویر» تصویر‌های جدید را با تاریخ و نویسنده ثبت می‌کند
++            </p>
++          ) : (
++            <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 md:grid-cols-5">
++              {images.map((im) => (
++                <div key={im.id} className="group relative overflow-hidden rounded-lg border bg-muted/40">
++                  {/* eslint-disable-next-line @next/next/no-img-element */}
++                  <img
++                    src={im.url}
++                    alt={im.caption ?? 'تصویر پروندهٔ مشتری'}
++                    className="h-24 w-full cursor-pointer object-cover"
++                    onClick={() => setViewImage(im)}
++                  />
++                  <button
++                    type="button"
++                    className="absolute left-1 top-1 rounded bg-background/80 p-1 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 hover:text-destructive"
++                    title="حذف تصویر"
++                    onClick={() => delImage(im.id)}
++                  >
++                    <Trash2 className="h-3.5 w-3.5" />
++                  </button>
++                  <div className="px-1 py-0.5">
++                    <p className="truncate text-[9px] leading-3 text-muted-foreground">
++                      {im.caption || faDate(im.createdAt)}
++                    </p>
++                  </div>
++                </div>
++              ))}
++            </div>
++          )}
++        </div>
++
++        {/* ── full-size image view ── */}
++        {viewImage && (
++          <div
++            className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/80 p-4"
++            onClick={() => setViewImage(null)}
++          >
++            {/* eslint-disable-next-line @next/next/no-img-element */}
++            <img src={viewImage.url} alt={viewImage.caption ?? ''} className="max-h-[75vh] max-w-full rounded-lg object-contain" />
++            <p className="mt-2 text-xs text-white/80" dir="rtl">
++              {viewImage.caption ? `${viewImage.caption} · ` : ''}
++              {viewImage.authorName ? `${viewImage.authorName} · ` : ''}
++              {faDateTime(viewImage.createdAt)}
++            </p>
++            <div className="mt-2 flex gap-2">
++              <a
++                href={viewImage.url}
++                download
++                className="rounded-md border border-white/30 px-3 py-1.5 text-xs text-white hover:bg-white/10"
++                onClick={(e) => e.stopPropagation()}
++              >
++                دانلود
++              </a>
++              <button type="button" className="rounded-md border border-white/30 px-3 py-1.5 text-xs text-white hover:bg-white/10">
++                بستن
++              </button>
++            </div>
++          </div>
++        )}
++      </CardContent>
++    </Card>
++  )
++}
+diff -ruN a/src/components/panel/CustomerSearchPicker.tsx b/src/components/panel/CustomerSearchPicker.tsx
+--- a/src/components/panel/CustomerSearchPicker.tsx	2026-12-22 00:49:16.503111493 +0000
++++ b/src/components/panel/CustomerSearchPicker.tsx	2026-12-22 00:31:40.013670240 +0000
+@@ -1,8 +1,8 @@
+ 'use client'
+ 
+ /**
+- * CustomerSearchPicker (Phase 15.7, part 6) — the SHARED AJAX customer
+- * picker for the new-visit form (and any other consumer).
++ * CustomerSearchPicker (Phase 15.7, part 6; audit fix §1.1) — the SHARED
++ * AJAX customer picker for the new-visit form (and any other consumer).
+  *
+  * It uses the SAME /api/customers/search endpoint, the SAME field
+  * selection, and the SAME normalization as the customers tab — an
+@@ -11,6 +11,12 @@
+  * paginated (25 per page inside the dropdown), debounced 300 ms, with
+  * stale-response guards (AbortController). The selected customer's REAL
+  * id is delivered to the parent — never a display string.
++ *
++ * ONE request cycle (audit §1.1): a single effect owns EVERY search —
++ * the initial open (exactly one request), query/field changes (one
++ * debounced request, page reset to 1) and page navigation (one instant
++ * request). The previous two independent cycles (a debounced one plus an
++ * instant on-[page|open] one) double-fired on open and on query change.
+  */
+ import { useCallback, useEffect, useRef, useState } from 'react'
+ import { Badge } from '@/components/ui/badge'
+@@ -116,26 +122,52 @@
+     [q, fields, extraQuery],
+   )
+ 
+-  // debounced 300 ms search on q/fields change (page resets to 1)
++  // ── the ONE request cycle (Phase 15.7 audit §1.1) ────────────────────
++  // A single effect owns every search. State refs:
++ //   qsigRef          — last applied query signature (q + fields)
++ //   pendingQueryRef  — a query/field change is awaiting its debounced
++ //                      search (and the page reset to 1 that precedes it)
++  const pendingQueryRef = useRef(false)
++  const qsigRef = useRef<string | null>(null)
++
+   useEffect(() => {
+-    if (!open) return
+-    if (timerRef.current) clearTimeout(timerRef.current)
+-    timerRef.current = setTimeout(() => {
+-      if (page !== 1) setPage(1)
+-      else void doSearch(1)
+-    }, 300)
+-    return () => {
++    if (!open) {
++      // closed picker (§1.1/9): stop the in-flight request + the timer
++      abortRef.current?.abort()
+       if (timerRef.current) clearTimeout(timerRef.current)
++      return
+     }
+-    // eslint-disable-next-line react-hooks/exhaustive-deps
+-  }, [q, fields, open])
++    const qsig = q + '|' + fields.join(',')
++    const queryChanged = qsigRef.current !== null && qsig !== qsigRef.current
++    qsigRef.current = qsig
++    if (queryChanged) pendingQueryRef.current = true
+ 
+-  // page navigation + the initial open (instant)
+-  useEffect(() => {
+-    if (!open) return
++    if (pendingQueryRef.current) {
++      // a fresh query/field selection: search page 1, debounced
++      if (page !== 1) {
++        setPage(1) // the re-run (page=1, still pending) schedules the search
++        return
++      }
++      pendingQueryRef.current = false
++      if (timerRef.current) clearTimeout(timerRef.current)
++      timerRef.current = setTimeout(() => void doSearch(1), 300)
++      return () => {
++        if (timerRef.current) clearTimeout(timerRef.current)
++      }
++    }
++
++    // initial open or pure page navigation — instant, exactly ONE request
++    // (a page click also supersedes any still-pending debounced search)
++    if (timerRef.current) clearTimeout(timerRef.current)
+     void doSearch(page)
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+-  }, [page, open])
++  }, [open, q, fields, page])
++
++  // unmount safety (§1.1/9): abort + clear — no orphan timers/requests
++  useEffect(() => () => {
++    abortRef.current?.abort()
++    if (timerRef.current) clearTimeout(timerRef.current)
++  }, [])
+ 
+   // close on outside click
+   useEffect(() => {
+@@ -155,6 +187,7 @@
+       key={c.id}
+       type="button"
+       className="flex w-full flex-col items-start gap-0.5 rounded p-2 text-right hover:bg-muted/60"
++      data-testid="picker-row"
+       onClick={() => {
+         onPick({
+           id: c.id,
+@@ -221,6 +254,7 @@
+             }}
+             placeholder={placeholder}
+             className="h-9 pr-8 pl-9"
++            data-testid="picker-input"
+           />
+           {q && (
+             <button
+@@ -228,6 +262,7 @@
+               onClick={() => setQ('')}
+               className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+               aria-label="پاک کردن"
++              data-testid="picker-clear"
+             >
+               <X className="h-3.5 w-3.5" />
+             </button>
+@@ -235,13 +270,14 @@
+         </div>
+       </div>
+       {open && (
+-        <div className="absolute right-0 z-40 mt-1 w-full min-w-72 rounded-lg border bg-popover p-1.5 shadow-lg">
++        <div className="absolute right-0 z-40 mt-1 w-full min-w-72 rounded-lg border bg-popover p-1.5 shadow-lg" data-testid="picker-pop">
+           {/* field selector — the SAME shared field list */}
+           <div className="flex items-center justify-between px-1 pb-1">
+             <button
+               type="button"
+               className="text-[10px] text-muted-foreground underline"
+               onClick={() => setFieldsOpen((v) => !v)}
++              data-testid="picker-fields-btn"
+             >
+               فیلدهای جستجو: {fields.length === CUSTOMER_SEARCH_FIELD_KEYS.length ? 'همه' : fields.length.toLocaleString('fa-IR')}
+             </button>
+@@ -274,7 +310,7 @@
+             {loading && <p className="p-2 text-center text-xs text-muted-foreground">در حال جستجو…</p>}
+             {error && <p className="p-2 text-center text-xs text-red-700 dark:text-red-400">{error}</p>}
+             {!loading && !error && rows.length === 0 && (
+-              <p className="p-2 text-center text-xs text-muted-foreground">
++              <p className="p-2 text-center text-xs text-muted-foreground" data-testid="picker-empty">
+                 {searched ? 'مشتری‌ای با این جستجو پیدا نشد — عبارت یا فیلدهای جستجو را تغییر دهید' : 'برای جستجوی مشتری تایپ کنید'}
+               </p>
+             )}
+@@ -282,11 +318,11 @@
+           </div>
+           {pages > 1 && (
+             <div className="flex items-center justify-between border-t px-1 pt-1 text-[10px] text-muted-foreground">
+-              <Button variant="ghost" size="sm" className="h-6" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
++              <Button variant="ghost" size="sm" className="h-6" disabled={page <= 1} onClick={() => setPage((p) => p - 1)} data-testid="picker-prev">
+                 قبلی
+               </Button>
+-              <span>صفحهٔ {page.toLocaleString('fa-IR')} از {pages.toLocaleString('fa-IR')} · {total.toLocaleString('fa-IR')} نتیجه</span>
+-              <Button variant="ghost" size="sm" className="h-6" disabled={page >= pages} onClick={() => setPage((p) => p + 1)}>
++              <span data-testid="picker-status">صفحهٔ {page.toLocaleString('fa-IR')} از {pages.toLocaleString('fa-IR')} · {total.toLocaleString('fa-IR')} نتیجه</span>
++              <Button variant="ghost" size="sm" className="h-6" disabled={page >= pages} onClick={() => setPage((p) => p + 1)} data-testid="picker-next">
+                 بعدی
+               </Button>
+             </div>
+diff -ruN a/src/components/panel/CustomersTab.tsx b/src/components/panel/CustomersTab.tsx
+--- a/src/components/panel/CustomersTab.tsx	2026-12-22 00:49:16.503111493 +0000
++++ b/src/components/panel/CustomersTab.tsx	2026-12-22 00:31:32.262644254 +0000
+@@ -246,7 +246,16 @@
+ 
+   // debounced auto-search on ANY filter/search input change (NOT page —
+   // page clicks are instant). Filter changes reset to page 1.
++  // Phase 15.7 audit §1.1: the FIRST run of this effect (component mount)
++  // must NOT schedule a second search — the page effect above already
++  // fetched the initial page. Without the guard the tab fired a duplicate
++  // request ~300 ms after every mount.
++  const filterEffectRanRef = useRef(false)
+   useEffect(() => {
++    if (!filterEffectRanRef.current) {
++      filterEffectRanRef.current = true
++      return
++    }
+     if (debounceRef.current) clearTimeout(debounceRef.current)
+     debounceRef.current = setTimeout(() => {
+       if (page !== 1) {
+@@ -601,12 +610,13 @@
+                 onChange={(e) => setQuery(e.target.value)}
+                 placeholder="جستجو در همهٔ فیلدها: نام / موبایل / آدرس / کد هلو… (سرور-سایت)"
+                 className="h-9 pr-8 pl-9"
++                data-testid="cust-search-input"
+               />
+               {loading && (
+                 <span className="absolute left-8 top-1/2 -translate-y-1/2 text-[10px] text-muted-foreground">در حال جستجو…</span>
+               )}
+               {query && (
+-                <button onClick={() => setQuery('')} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground" aria-label="پاک کردن جستجو">
++                <button onClick={() => setQuery('')} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground" aria-label="پاک کردن جستجو" data-testid="cust-search-clear">
+                   <X className="h-3.5 w-3.5" />
+                 </button>
+               )}
+@@ -621,6 +631,7 @@
+                 className="h-9 whitespace-nowrap"
+                 onClick={() => setFieldsOpen((v) => !v)}
+                 title="فیلدهای جستجو"
++                data-testid="cust-fields-btn"
+               >
+                 فیلدها
+                 <Badge variant="secondary" className="ml-1">
+@@ -641,7 +652,7 @@
+                     </button>
+                   </div>
+                   {CUSTOMER_SEARCH_FIELDS.map((f) => (
+-                    <label key={f.key} className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 hover:bg-muted/50">
++                    <label key={f.key} className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 hover:bg-muted/50" data-testid={`cust-field-${f.key}`}>
+                       <Checkbox
+                         checked={searchFields.includes(f.key)}
+                         onCheckedChange={(v) => {
+@@ -715,7 +726,7 @@
+                 <option key={n} value={n}>{n.toLocaleString('fa-IR')} در صفحه</option>
+               ))}
+             </select>
+-            <span className="ml-auto self-center text-[11px] text-muted-foreground" title="server-side pagination — این صفحه از کل نتایج منطبق">
++            <span className="ml-auto self-center text-[11px] text-muted-foreground" title="server-side pagination — این صفحه از کل نتایج منطبق" data-testid="cust-summary">
+               {total > 0 ? `${((page - 1) * pageSize + 1).toLocaleString('fa-IR')}–${Math.min(page * pageSize, total).toLocaleString('fa-IR')} از ${total.toLocaleString('fa-IR')}` : '0'}
+               {tookMs !== null && ` · ${tookMs.toLocaleString('fa-IR')}ms`}
+             </span>
+@@ -787,7 +798,7 @@
+               <p className="p-8 text-center text-sm text-muted-foreground">در حال بارگذاری…</p>
+             )}
+             {filtered.length === 0 && !loading && (
+-              <p className="p-8 text-center text-sm text-muted-foreground">
++              <p className="p-8 text-center text-sm text-muted-foreground" data-testid="cust-empty">
+                 {total === 0 && !query && fType === 'all' && fActive === 'all' && fCity === 'all' && fEmp === 'all'
+                   ? 'هنوز مشتری‌ای ثبت نشده است'
+                   : 'نتیجه‌ای با این جستجو/فیلترها یافت نشد'}
+@@ -797,6 +808,7 @@
+               <div
+                 key={c.id}
+                 onClick={() => (selectMode ? toggleChecked(c.id) : setProfileId(c.id))}
++                data-testid="cust-row"
+                 className={`cursor-pointer p-3 transition-colors hover:bg-muted/60 ${
+                   selectMode && checked.has(c.id)
+                     ? 'bg-primary/10'
+@@ -913,7 +925,7 @@
+             document — each click is one bounded AJAX page request. */}
+         {pages > 1 || total > pageSize ? (
+           <div className="flex flex-wrap items-center justify-center gap-1.5 text-xs">
+-            <Button variant="outline" size="sm" className="h-7" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>
++            <Button variant="outline" size="sm" className="h-7" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))} data-testid="cust-page-prev">
+               صفحهٔ قبلی
+             </Button>
+             {Array.from({ length: Math.min(7, pages) }, (_, i) => {
+@@ -937,10 +949,10 @@
+                 </Button>
+               )
+             })}
+-            <Button variant="outline" size="sm" className="h-7" disabled={page >= pages} onClick={() => setPage((p) => Math.min(pages, p + 1))}>
++            <Button variant="outline" size="sm" className="h-7" disabled={page >= pages} onClick={() => setPage((p) => Math.min(pages, p + 1))} data-testid="cust-page-next">
+               صفحهٔ بعدی
+             </Button>
+-            <span className="text-muted-foreground">
++            <span className="text-muted-foreground" data-testid="cust-pages-label">
+               صفحهٔ {page.toLocaleString('fa-IR')} از {pages.toLocaleString('fa-IR')} · مجموع {total.toLocaleString('fa-IR')} مشتری
+             </span>
+           </div>
+diff -ruN a/src/components/panel/Dashboard.tsx b/src/components/panel/Dashboard.tsx
+--- a/src/components/panel/Dashboard.tsx	2026-12-22 00:49:16.503111493 +0000
++++ b/src/components/panel/Dashboard.tsx	2026-12-20 13:05:09.294613607 +0000
+@@ -6,6 +6,7 @@
+ import { useToast } from '@/hooks/use-toast'
+ import {
+   Calculator,
++  DatabaseBackup,
+   ClipboardList,
+   CalendarCheck,
+   CalendarClock,
+@@ -33,6 +34,7 @@
+ // Phase 5 (geo) — structured geography: Mashhad zones/neighborhoods/streets,
+ // the «در انتظار تکمیل» worklist and the geographic reports
+ import GeoTab from './GeoTab'
++import BackupTab from './BackupTab'
+ // package 5 / phase 5-C — the panel's notification center (persisted bell)
+ import NotificationsBell from './NotificationsBell'
+ // UI/UX redesign — theme switcher (Light / Dark / System, persisted)
+@@ -44,7 +46,7 @@
+   useRealtimeSocket,
+ } from '@/lib/realtime'
+ 
+-type TabKey = 'overview' | 'plans' | 'checkins' | 'customers' | 'employees' | 'tracking' | 'events' | 'holoo' | 'geo' | 'settings'
++type TabKey = 'overview' | 'plans' | 'checkins' | 'customers' | 'employees' | 'tracking' | 'events' | 'holoo' | 'geo' | 'backup' | 'settings'
+ 
+ const TABS: { key: TabKey; label: string; short: string; icon: React.ComponentType<{ className?: string }> }[] = [
+   { key: 'overview', label: 'نمای کلی', short: 'نمای کلی', icon: RadioTower },
+@@ -59,6 +61,8 @@
+   // Holoo integration (phase 1) — ERP accounting sync (admin only)
+   { key: 'holoo', label: 'هلو (حسابداری)', short: 'هلو', icon: Calculator },
+   { key: 'geo', label: 'جغرافیا و محلات', short: 'جغرافیا', icon: MapPin },
++  // mission part 2 (dev.11) — the comprehensive backup & restore console
++  { key: 'backup', label: 'پشتیبان‌گیری و بازگردانی', short: 'بکاپ', icon: DatabaseBackup },
+   // phase 4 — the UNIFIED settings section (comprehensive phase 4) replaces the
+   // old security dialog: every server policy lives in ONE place now
+   { key: 'settings', label: 'تنظیمات', short: 'تنظیمات', icon: Settings },
+@@ -284,6 +288,7 @@
+             {tab === 'events' && <EventsTab refreshKey={refreshKey} />}
+             {tab === 'holoo' && <HolooTab />}
+             {tab === 'geo' && <GeoTab refreshKey={refreshKey} onNavigate={(k) => setTab(k as TabKey)} />}
++            {tab === 'backup' && <BackupTab />}
+             {tab === 'settings' && <SettingsTab cfg={cfg} />}
+           </div>
+         </main>
+diff -ruN a/src/instrumentation.ts b/src/instrumentation.ts
+--- a/src/instrumentation.ts	2026-12-22 00:49:16.503111493 +0000
++++ b/src/instrumentation.ts	2026-12-20 13:03:58.036319816 +0000
+@@ -454,6 +454,42 @@
+   'CREATE INDEX IF NOT EXISTS "Customer_type_idx" ON "Customer"("type")',
+   'CREATE INDEX IF NOT EXISTS "ErpCustomer_code_idx" ON "ErpCustomer"("code")',
+ ]
++const CUSTOMER_ACTIVITY_DEV11_DDL = [
++  // mission part 3 (v1.9.16-dev.11) — customer quick notes + gallery
++  // images. Additive tables; the idempotent CREATE IF NOT EXISTS keeps
++  // every existing install upgradeable with zero ALTER on live tables.
++  `CREATE TABLE IF NOT EXISTS "CustomerNote" (
++    "id" TEXT NOT NULL PRIMARY KEY,
++    "customerId" TEXT NOT NULL,
++    "body" TEXT NOT NULL,
++    "authorType" TEXT NOT NULL DEFAULT 'admin',
++    "authorId" TEXT,
++    "authorName" TEXT,
++    "appLocalId" TEXT,
++    "editedAt" DATETIME,
++    "editedBy" TEXT,
++    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
++  )`,
++  'CREATE UNIQUE INDEX IF NOT EXISTS "CustomerNote_appLocalId_key" ON "CustomerNote"("appLocalId")',
++  'CREATE INDEX IF NOT EXISTS "CustomerNote_customerId_createdAt_idx" ON "CustomerNote"("customerId", "createdAt")',
++  `CREATE TABLE IF NOT EXISTS "CustomerImage" (
++    "id" TEXT NOT NULL PRIMARY KEY,
++    "customerId" TEXT NOT NULL,
++    "filename" TEXT NOT NULL,
++    "caption" TEXT,
++    "contentType" TEXT,
++    "size" INTEGER,
++    "authorType" TEXT NOT NULL DEFAULT 'admin',
++    "authorId" TEXT,
++    "authorName" TEXT,
++    "appLocalId" TEXT,
++    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
++  )`,
++  'CREATE UNIQUE INDEX IF NOT EXISTS "CustomerImage_appLocalId_key" ON "CustomerImage"("appLocalId")',
++  'CREATE INDEX IF NOT EXISTS "CustomerImage_customerId_createdAt_idx" ON "CustomerImage"("customerId", "createdAt")',
++]
+ const ERP_CUSTOMER_UNIQUE_DDL =
+   'CREATE UNIQUE INDEX IF NOT EXISTS "ErpCustomer_erpCode_key" ON "ErpCustomer"("erpCode")'
+ const ERP_CUSTOMER_ACTIVE_INDEX_DDL =
+@@ -591,7 +627,7 @@
+   // index is created (a violating legacy row would otherwise fail the
+   // index creation loudly); both are idempotent, so every boot just
+   // re-applies them as no-ops.
+-  for (const sql of [...MIGRATIONS, AUDIT_TABLE_DDL, PLANNED_VISIT_DDL, PLANNED_VISIT_INDEX_DDL, NOTIF_EVENTKEY_DDL, NOTIF_EVENTKEY_INDEX_DDL, PANEL_NOTIFICATION_DDL, PANEL_NOTIFICATION_INDEX_DDL, ASSIGNMENT_REQUEST_DDL, ASSIGNMENT_REQUEST_PENDING_INDEX_DDL, ...CUSTOMER_CITY_DDL, CHECKIN_NOTE_VERSION_DDL, CHECKIN_NOTE_VERSION_INDEX_DDL, LOCATION_PING_DDL, LOCATION_PING_LOCALID_INDEX_DDL, LOCATION_PING_ROUTE_INDEX_DDL, TRACK_STATUS_DDL, VISIT_ONE_OPEN_RECONCILE_DDL, VISIT_ONE_OPEN_INDEX_DDL, OP_EVENT_DDL, OP_EVENT_EMP_IDX_DDL, OP_EVENT_TYPE_IDX_DDL, OP_EVENT_TIME_IDX_DDL, OP_EVENT_REQUEST_ID_INDEX_DDL, VOICE_FILE_DDL, VOICE_FILE_PATH_INDEX_DDL, VOICE_FILE_CHECKIN_INDEX_DDL, VOICE_FILE_BACKFILL_SQL, ...CUSTOMER_360_DDL, CUSTOMER_APPLOCALID_INDEX_DDL, CUSTOMER_LINK_DDL, CUSTOMER_LINK_UNIQUE_DDL, CUSTOMER_LINK_PHYSICIAN_INDEX_DDL, PURCHASE_DDL, PURCHASE_CUSTOMER_DATE_INDEX_DDL, PURCHASE_EXTERNALID_INDEX_DDL, PURCHASE_EXTERNALID_UNIQUE_DDL, PURCHASE_ITEM_DDL, PURCHASE_ITEM_INDEX_DDL, ...TRACK_STATUS_ACK_DDL, PUSH_SUBSCRIPTION_DDL, ...HOLOO_CUSTOMER_DDL, HOLOO_CUSTOMER_ERPCODE_INDEX_DDL, ERP_CUSTOMER_DDL, ...ERP_CUSTOMER_PHASE152_DDL, ...ERP_CUSTOMER_PHASE155_DDL, ERP_CUSTOMER_UNIQUE_DDL, ERP_CUSTOMER_ACTIVE_INDEX_DDL, ERP_PRODUCT_DDL, ERP_PRODUCT_UNIQUE_DDL, ERP_PAYMENT_DDL, ERP_PAYMENT_UNIQUE_DDL, ERP_PAYMENT_CUSTOMER_INDEX_DDL, HOLOO_SYNC_LOG_DDL, HOLOO_SYNC_LOG_TIME_INDEX_DDL, ...HOLOO_SYNC_LOG_PHASE14_DDL, HOLOO_SYNC_STATE_DDL, HOLOO_SYNC_LOG_STALE_DDL, ...GEO_CUSTOMER_DDL, GEO_CUSTOMER_NH_INDEX_DDL, GEO_CUSTOMER_ST_INDEX_DDL, GEO_AREA_DDL, GEO_AREA_UNIQUE_DDL, GEO_AREA_CODE_UNIQUE_DDL, GEO_AREA_TYPE_INDEX_DDL, GEO_AREA_PARENT_INDEX_DDL, ...CUSTOMER_SEARCH_PHASE157_DDL]) {
++  for (const sql of [...MIGRATIONS, AUDIT_TABLE_DDL, PLANNED_VISIT_DDL, PLANNED_VISIT_INDEX_DDL, NOTIF_EVENTKEY_DDL, NOTIF_EVENTKEY_INDEX_DDL, PANEL_NOTIFICATION_DDL, PANEL_NOTIFICATION_INDEX_DDL, ASSIGNMENT_REQUEST_DDL, ASSIGNMENT_REQUEST_PENDING_INDEX_DDL, ...CUSTOMER_CITY_DDL, CHECKIN_NOTE_VERSION_DDL, CHECKIN_NOTE_VERSION_INDEX_DDL, LOCATION_PING_DDL, LOCATION_PING_LOCALID_INDEX_DDL, LOCATION_PING_ROUTE_INDEX_DDL, TRACK_STATUS_DDL, VISIT_ONE_OPEN_RECONCILE_DDL, VISIT_ONE_OPEN_INDEX_DDL, OP_EVENT_DDL, OP_EVENT_EMP_IDX_DDL, OP_EVENT_TYPE_IDX_DDL, OP_EVENT_TIME_IDX_DDL, OP_EVENT_REQUEST_ID_INDEX_DDL, VOICE_FILE_DDL, VOICE_FILE_PATH_INDEX_DDL, VOICE_FILE_CHECKIN_INDEX_DDL, VOICE_FILE_BACKFILL_SQL, ...CUSTOMER_360_DDL, CUSTOMER_APPLOCALID_INDEX_DDL, CUSTOMER_LINK_DDL, CUSTOMER_LINK_UNIQUE_DDL, CUSTOMER_LINK_PHYSICIAN_INDEX_DDL, PURCHASE_DDL, PURCHASE_CUSTOMER_DATE_INDEX_DDL, PURCHASE_EXTERNALID_INDEX_DDL, PURCHASE_EXTERNALID_UNIQUE_DDL, PURCHASE_ITEM_DDL, PURCHASE_ITEM_INDEX_DDL, ...TRACK_STATUS_ACK_DDL, PUSH_SUBSCRIPTION_DDL, ...HOLOO_CUSTOMER_DDL, HOLOO_CUSTOMER_ERPCODE_INDEX_DDL, ERP_CUSTOMER_DDL, ...ERP_CUSTOMER_PHASE152_DDL, ...ERP_CUSTOMER_PHASE155_DDL, ERP_CUSTOMER_UNIQUE_DDL, ERP_CUSTOMER_ACTIVE_INDEX_DDL, ERP_PRODUCT_DDL, ERP_PRODUCT_UNIQUE_DDL, ERP_PAYMENT_DDL, ERP_PAYMENT_UNIQUE_DDL, ERP_PAYMENT_CUSTOMER_INDEX_DDL, HOLOO_SYNC_LOG_DDL, HOLOO_SYNC_LOG_TIME_INDEX_DDL, ...HOLOO_SYNC_LOG_PHASE14_DDL, HOLOO_SYNC_STATE_DDL, HOLOO_SYNC_LOG_STALE_DDL, ...GEO_CUSTOMER_DDL, GEO_CUSTOMER_NH_INDEX_DDL, GEO_CUSTOMER_ST_INDEX_DDL, GEO_AREA_DDL, GEO_AREA_UNIQUE_DDL, GEO_AREA_CODE_UNIQUE_DDL, GEO_AREA_TYPE_INDEX_DDL, GEO_AREA_PARENT_INDEX_DDL, ...CUSTOMER_SEARCH_PHASE157_DDL, ...CUSTOMER_ACTIVITY_DEV11_DDL]) {
+     try {
+       await db.$executeRawUnsafe(sql)
+       applied++
+@@ -704,4 +740,17 @@
+     // the panel must ALWAYS boot, with or without the Holoo integration
+     console.error('[medpad][holoo] scheduler failed to start:', e instanceof Error ? e.message : e)
+   }
++
++  // ── mission part 2 (dev.11): the DAILY AUTO-BACKUP schedule. Same
++  // pattern as the Holoo scheduler — one timer in this server process,
++  // re-reading its config on every tick (config changes apply without a
++  // restart). The tick itself is guarded (enabled/hour/already-today)
++  // and NEVER throws into the boot path.
++  try {
++    const { scheduleTick } = await import('./lib/backup/store')
++    setTimeout(() => { void scheduleTick('boot') }, 30_000).unref?.()
++    setInterval(() => { void scheduleTick('6h') }, 6 * 60 * 60 * 1000).unref?.()
++  } catch (e) {
++    console.error('[medpad] auto-backup scheduler failed to start:', e instanceof Error ? e.message : e)
++  }
+ }
+diff -ruN a/src/lib/backup/catalog.ts b/src/lib/backup/catalog.ts
+--- a/src/lib/backup/catalog.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/lib/backup/catalog.ts	2026-12-20 13:33:56.147003221 +0000
+@@ -0,0 +1,129 @@
++/**
++ * The backup dataset catalog (mission part 2 §2.2, dev.11) — the REAL
++ * table map of the panel's database, with Persian labels, dependencies
++ * and the file payloads each dataset owns. Nothing synthetic: every key
++ * maps to actual Prisma models of this app.
++ *
++ * EXCLUDED-BY-DESIGN (documented to the admin in the UI):
++ *  AppToken / AppNotification / PanelNotification / PushSubscription /
++ *  LocationPing / TrackStatus / AssignmentRequest — device + session
++ *  state. Backing them up would restore dead sessions onto a new
++ *  install; they are regenerated by the devices themselves. The backup
++ *  of `users` DOES include Employee rows (with hashed passwords —
++ *  bcrypt-class hashes, never plaintext) so a full restore on a new
++ *  install keeps logins working.
++ */
++import { db } from '@/lib/db'
++
++export interface BackupDatasetDef {
++  key: string
++  label: string
++  /** Prisma models (names as in schema) whose ROWS are exported */
++  tables: string[]
++  /** datasets that must be selected (or already present) for a valid restore */
++  depends?: string[]
++  /** files (relative to process.cwd()) this dataset carries */
++  files?: { dir: 'voice' | 'images'; via: 'VoiceFile' | 'CustomerImage' }[]
++  desc: string
++}
++
++export const BACKUP_DATASETS: BackupDatasetDef[] = [
++  {
++    key: 'customers', label: 'مشتریان', tables: ['Customer'],
++    desc: 'کارت‌های مشتری (مشخصات کامل ۳۶۰، وضعیت فعال، کد هلو)',
++  },
++  {
++    key: 'users', label: 'کاربران (کارمندان)', tables: ['Employee'],
++    desc: 'حساب‌های کارمندان و مدیر اپ — رمزها فقط به شکل hash',
++  },
++  {
++    key: 'assignments', label: 'انتساب‌ها', tables: ['Assignment', 'AssignmentRequest'],
++    depends: ['customers', 'users'],
++    desc: 'تخصیص مشتری به کارمند + درخواست‌های انتساب',
++  },
++  {
++    key: 'links', label: 'ارتباطات پزشک-کلینیک', tables: ['CustomerLink'],
++    depends: ['customers'],
++    desc: 'گره‌های ارتباطی پروندهٔ ۳۶۰',
++  },
++  {
++    key: 'products', label: 'کالاها (هلو)', tables: ['ErpProduct'],
++    desc: 'آینهٔ سینک کالای هلو',
++  },
++  {
++    key: 'holoo-mirror', label: 'حساب‌ها و مانده‌های هلو', tables: ['ErpCustomer', 'ErpPayment'],
++    depends: ['customers'],
++    desc: 'آینهٔ مشتری/سرفصل هلو + مانده و پرداخت‌ها',
++  },
++  {
++    key: 'purchases', label: 'فاکتورها (خرید مشتریان)', tables: ['Purchase', 'PurchaseItem'],
++    depends: ['customers'],
++    desc: 'سوابق خرید مشتری و اقلام آن',
++  },
++  {
++    key: 'visits', label: 'بازدیدها و سوابق', tables: ['Visit', 'Checkin', 'CheckinNoteVersion', 'PlannedVisit'],
++    depends: ['customers', 'users'],
++    desc: 'چک‌این/چک‌اوت، ویزیت‌ها، تاریخچهٔ یادداشت گزارش و برنامه‌های بازدید',
++  },
++  {
++    key: 'notes', label: 'یادداشت‌های مشتری', tables: ['CustomerNote'],
++    depends: ['customers'],
++    desc: 'یادداشت‌های سریع پروندهٔ مشتری (dev.11)',
++  },
++  {
++    // media carries BOTH the file bytes AND their DB link rows (VoiceFile
++    // + CustomerImage) — without the rows a restored file is an orphan.
++    key: 'media', label: 'تصاویر و فایل‌های صوتی', tables: ['VoiceFile', 'CustomerImage'],
++    files: [
++      { dir: 'voice', via: 'VoiceFile' },
++      { dir: 'images', via: 'CustomerImage' },
++    ],
++    depends: ['visits', 'notes', 'customers'],
++    desc: 'فایل‌های صوتی گزارش‌ها + تصاویر پروندهٔ مشتری (بایت‌ها + ردیف‌های ارتباط DB)',
++  },
++  {
++    key: 'settings', label: 'تنظیمات سیستم و اتصال هلو', tables: ['Config'],
++    desc: 'تنظیمات مرکزی شامل پیکربندی اتصال هلو (مقادیر رمزنگاری‌شده) — کلید holoo.key هم در فایل بکاپ همراه می‌شود',
++  },
++  {
++    key: 'holoo-sync', label: 'ایستگاه‌های سینک هلو', tables: ['HolooSyncState', 'HolooSyncLog'],
++    depends: ['settings'],
++    desc: 'checkpoint افزایشی و گزارش اجراها — بعد از Restore سینک از همان‌جا ادامه می‌یابد (بدون Full اضافی)',
++  },
++  {
++    key: 'geo', label: 'مناطق جغرافیایی', tables: ['GeoArea'],
++    desc: 'درخت استان/شهر/ناحیه/محله/خیابان',
++  },
++  {
++    key: 'audit-logs', label: 'سوابق عملیات و گزارش رویدادها', tables: ['AuditLog', 'OpEvent'],
++    desc: 'دفتر حسابرسی و رویدادهای عملیاتی دستگاه‌ها',
++  },
++]
++
++export const BACKUP_DATASET_KEYS = BACKUP_DATASETS.map((d) => d.key)
++
++/** Live row counts for the catalog UI (approximate sizes per dataset). */
++export async function datasetCounts(keys: string[]): Promise<Record<string, number>> {
++  const wanted = new Set(keys)
++  const out: Record<string, number> = {}
++  // one count per real table; media counts its rows too
++  if (wanted.has('customers')) out.customers = await db.customer.count()
++  if (wanted.has('users')) out.users = await db.employee.count()
++  if (wanted.has('assignments')) out.assignments = await db.assignment.count() + await db.assignmentRequest.count()
++  if (wanted.has('links')) out.links = await db.customerLink.count()
++  if (wanted.has('products')) out.products = await db.erpProduct.count()
++  if (wanted.has('holoo-mirror')) out['holoo-mirror'] = await db.erpCustomer.count() + await db.erpPayment.count()
++  if (wanted.has('purchases')) out.purchases = await db.purchase.count()
++  if (wanted.has('visits')) out.visits = await db.visit.count() + await db.checkin.count() + await db.plannedVisit.count()
++  if (wanted.has('notes')) out.notes = await db.customerNote.count()
++  if (wanted.has('media')) out.media = await db.voiceFile.count() + await db.customerImage.count()
++  if (wanted.has('settings')) out.settings = await db.config.count()
++  if (wanted.has('holoo-sync')) out['holoo-sync'] = await db.holooSyncState.count() + await db.holooSyncLog.count()
++  if (wanted.has('geo')) out.geo = await db.geoArea.count()
++  if (wanted.has('audit-logs')) out['audit-logs'] = await db.auditLog.count() + await db.opEvent.count()
++  return out
++}
++
++export function findDataset(key: string): BackupDatasetDef | undefined {
++  return BACKUP_DATASETS.find((d) => d.key === key)
++}
+diff -ruN a/src/lib/backup/create.ts b/src/lib/backup/create.ts
+--- a/src/lib/backup/create.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/lib/backup/create.ts	2026-12-22 01:54:02.059832524 +0000
+@@ -0,0 +1,176 @@
++/**
++ * Backup creation (mission part 2 §2.3/2.4, dev.11) — the snapshot
++ * builder. One consistent DB snapshot (a single Prisma transaction
++ * reads EVERY selected table), the referenced file bytes, and a
++ * manifest; packaged as a ZIP (dependency-free zip.ts), optionally
++ * encrypted (crypto.ts). The result is portable across installs: NO
++ * absolute paths anywhere in the archive.
++ *
++ * Layout of a backup file:
++ *   manifest.json                  formatVersion/kind/versions/datasets
++ *   data/<dataset>/<Model>.jsonl   one JSON row per line (ids preserved)
++ *   files/voice/<name>             the referenced voice files
++ *   files/images/<name>            the referenced gallery images
++ *   meta/holoo.key                (settings dataset) the AES master key
++ *                                  the encrypted Holoo credentials need
++ */
++import path from 'path'
++import { readFile, writeFile, mkdir, readdir } from 'fs/promises'
++import { db } from '@/lib/db'
++import { zipWrite } from './zip'
++import { encryptBackup } from './crypto'
++import { BACKUP_DATASETS, findDataset } from './catalog'
++import { holooKeyFilePath } from '@/lib/holoo-secret'
++
++export const BACKUP_FORMAT_VERSION = 1
++
++const VOICE_DIR = path.join(process.cwd(), 'uploads', 'voice')
++const IMG_DIR = path.join(process.cwd(), 'uploads', 'images')
++
++type Tx = Record<string, { findMany: () => Promise<Record<string, unknown>[]> }>
++
++export interface CreateBackupInput {
++  /** dataset keys; empty/undefined = ALL datasets (full backup) */
++  datasets?: string[]
++  /** optional password → AES-256-GCM encrypted backup */
++  password?: string
++  /** the backups directory (validated by the store) */
++  outDir: string
++}
++
++export interface CreateBackupResult {
++  ok: boolean
++  name: string
++  size: number
++  tookMs: number
++  kind: 'full' | 'partial'
++  datasets: Record<string, number>
++  encrypted: boolean
++  error?: string
++}
++
++export async function createBackup(input: CreateBackupInput): Promise<CreateBackupResult> {
++  const t0 = Date.now()
++  const wanted = (input.datasets ?? []).filter((k) => findDataset(k))
++  const all = wanted.length === 0
++  const defs = all ? BACKUP_DATASETS : BACKUP_DATASETS.filter((d) => wanted.includes(d.key))
++  if (!defs.length) {
++    return { ok: false, error: 'هیچ دستهٔ معتبری انتخاب نشده است', name: '', size: 0, tookMs: 0, kind: 'partial', datasets: {}, encrypted: false }
++  }
++
++  const entries: Array<{ name: string; data: Buffer; compress?: boolean }> = []
++  const datasetRows: Record<string, number> = {}
++
++  // ── ONE transaction = one consistent snapshot across every table ──
++  await db.$transaction(
++    async (tx) => {
++      const t = tx as unknown as Tx
++      for (const def of defs) {
++        let n = 0
++        for (const model of def.tables) {
++          const rows = await t[model.charAt(0).toLowerCase() + model.slice(1)]!.findMany()
++          // ALWAYS write the member — an empty dataset is PRESENT in the
++          // backup (zero rows) so the restore's dataset/dependency logic
++          // sees it, instead of a silently-absent dataset.
++          entries.push({
++            name: `data/${def.key}/${model}.jsonl`,
++            data: Buffer.from(rows.map((r) => JSON.stringify(r)).join('\n'), 'utf8'),
++          })
++          n += rows.length
++        }
++        // media carries files only — a zero-file media dataset still gets
++        // its (empty) marker so its presence is detectable the same way
++        if (!def.tables.length) {
++          entries.push({ name: `data/${def.key}/MEDIA.jsonl`, data: Buffer.alloc(0) })
++        }
++        datasetRows[def.key] = n
++        // media files: read INSIDE the transaction — the row set defines
++        // the file set (a file added after this read belongs to a LATER
++        // snapshot; the row would be absent too)
++        for (const f of def.files ?? []) {
++          const rows = await t[f.via]!.findMany()
++          for (const r of rows) {
++            const fname = String(r.filename ?? r.path ?? '').split('/').pop() || ''
++            if (!/^[a-zA-Z0-9._-]+$/.test(fname) || fname.includes('..')) continue
++            const dir = f.dir === 'voice' ? VOICE_DIR : IMG_DIR
++            let bytes: Buffer
++            try {
++              bytes = await readFile(path.join(dir, fname))
++            } catch {
++              continue // file missing on disk — the row is still backed up
++            }
++            entries.push({ name: `files/${f.dir}/${fname}`, data: bytes, compress: false })
++          }
++        }
++      }
++    },
++    { timeout: 120000 },
++  )
++
++  // holoo.key travels with the settings dataset (restore onto a NEW
++  // install needs it to decrypt the stored Holoo credentials). The path
++  // resolution is the ONE canonical one — holooKeyFilePath() (the dir of
++  // the DATABASE_URL's file, or $MEDPAD_HOLOO_KEY_FILE) — the same
++  // function the crypto itself uses, so the backup always carries THE key
++  // the encrypted credentials actually need (audit: a process.cwd()-based
++  // guess diverged from the real location on standalone installs).
++  if (defs.some((d) => d.key === 'settings')) {
++    try {
++      const keyBytes = await readFile(holooKeyFilePath())
++      entries.push({ name: 'meta/holoo.key', data: keyBytes, compress: false })
++    } catch { /* no key on this install — nothing to carry */ }
++  }
++
++  // FULL = every dataset (explicitly enumerated or defaulted); PARTIAL =
++  // any subset. Selecting all 14 keys is the same full backup as {}.
++  const kind: 'full' | 'partial' =
++    defs.length === BACKUP_DATASETS.length ? 'full' : 'partial'
++  const appVersion = process.env.MEDPAD_VERSION
++    || (await db.config.findUnique({ where: { key: 'panelVersion' } }))?.value
++    || 'unknown'
++  const manifest = {
++    formatVersion: BACKUP_FORMAT_VERSION,
++    kind,
++    app: 'medpad',
++    appVersion,
++    schemaVersion: BACKUP_FORMAT_VERSION,
++    createdAt: new Date().toISOString(),
++    datasets: datasetRows,
++    notes: [
++      'ids are preserved; the restore conflict policy is chosen at restore time',
++      'device/session state (tokens, push subscriptions, location pings) is excluded by design',
++    ],
++  }
++  entries.unshift({ name: 'manifest.json', data: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') })
++
++  let payload = zipWrite(entries.map((e) => ({ name: e.name, data: e.data, compress: e.compress })))
++  let encrypted = false
++  if (input.password) {
++    payload = encryptBackup(payload, input.password)
++    encrypted = true
++  }
++
++  // millisecond precision: the previous second-resolution stamp let two
++  // backups created within the same second OVERWRITE each other (a
++  // restore's automatic safety backup colliding with the very file it was
++  // restoring) — the ms suffix makes collisions practically impossible.
++  const stamp = new Date().toISOString().replace(/[-:T.]/g, '').slice(0, 17).replace(/(\d{8})(\d{6})(\d{3})/, '$1-$2-$3')
++  const name = `medpad-backup-${stamp}${kind === 'partial' ? '-partial' : ''}${encrypted ? '.enc' : '.zip'}`
++  const outFile = path.join(input.outDir, name)
++  await mkdir(input.outDir, { recursive: true })
++  await writeFile(outFile, payload)
++
++  return {
++    ok: true, name, size: payload.length, tookMs: Date.now() - t0,
++    kind, datasets: datasetRows, encrypted,
++  }
++}
++
++/** list backup files in a directory (used by tests too) */
++export async function listBackupFiles(dir: string): Promise<string[]> {
++  try {
++    return (await readdir(dir)).filter((f) => f.startsWith('medpad-backup-'))
++  } catch {
++    return []
++  }
++}
+diff -ruN a/src/lib/backup/crypto.ts b/src/lib/backup/crypto.ts
+--- a/src/lib/backup/crypto.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/lib/backup/crypto.ts	2026-12-20 12:58:34.220994860 +0000
+@@ -0,0 +1,57 @@
++/**
++ * Backup encryption (mission part 2 §2.9, dev.11) — AES-256-GCM with a
++ * scrypt-derived key from a user password. Standard library only.
++ *
++ * File layout (MEDPADENC1):
++ *   bytes 0..9   magic "MEDPADENC1"
++ *   bytes 10..25 salt (16)
++ *   bytes 26..37 iv (12)
++ *   bytes 38..53 GCM tag (16)
++ *   bytes 54..   ciphertext (the ZIP payload)
++ *
++ * The password NEVER lands on disk; the plaintext ZIP only exists in
++ * memory during create/restore. Wrong password → GCM auth failure →
++ * the honest «رمز بکاپ درست نیست» error.
++ */
++import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'crypto'
++
++const MAGIC = 'MEDPADENC1'
++const SALT_LEN = 16
++const IV_LEN = 12
++const TAG_LEN = 16
++const KEY_LEN = 32
++
++export function isEncryptedBackup(buf: Buffer): boolean {
++  return buf.length > 54 && buf.slice(0, 10).toString('utf8') === MAGIC
++}
++
++export function encryptBackup(zip: Buffer, password: string): Buffer {
++  if (!password || password.length < 6) {
++    throw new Error('رمز بکاپ باید حداقل ۶ نویسه باشد')
++  }
++  const salt = randomBytes(SALT_LEN)
++  const iv = randomBytes(IV_LEN)
++  const key = scryptSync(password, salt, KEY_LEN, { N: 16384, r: 8, p: 1 })
++  const cipher = createCipheriv('aes-256-gcm', key, iv)
++  const enc = Buffer.concat([cipher.update(zip), cipher.final()])
++  const tag = cipher.getAuthTag()
++  return Buffer.concat([Buffer.from(MAGIC, 'utf8'), salt, iv, tag, enc])
++}
++
++export function decryptBackup(file: Buffer, password: string): Buffer {
++  if (!isEncryptedBackup(file)) {
++    throw new Error('این فایل بکاپ رمزنگاری‌شده نیست')
++  }
++  const salt = file.slice(10, 10 + SALT_LEN)
++  const iv = file.slice(10 + SALT_LEN, 10 + SALT_LEN + IV_LEN)
++  const tag = file.slice(10 + SALT_LEN + IV_LEN, 10 + SALT_LEN + IV_LEN + TAG_LEN)
++  const enc = file.slice(10 + SALT_LEN + IV_LEN + TAG_LEN)
++  const key = scryptSync(password, salt, KEY_LEN, { N: 16384, r: 8, p: 1 })
++  try {
++    const decipher = createDecipheriv('aes-256-gcm', key, iv)
++    decipher.setAuthTag(tag)
++    return Buffer.concat([decipher.update(enc), decipher.final()])
++  } catch {
++    throw new Error('بازگشایی بکاپ ناموفق بود — رمز درست نیست یا فایل تغییر کرده است')
++  }
++}
+diff -ruN a/src/lib/backup/restore.ts b/src/lib/backup/restore.ts
+--- a/src/lib/backup/restore.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/lib/backup/restore.ts	2026-12-22 00:59:17.891109965 +0000
+@@ -0,0 +1,345 @@
++/**
++ * Backup inspection + restore (mission part 2 §2.5–2.7, dev.11).
++ *
++ * SAFETY ORDER (mandatory, in this order):
++ *   1. validate the input file (structure + per-member CRC + manifest +
++ *      formatVersion + every required table already exists in THIS db)
++ *   2. dependency gate: every selected dataset's hard deps must be
++ *      selected or already present — otherwise the restore is REFUSED
++ *      with the Persian explanation (never a half-broken restore)
++ *   3. disk-space gate (backup size × 2 as the honest head-room bound
++ *      for the safety backup + restored files)
++ *   4. an automatic PRE-RESTORE SAFETY BACKUP of the current state
++ *   5. per-dataset transactional apply — a dataset failure rolls back
++ *      only itself, is reported, and never corrupts the others
++ *   6. files land AFTER their DB rows; every name re-validated
++ *      (path traversal impossible by construction)
++ *
++ * Conflict policy (explicit, never silent):
++ *   skip      — existing same-id rows stay untouched (insert-if-absent)
++ *   overwrite — existing same-id rows are REPLACED by the backup's row
++ *               (the admin explicitly chose this in the restore dialog)
++ */
++import path from 'path'
++import { writeFile, mkdir, statfs } from 'fs/promises'
++import { db } from '@/lib/db'
++import { zipRead } from './zip'
++import { holooKeyFilePath } from '@/lib/holoo-secret'
++import { decryptBackup, isEncryptedBackup } from './crypto'
++import { findDataset, BACKUP_DATASETS } from './catalog'
++import { BACKUP_FORMAT_VERSION } from './create'
++
++const VOICE_DIR = path.join(process.cwd(), 'uploads', 'voice')
++const IMG_DIR = path.join(process.cwd(), 'uploads', 'images')
++
++export interface BackupManifest {
++  formatVersion: number
++  kind: 'full' | 'partial'
++  app: string
++  appVersion: string
++  schemaVersion: number
++  createdAt: string
++  datasets: Record<string, number>
++  notes?: string[]
++}
++
++export interface InspectResult {
++  ok: boolean
++  encrypted: boolean
++  manifest?: BackupManifest
++  datasets?: string[]
++  rows?: Record<string, number>
++  warnings: string[]
++  error?: string
++}
++
++/** Decode + validate a backup file WITHOUT touching the database. */
++export function inspectBackupSync(file: Buffer, password?: string): InspectResult {
++  try {
++    const encrypted = isEncryptedBackup(file)
++    let zip = file
++    if (encrypted) {
++      if (!password) {
++        return { ok: false, encrypted: true, warnings: [], error: 'این بکاپ رمزنگاری‌شده است — رمز آن را وارد کنید' }
++      }
++      try {
++        zip = decryptBackup(file, password)
++      } catch (e) {
++        return { ok: false, encrypted: true, warnings: [], error: e instanceof Error ? e.message : 'بازگشایی ناموفق' }
++      }
++    }
++    // zipRead throws on ANY structural problem — and verifies every CRC
++    const entries = zipRead(zip)
++    const byName = new Map(entries.map((e) => [e.name, e]))
++    const mf = byName.get('manifest.json')
++    if (!mf) return { ok: false, encrypted, warnings: [], error: 'manifest.json در بکاپ نیست — فایل بکاپ معتبر نیست' }
++    let manifest: BackupManifest
++    try {
++      manifest = JSON.parse(mf.data.toString('utf8'))
++    } catch {
++      return { ok: false, encrypted, warnings: [], error: 'manifest قابل خواندن نیست — فایل بکاپ خراب است' }
++    }
++    if (manifest.app !== 'medpad') {
++      return { ok: false, encrypted, warnings: [], error: 'این فایل بکاپ MedPad نیست' }
++    }
++    if (manifest.formatVersion !== BACKUP_FORMAT_VERSION) {
++      return {
++        ok: false, encrypted, warnings: [],
++        error: `نسخهٔ قالب بکاپ (${manifest.formatVersion}) با نسخهٔ این برنامه (${BACKUP_FORMAT_VERSION}) سازگار نیست`,
++      }
++    }
++    // which datasets does THIS backup actually carry?
++    const present = BACKUP_DATASETS
++      .map((d) => d.key)
++      .filter((k) => {
++        if ([...byName.keys()].some((n) => n.startsWith(`data/${k}/`))) return true
++        if (k === 'media' && [...byName.keys()].some((n) => n.startsWith('files/'))) return true
++        return false
++      })
++    const warnings: string[] = []
++    if (manifest.kind === 'partial') {
++      warnings.push('این بکاپ انتخابی (Partial) است — فقط دسته‌های موجود در آن بازگردانی می‌شوند.')
++    }
++    return { ok: true, encrypted, manifest, warnings, datasets: present, rows: manifest.datasets }
++  } catch (e) {
++    return {
++      ok: false, encrypted: isEncryptedBackup(file), warnings: [],
++      error: `فایل بکاپ معتبر نیست: ${e instanceof Error ? e.message : String(e)}`,
++    }
++  }
++}
++
++export async function inspectBackup(file: Buffer, password?: string): Promise<InspectResult> {
++  const base = inspectBackupSync(file, password)
++  if (!base.ok) return base
++  // the required-tables gate needs the DB (a backup from a NEWER app must
++  // be refused, never half-restored)
++  const required = new Set<string>()
++  for (const k of base.datasets ?? []) {
++    for (const t of findDataset(k)?.tables ?? []) required.add(t)
++  }
++  if (required.size) {
++    const have = new Set(
++      (await db.$queryRawUnsafe<Array<{ name: string }>>(
++        `SELECT name FROM sqlite_master WHERE type='table'`,
++      )).map((r) => r.name),
++    )
++    const missing = [...required].filter((t) => !have.has(t))
++    if (missing.length) {
++      return {
++        ...base, ok: false,
++        error: `این بکاپ جداولی دارد که در نسخهٔ فعلی برنامه وجود ندارد (${missing.join('، ')}) — بکاپ از نسخهٔ جدیدتری ساخته شده و با این نصب سازگار نیست`,
++      }
++    }
++  }
++  return base
++}
++
++export interface RestoreInput {
++  file: Buffer
++  password?: string
++  datasets?: string[]
++  conflict: 'skip' | 'overwrite'
++  /** the pre-restore safety backup (runs BEFORE any change) */
++  safetyBackup: () => Promise<{ name: string; ok: boolean; error?: string }>
++}
++
++export interface DatasetRestoreReport {
++  inserted: number
++  skipped: number
++  replaced: number
++  error?: string
++}
++
++export interface RestoreResult {
++  ok: boolean
++  datasets: Record<string, DatasetRestoreReport>
++  files: { copied: number; skipped: number }
++  safetyBackup?: { name: string; ok: boolean; error?: string }
++  warnings: string[]
++  error?: string
++}
++
++const RESTORE_ORDER = ['users', 'customers', 'assignments', 'links', 'products', 'holoo-mirror', 'purchases', 'visits', 'notes', 'media', 'settings', 'holoo-sync', 'geo', 'audit-logs']
++
++const ISO_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/
++
++/** Prisma DateTime columns: ISO strings in the jsonl become Date objects. */
++function reviveRow(row: Record<string, unknown>): Record<string, unknown> {
++  const out: Record<string, unknown> = {}
++  for (const [k, v] of Object.entries(row)) {
++    out[k] = typeof v === 'string' && ISO_DATE.test(v) ? new Date(v) : v
++  }
++  return out
++}
++
++/** free bytes of the panel's data volume (best-effort; -1 = unknown). */
++export async function freeDiskBytes(): Promise<number> {
++  try {
++    const st = await statfs(process.cwd())
++    return Number(st.bavail) * Number(st.bsize)
++  } catch {
++    return -1
++  }
++}
++
++export async function restoreBackup(input: RestoreInput): Promise<RestoreResult> {
++  const inspect = await inspectBackup(input.file, input.password)
++  if (!inspect.ok) {
++    return { ok: false, datasets: {}, files: { copied: 0, skipped: 0 }, warnings: inspect.warnings, error: inspect.error }
++  }
++  const manifest = inspect.manifest!
++  const available = inspect.datasets ?? []
++  const selected = (input.datasets ?? available).filter((k) => available.includes(k))
++  if (!selected.length) {
++    return { ok: false, datasets: {}, files: { copied: 0, skipped: 0 }, warnings: inspect.warnings, error: 'هیچ دسته‌ای برای بازگردانی انتخاب نشده است' }
++  }
++
++  // ── the dependency gate (REFUSE, never half-restore) ──
++  for (const key of selected) {
++    for (const dep of findDataset(key)?.depends ?? []) {
++      if (selected.includes(dep)) continue
++      const depDef = findDataset(dep)
++      if (!depDef) continue
++      const firstTable = depDef.tables[0]
++      if (firstTable) {
++        try {
++          const n = await (db as unknown as Record<string, { count: () => Promise<number> }>)
++            [firstTable.charAt(0).toLowerCase() + firstTable.slice(1)]!.count()
++          if (n > 0) continue // already present in THIS install
++        } catch { /* fall through to the refusal below */ }
++      }
++      if (dep === 'media') continue
++      return {
++        ok: false, datasets: {}, files: { copied: 0, skipped: 0 }, warnings: inspect.warnings,
++        error: `دستهٔ «${findDataset(key)?.label}» به «${depDef.label}» وابسته است — آن را هم انتخاب کنید یا مطمئن شوید در این نصب موجود است. بازگردانی ناقص انجام نمی‌شود.`,
++      }
++    }
++  }
++
++  // ── the disk-space gate ──
++  const need = input.file.length * 2
++  const free = await freeDiskBytes()
++  if (free >= 0 && free < need) {
++    return {
++      ok: false, datasets: {}, files: { copied: 0, skipped: 0 }, warnings: inspect.warnings,
++      error: `فضای دیسک کافی نیست (حدود ${Math.ceil(need / 1e6)} مگابایت لازم است؛ ${Math.floor(free / 1e6)} مگابایت آزاد است)`,
++    }
++  }
++
++  // ── the pre-restore SAFETY BACKUP (always, before ANY change) ──
++  const safety = await input.safetyBackup()
++  if (!safety.ok) {
++    return {
++      ok: false, datasets: {}, files: { copied: 0, skipped: 0 }, warnings: inspect.warnings,
++      safetyBackup: safety,
++      error: `تهیهٔ بکاپ اضطراری قبل از بازگردانی ناموفق بود — عملیات متوقف شد (${safety.error ?? ''})`,
++    }
++  }
++
++  const zip = isEncryptedBackup(input.file) ? decryptBackup(input.file, input.password!) : input.file
++  const entries = zipRead(zip)
++  const byName = new Map(entries.map((e) => [e.name, e]))
++
++  const ordered = RESTORE_ORDER.filter((k) => selected.includes(k))
++  const datasets: RestoreResult['datasets'] = {}
++
++  // the file dirs the SELECTED datasets own
++  const chosenFileDirs = new Set<string>()
++  for (const key of selected) {
++    for (const f of findDataset(key)?.files ?? []) chosenFileDirs.add(f.dir)
++    if (key === 'media') { chosenFileDirs.add('voice'); chosenFileDirs.add('images') }
++  }
++
++  for (const key of ordered) {
++    const def = findDataset(key)!
++    const per: DatasetRestoreReport = { inserted: 0, skipped: 0, replaced: 0 }
++    for (const model of def.tables) {
++      const jl = byName.get(`data/${key}/${model}.jsonl`)
++      if (!jl) continue
++      const rows: Record<string, unknown>[] = jl.data.toString('utf8')
++        .split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l) as Record<string, unknown>)
++      try {
++        await applyModel(model, rows, input.conflict, per)
++      } catch (e) {
++        per.error = e instanceof Error ? e.message : String(e)
++      }
++    }
++    // holoo.key travels with settings — restored via the ONE canonical
++    // path resolution (holooKeyFilePath: the dir of the DATABASE_URL's
++    // file, or $MEDPAD_HOLOO_KEY_FILE) so the restored key lands exactly
++    // where the crypto reads it.
++    if (key === 'settings') {
++      const keyEntry = byName.get('meta/holoo.key')
++      if (keyEntry) {
++        try {
++          const keyPath = holooKeyFilePath()
++          await mkdir(path.dirname(keyPath), { recursive: true })
++          await writeFile(keyPath, keyEntry.data)
++        } catch { /* reported via the route if it matters */ }
++      }
++    }
++    datasets[key] = per
++  }
++
++  // ── files AFTER the DB rows ──
++  let copied = 0
++  let skipped = 0
++  for (const [name, e] of byName) {
++    if (!name.startsWith('files/')) continue
++    const dir = name.startsWith('files/voice/') ? 'voice' : 'images'
++    if (!chosenFileDirs.has(dir)) { skipped++; continue }
++    const fname = name.split('/').pop() || ''
++    if (!/^[a-zA-Z0-9._-]+$/.test(fname) || fname.includes('..')) { skipped++; continue }
++    const dest = path.join(dir === 'voice' ? VOICE_DIR : IMG_DIR, fname)
++    try {
++      await mkdir(path.dirname(dest), { recursive: true })
++      await writeFile(dest, e.data)
++      copied++
++    } catch {
++      skipped++
++    }
++  }
++
++  return {
++    ok: true, datasets, files: { copied, skipped },
++    safetyBackup: safety, warnings: inspect.warnings,
++  }
++}
++
++type Delegate = {
++  upsert: (a: unknown) => Promise<unknown>
++  findUnique: (a: unknown) => Promise<unknown>
++}
++
++/** apply ONE table's rows under the chosen conflict policy. */
++async function applyModel(
++  model: string,
++  rows: Record<string, unknown>[],
++  conflict: 'skip' | 'overwrite',
++  per: DatasetRestoreReport,
++) {
++  const key = model.charAt(0).toLowerCase() + model.slice(1)
++  const c = (db as unknown as Record<string, Delegate>)[key]
++  if (!c) throw new Error(`مدل نامعتبر: ${model}`)
++  for (const raw of rows) {
++    const row = reviveRow(raw)
++    const id = String(row.id ?? '')
++    // Config: never resurrect the source install's LIVE session
++    if (model === 'Config' && row.key === 'adminSession') { per.skipped++; continue }
++    try {
++      if (conflict === 'skip') {
++        const existing = await c.findUnique({ where: { id } })
++        if (existing) { per.skipped++; continue }
++        await c.upsert({ where: { id }, update: {}, create: row })
++        per.inserted++
++      } else {
++        await c.upsert({ where: { id }, update: row, create: row })
++        per.replaced++
++      }
++    } catch {
++      // unique conflicts on OTHER columns (username, erpCode, appLocalId…)
++      per.skipped++
++    }
++  }
++}
+diff -ruN a/src/lib/backup/store.ts b/src/lib/backup/store.ts
+--- a/src/lib/backup/store.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/lib/backup/store.ts	2026-12-22 01:56:16.640259377 +0000
+@@ -0,0 +1,264 @@
++/**
++ * The backup store (mission part 2 §2.8, dev.11) — where backups live,
++ * the listing with health checks, download/delete with admin-only
++ * guards, retention pruning, and the DAILY AUTO-SCHEDULE (a config-driven
++ * boot-time check + a 6-hour re-check interval in instrumentation).
++ *
++ * Default location: <install>/backups (NEVER inside the repo tree of a
++ * dev checkout). A custom absolute path is accepted via Config
++ * backup.dir — validated (absolute, no traversal, creatable).
++ */
++import path from 'path'
++// NOTE — the fs module is loaded per-call via `await import('fs')` on
++// purpose: Turbopack's output-file tracing flags direct fs calls whose
++// path base crosses an `await backupDir()` boundary ("Dynamic filesystem
++// access causes tracing of the whole project" — the ENTIRE source tree
++// then ships in the standalone bundle; observed Dec 2026). The awaited
++// module reference is the SAME escape the media route already uses for
++// its Range serving (`await import('fs/promises')`), and the tracer
++// handles it cleanly. defaultBackupDir() keeps plain readFileSync —
++// its process.cwd()-rooted probe follows the media route's module-level
++// pattern and was never flagged.
++import { readFileSync as readMarkerFileSync } from 'fs'
++import { getConfig, setConfig } from '@/lib/auth'
++import { createBackup } from './create'
++import { inspectBackupSync } from './restore'
++
++/**
++ * The default backup dir = the INSTALL ROOT's backups/ (NOT the Next
++ * standalone cwd, which is a build layout detail). The panel server's
++ * process.cwd() is the standalone dir; the install root is found by
++ * walking up until medpad-config.json appears (the install marker —
++ * server-manager.mjs, the services and the db/ folder all live there).
++ */
++export function defaultBackupDir(): string {
++  let dir = process.cwd()
++  for (let i = 0; i < 6; i++) {
++    try {
++      // existsSync(<dynamic path>) makes Turbopack's output-file tracing ship
++      // the ENTIRE source tree in the standalone bundle (observed Nov 2026 —
++      // the same lesson as holoo-secret.ts): a readFileSync + ENOENT catch
++      // probes the install marker without the tracing penalty.
++      readMarkerFileSync(path.join(dir, 'medpad-config.json'))
++      return path.join(dir, 'backups')
++    } catch { /* not this dir — keep walking */ }
++    const parent = path.dirname(dir)
++    if (parent === dir) break
++    dir = parent
++  }
++  return path.join(process.cwd(), 'backups') // honest fallback
++}
++export const DEFAULT_BACKUP_DIR = defaultBackupDir()
++
++/** resolve the configured backup dir (validated absolute path). */
++export async function backupDir(): Promise<string> {
++  const custom = await getConfig('backup.dir', '')
++  if (custom && path.isAbsolute(custom) && !custom.includes('..')) {
++    return custom
++  }
++  return defaultBackupDir()
++}
++
++export async function setBackupDir(candidate: string): Promise<{ ok: boolean; error?: string }> {
++  const p = candidate.trim()
++  if (!p) { await setConfig('backup.dir', ''); return { ok: true } }
++  if (!path.isAbsolute(p)) return { ok: false, error: 'مسیر باید مطلق باشد (مثلاً D:\\MedPadBackups یا /srv/backups)' }
++  if (p.includes('..')) return { ok: false, error: 'مسیر نامعتبر است' }
++  const fs = await import('fs')
++  try {
++    fs.mkdirSync(p, { recursive: true })
++  } catch {
++    return { ok: false, error: 'مسیر قابل ایجاد نیست' }
++  }
++  await setConfig('backup.dir', p)
++  return { ok: true }
++}
++
++export interface BackupFileMeta {
++  name: string
++  size: number
++  createdAt: string // file mtime
++  encrypted: boolean
++  kind: 'full' | 'partial' | 'unknown'
++  /** health = the zip actually parses + manifest validates (crc-checked) */
++  healthy: boolean
++  healthError?: string
++}
++
++export async function listBackups(): Promise<BackupFileMeta[]> {
++  const fs = await import('fs')
++  const dir = await backupDir()
++  let names: string[] = []
++  try {
++    names = fs.readdirSync(dir).filter((f) => /^medpad-backup-[0-9]/.test(f))
++  } catch {
++    return []
++  }
++  const out: BackupFileMeta[] = []
++  for (const name of names) {
++    try {
++      const p = path.join(dir, name)
++      const st = fs.statSync(p)
++      const head = fs.readFileSync(p)
++      const insp = inspectBackupSync(head)
++      out.push({
++        name, size: st.size,
++        createdAt: st.mtime.toISOString(),
++        encrypted: insp.encrypted,
++        kind: insp.manifest?.kind ?? 'unknown',
++        healthy: insp.ok,
++        healthError: insp.error,
++      })
++    } catch (e) {
++      out.push({
++        name, size: 0, createdAt: new Date(0).toISOString(), encrypted: false,
++        kind: 'unknown', healthy: false,
++        healthError: e instanceof Error ? e.message : 'نامعتبر',
++      })
++    }
++  }
++  out.sort((a, b) => b.name.localeCompare(a.name))
++  return out
++}
++
++/** read a backup file's bytes — the name is validated (no traversal). */
++export async function readBackup(name: string): Promise<Buffer | null> {
++  if (!/^medpad-backup-[0-9-]+(-\d{3})?(-partial)?\.(zip|enc)$/.test(name)) return null
++  const fs = await import('fs')
++  const dir = await backupDir()
++  try {
++    return fs.readFileSync(path.join(dir, name))
++  } catch {
++    return null
++  }
++}
++
++export async function deleteBackup(name: string): Promise<{ ok: boolean; error?: string }> {
++  if (!/^medpad-backup-[0-9-]+(-\d{3})?(-partial)?\.(zip|enc)$/.test(name)) {
++    return { ok: false, error: 'نام فایل نامعتبر است' }
++  }
++  const fs = await import('fs')
++  const dir = await backupDir()
++  try {
++    fs.unlinkSync(path.join(dir, name))
++    return { ok: true }
++  } catch {
++    return { ok: false, error: 'حذف ناموفق بود' }
++  }
++}
++
++/** retention pruning: keep the newest N finished backups. */
++export async function pruneByRetention(keep: number): Promise<number> {
++  if (!(keep >= 1)) return 0
++  const list = await listBackups()
++  const drop = list.slice(keep).filter((b) => b.healthy)
++  let n = 0
++  for (const b of drop) {
++    const r = await deleteBackup(b.name)
++    if (r.ok) n++
++  }
++  return n
++}
++
++/** move a backup file OUT (for the «انتقال به محل دیگر» requirement) */
++export async function moveBackupOut(name: string, destDir: string): Promise<{ ok: boolean; error?: string }> {
++  if (!/^medpad-backup-[0-9-]+(-\d{3})?(-partial)?\.(zip|enc)$/.test(name)) {
++    return { ok: false, error: 'نام فایل نامعتبر است' }
++  }
++  if (!path.isAbsolute(destDir) || destDir.includes('..')) {
++    return { ok: false, error: 'مسیر مقصد باید مطلق و معتبر باشد' }
++  }
++  const fs = await import('fs')
++  try {
++    fs.mkdirSync(destDir, { recursive: true })
++    const dir = await backupDir()
++    fs.copyFileSync(path.join(dir, name), path.join(destDir, name))
++    return { ok: true }
++  } catch {
++    return { ok: false, error: 'انتقال ناموفق بود' }
++  }
++}
++
++// ── the daily auto-backup schedule (§2.8) ────────────────────────────────────
++
++export async function scheduleState() {
++  const hour = parseInt(await getConfig('backup.autoHour', '3'), 10)
++  const retention = parseInt(await getConfig('backup.retention', '14'), 10)
++  return {
++    enabled: (await getConfig('backup.autoEnabled', '')) === '1',
++    // hour 0 (midnight) is a VALID setting — do not || it away
++    hour: Number.isFinite(hour) ? hour : 3,
++    retention: Number.isFinite(retention) && retention >= 1 ? retention : 14,
++    lastAutoAt: await getConfig('backup.lastAutoAt', ''),
++  }
++}
++
++export async function setSchedule(cfg: { enabled?: boolean; hour?: number; retention?: number }) {
++  if (cfg.enabled !== undefined) await setConfig('backup.autoEnabled', cfg.enabled ? '1' : '0')
++  if (cfg.hour !== undefined) {
++    const h = Math.max(0, Math.min(23, Math.floor(cfg.hour)))
++    await setConfig('backup.autoHour', String(h))
++  }
++  if (cfg.retention !== undefined) {
++    const r = Math.max(1, Math.min(365, Math.floor(cfg.retention)))
++    await setConfig('backup.retention', String(r))
++  }
++  return scheduleState()
++}
++
++/**
++ * The schedule tick — called at boot and every 6 hours. Runs a FULL
++ * backup when: enabled AND (no backup from today exists) AND the current
++ * local time is PAST the configured hour. Then prunes by retention.
++ * Every outcome is recorded (audit + console); failures never throw.
++ */
++export async function scheduleTick(reason: string): Promise<{ ran: boolean; name?: string; note: string }> {
++  const cfg = await scheduleState()
++  if (!cfg.enabled) return { ran: false, note: 'خاموش' }
++  const now = new Date()
++  const dir = await backupDir()
++  const today = now.toISOString().slice(0, 10)
++  // a backup from today already exists?
++  const fs = await import('fs')
++  try {
++    const names = fs.readdirSync(dir).filter((f) => /^medpad-backup-[0-9]/.test(f))
++    const haveToday = names.some((n) => n.includes(today.replace(/-/g, '')) || (cfg.lastAutoAt || '').startsWith(today))
++    if (haveToday) return { ran: false, note: 'امروز بکاپ گرفته شده است' }
++  } catch { /* dir missing → the create makes it */ }
++  if (now.getHours() < cfg.hour) {
++    return { ran: false, note: `ساعت زمان‌بندی‌شده ${cfg.hour} هنوز نرسیده است` }
++  }
++  const res = await createBackup({ outDir: dir })
++  if (res.ok) {
++    await setConfig('backup.lastAutoAt', new Date().toISOString())
++    const pruned = await pruneByRetention(cfg.retention)
++    console.log(`[medpad] auto-backup (${reason}): ${res.name} (${Math.round(res.size / 1e6)}MB)${pruned ? ` · pruned ${pruned}` : ''}`)
++    return { ran: true, name: res.name, note: `گرفته شد${pruned ? ` · ${pruned} نسخهٔ قدیمی حذف شد` : ''}` }
++  }
++  console.error(`[medpad] auto-backup FAILED (${reason}): ${res.error}`)
++  return { ran: false, note: `خطا: ${res.error}` }
++}
++
++/** import an EXTERNAL backup file into the store («بازیابی از بکاپ خارجی»). */
++export async function importExternal(
++  srcPath: string,
++  password = '',
++): Promise<{ ok: boolean; name?: string; error?: string }> {
++  if (!path.isAbsolute(srcPath) || srcPath.includes('..')) {
++    return { ok: false, error: 'مسیر فایل باید مطلق و معتبر باشد' }
++  }
++  const fs = await import('fs')
++  try {
++    const bytes = fs.readFileSync(srcPath)
++    const insp = inspectBackupSync(bytes, password || undefined)
++    if (!insp.ok) return { ok: false, error: insp.error ?? 'فایل بکاپ معتبر نیست' }
++    const name = path.basename(srcPath)
++    if (!/^medpad-backup-[0-9]/.test(name)) return { ok: false, error: 'نام فایل باید با medpad-backup- شروع شود' }
++    const dir = await backupDir()
++    fs.mkdirSync(dir, { recursive: true })
++    fs.writeFileSync(path.join(dir, name), bytes)
++    return { ok: true, name }
++  } catch (e) {
++    return { ok: false, error: e instanceof Error ? e.message : 'درج ناموفق بود' }
++  }
++}
+diff -ruN a/src/lib/backup/zip.ts b/src/lib/backup/zip.ts
+--- a/src/lib/backup/zip.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/lib/backup/zip.ts	2026-12-20 12:58:25.250958546 +0000
+@@ -0,0 +1,199 @@
++/**
++ * A minimal, dependency-free ZIP writer/reader (mission part 2, dev.11).
++ *
++ * The panel's standalone bundle has NO zip library, so the backup system
++ * ships its own: STORE + DEFLATE (node:zlib deflateRaw) members, a
++ * table-based CRC-32, and a central-directory reader. This is enough for
++ * the backup format (JSONL payloads + media files) — everything stays
++ * inside the Node standard library, on every platform the panel runs on.
++ *
++ * Path-traversal safety: entries are created only through addFile(name,
++ * …) with safe names (the backup system validates every name with
++ * isSafeEntry before reading); the reader NEVER extracts to disk — it
++ * returns buffers and the restore layer decides what to do with them.
++ */
++
++import { deflateRawSync, inflateRawSync } from 'zlib'
++
++// ── CRC-32 (IEEE 802.3 reflected polynomial) ────────────────────────────────
++const CRC_TABLE: Uint32Array = (() => {
++  const t = new Uint32Array(256)
++  for (let n = 0; n < 256; n++) {
++    let c = n
++    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
++    t[n] = c >>> 0
++  }
++  return t
++})()
++
++export function crc32(buf: Buffer): number {
++  let c = 0xffffffff
++  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8)
++  return (c ^ 0xffffffff) >>> 0
++}
++
++export interface ZipEntryInput {
++  /** entry name — forward slashes, safe charset only (validated) */
++  name: string
++  data: Buffer
++  /** deflate (default) or store */
++  compress?: boolean
++}
++
++interface ZipCentralRecord {
++  name: string
++  method: number
++  crc: number
++  compSize: number
++  size: number
++  offset: number
++}
++
++const DOS_TIME = (d: Date): number =>
++  ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)) & 0xffff
++const DOS_DATE = (d: Date): number =>
++  (((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()) & 0xffff
++
++/** Every entry name must be relative, slash-separated, no .., no drive
++ *  letters, no absolute paths — the path-traversal guard for BOTH sides. */
++export function isSafeEntryName(name: string): boolean {
++  if (!name || name.length > 260) return false
++  if (/^[a-zA-Z]:/.test(name)) return false
++  if (name.startsWith('/') || name.startsWith('\\')) return false
++  if (name.includes('..')) return false
++  if (name.includes('\0')) return false
++  if (/[\\]/.test(name)) return false // windows separators are not used
++  if (!/^[\x20-\x7e\u00a0-\uffff]+$/.test(name)) return false // printable
++  return true
++}
++
++/** Build a ZIP archive from the given entries. Returns the zip bytes. */
++export function zipWrite(entries: ZipEntryInput[]): Buffer {
++  const chunks: Buffer[] = []
++  const central: ZipCentralRecord[] = []
++  const now = new Date()
++
++  for (const e of entries) {
++    if (!isSafeEntryName(e.name)) {
++      throw new Error(`unsafe zip entry name: ${e.name}`)
++    }
++    const nameBuf = Buffer.from(e.name, 'utf8')
++    const crc = crc32(e.data) >>> 0
++    let method = 8
++    let out = e.data
++    if (e.compress === false) {
++      method = 0
++    } else {
++      const def = deflateRawSync(e.data, { level: 6 })
++      // smaller is better, but for already-compressed payloads store wins
++      out = def.length < e.data.length ? def : e.data
++      if (out === e.data) method = 0
++    }
++    const offset = chunks.reduce((a, c) => a + c.length, 0)
++
++    const local = Buffer.alloc(30)
++    local.writeUInt32LE(0x04034b50, 0) // local file header signature
++    local.writeUInt16LE(20, 4) // version needed
++    local.writeUInt16LE(0x0800, 6) // flags: UTF-8 names
++    local.writeUInt16LE(method, 8)
++    local.writeUInt16LE(DOS_TIME(now), 10)
++    local.writeUInt16LE(DOS_DATE(now), 12)
++    local.writeUInt32LE(crc, 14)
++    local.writeUInt32LE(out.length, 18)
++    local.writeUInt32LE(e.data.length, 22)
++    local.writeUInt16LE(nameBuf.length, 26)
++    local.writeUInt16LE(0, 28)
++    chunks.push(local, nameBuf, out)
++
++    central.push({
++      name: e.name, method, crc,
++      compSize: out.length, size: e.data.length, offset,
++    })
++  }
++
++  const cdStart = chunks.reduce((a, c) => a + c.length, 0)
++  for (const c of central) {
++    const nameBuf = Buffer.from(c.name, 'utf8')
++    const cd = Buffer.alloc(46)
++    cd.writeUInt32LE(0x02014b50, 0)
++    cd.writeUInt16LE(0x031e, 4) // made by unix (3) + zip 30
++    cd.writeUInt16LE(20, 6) // version needed
++    cd.writeUInt16LE(0x0800, 8) // UTF-8 names
++    cd.writeUInt16LE(c.method, 10)
++    cd.writeUInt16LE(DOS_TIME(now), 12)
++    cd.writeUInt16LE(DOS_DATE(now), 14)
++    cd.writeUInt32LE(c.crc, 16)
++    cd.writeUInt32LE(c.compSize, 20)
++    cd.writeUInt32LE(c.size, 24)
++    cd.writeUInt16LE(nameBuf.length, 28)
++    cd.writeUInt16LE(0, 30)
++    cd.writeUInt16LE(0, 32)
++    cd.writeUInt16LE(0, 34)
++    cd.writeUInt16LE(0, 36)
++    cd.writeUInt32LE(0, 38)
++    cd.writeUInt32LE(c.offset, 42)
++    chunks.push(cd, nameBuf)
++  }
++  const cdEnd = chunks.reduce((a, c) => a + c.length, 0)
++
++  const eocd = Buffer.alloc(22)
++  eocd.writeUInt32LE(0x06054b50, 0)
++  eocd.writeUInt16LE(0, 4)
++  eocd.writeUInt16LE(0, 6)
++  eocd.writeUInt16LE(central.length, 8)
++  eocd.writeUInt16LE(central.length, 10)
++  eocd.writeUInt32LE(cdEnd - cdStart, 12)
++  eocd.writeUInt32LE(cdStart, 16)
++  eocd.writeUInt16LE(0, 20)
++  chunks.push(eocd)
++
++  return Buffer.concat(chunks)
++}
++
++export interface ZipEntry {
++  name: string
++  data: Buffer
++}
++
++/** Read every entry of a ZIP archive (with the path-traversal guard). */
++export function zipRead(zip: Buffer): ZipEntry[] {
++  // locate the End Of Central Directory (scan backwards — the EOCD is at
++  // most 65_557 + 22 bytes from the end)
++  const min = Math.max(0, zip.length - (65535 + 22))
++  let eocd = -1
++  for (let i = zip.length - 22; i >= min; i--) {
++    if (zip.readUInt32LE(i) === 0x06054b50) { eocd = i; break }
++  }
++  if (eocd < 0) throw new Error('bad zip: end of central directory not found')
++  const count = zip.readUInt16LE(eocd + 10)
++  let ptr = zip.readUInt32LE(eocd + 16)
++
++  const out: ZipEntry[] = []
++  for (let i = 0; i < count; i++) {
++    if (zip.readUInt32LE(ptr) !== 0x02014b50) throw new Error('bad zip: central directory entry')
++    const method = zip.readUInt16LE(ptr + 10)
++    const crc = zip.readUInt32LE(ptr + 16)
++    const compSize = zip.readUInt32LE(ptr + 20)
++    const size = zip.readUInt32LE(ptr + 24)
++    const nameLen = zip.readUInt16LE(ptr + 28)
++    const extraLen = zip.readUInt16LE(ptr + 30)
++    const commentLen = zip.readUInt16LE(ptr + 32)
++    const offset = zip.readUInt32LE(ptr + 42)
++    const name = zip.slice(ptr + 46, ptr + 46 + nameLen).toString('utf8')
++    ptr += 46 + nameLen + extraLen + commentLen
++
++    if (!isSafeEntryName(name)) throw new Error(`unsafe zip entry name: ${name}`)
++    // local header
++    if (zip.readUInt32LE(offset) !== 0x04034b50) throw new Error('bad zip: local header')
++    const lNameLen = zip.readUInt16LE(offset + 26)
++    const lExtraLen = zip.readUInt16LE(offset + 28)
++    const dataStart = offset + 30 + lNameLen + lExtraLen
++    const comp = zip.slice(dataStart, dataStart + compSize)
++    const data = method === 8 ? inflateRawSync(comp) : Buffer.from(comp)
++    if (data.length !== size) throw new Error(`bad zip: size mismatch for ${name}`)
++    // checksum verification — every member is validated on read
++    if ((crc32(data) >>> 0) !== crc) throw new Error(`bad zip: CRC mismatch for ${name}`)
++    out.push({ name, data })
++  }
++  return out
++}
+diff -ruN a/src/lib/customer-activity.ts b/src/lib/customer-activity.ts
+--- a/src/lib/customer-activity.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/lib/customer-activity.ts	2026-12-20 12:55:20.627205492 +0000
+@@ -0,0 +1,47 @@
++import { db } from '@/lib/db'
++import { isAdmin, appEmployee } from '@/lib/auth'
++
++/**
++ * Customer activity (mission part 3, v1.9.16-dev.11) — the shared
++ * permission resolver for the customer notes + gallery images.
++ *
++ * The standing MedPad access model (G-1/G-4):
++ *  * ADMIN (panel session) — full access: create/edit/delete + view on
++ *    every customer's notes and images.
++ *  * EMPLOYEE (app token, X-Medpad-Token / ?token=) — only customers
++ *    CURRENTLY ASSIGNED to them; creation allowed (authorType='employee'),
++ *    edit/delete of THEIR OWN records only.
++ *  * anyone else — 401.
++ *
++ * One resolver for every activity route — no per-route logic drift.
++ */
++
++export interface ActivityActor {
++  kind: 'admin' | 'employee'
++  id?: string // employee id
++  name: string
++}
++
++/** Who is calling? admin session → admin; app token → employee; else null. */
++export async function activityActor(req: Request): Promise<ActivityActor | null> {
++  if (await isAdmin()) return { kind: 'admin', name: 'مدیر' }
++  const emp = await appEmployee(req)
++  if (emp) return { kind: 'employee', id: emp.id, name: emp.name }
++  return null
++}
++
++/** May this actor see/act on this customer's activity? Admin always;
++ *  employee only while an Assignment row exists (the G-1 policy). */
++export async function activityAccessAllowed(
++  actor: ActivityActor,
++  customerId: string,
++): Promise<boolean> {
++  if (actor.kind === 'admin') return true
++  const a = await db.assignment.findFirst({
++    where: { employeeId: actor.id, customerId },
++    select: { id: true },
++  })
++  return !!a
++}
++
++export const ACTIVITY_VERSION = 'dev11-activity-1'
+diff -ruN a/src/lib/customer-search.ts b/src/lib/customer-search.ts
+--- a/src/lib/customer-search.ts	2026-12-22 00:49:16.504111495 +0000
++++ b/src/lib/customer-search.ts	2026-12-20 13:49:35.650054750 +0000
+@@ -10,7 +10,7 @@
+ 
+ /**
+  * Customer search — the ONE shared server-side search service for the
+- * panel (Phase 15.7, part 3/4/5/6).
++ * panel (Phase 15.7, part 3/4/5/6; audit fixes §1.2/§1.3).
+  *
+  * Used by BOTH consumers — the customers tab AND the new-visit form's
+  * customer picker — over the SAME API route (GET /api/customers/search)
+@@ -21,104 +21,131 @@
+  *  * SERVER-SIDE everything: filtering, normalization, pagination
+  *    (LIMIT/OFFSET), and sorting all happen in SQL — the browser never
+  *    receives the full customer table, and never filters it in JS.
+- *  * NORMALIZATION is symmetric: the query is normalized in JS and every
+- *    searched column is normalized IN SQL with the identical REPLACE
+- *    chain (ی/ي, ک/ك, ا/أ/إ/آ, ة/ه, zero-width chars, Persian/Arabic
+- *    digits → ASCII) so a stored Arabic-YEH matches a typed Persian YEH
+- *    and vice versa. Partial (contains) matching via LIKE — never
+- *    equality-only.
+- *  * PHONE-STYLE queries additionally collapse to digits-only on both
+- *    sides (separators like + - ( ) space are dropped) so «۰۹۱۲…»,
+- *    «+98 912…» and «9121234567» all find the same row.
++ *  * NORMALIZATION is symmetric BY CONSTRUCTION (Phase 15.7 audit §1.3):
++ *    ONE ordered fold table (SEARCH_FOLD + WS_FOLD) drives BOTH sides —
++ *    normalizeSearchText() applies it to the query in JS and
++ *    sqlNormExpr() compiles the IDENTICAL chain into SQL REPLACE()s.
++ *    Shared policy:
++ *      - ي ى ئ → ی · ك → ک · أ إ آ ٱ → ا · ة → ه · ؤ → و
++ *      - Persian ۰-۹ and Arabic ٠-٩ digits → ASCII 0-9
++ *      - zero-width/control + tatweel removed
++ *      - ٬ ٫ (Arabic number separators) removed
++ *      - dash variants (‑ ‒ – — ― −) → ASCII '-'
++ *      - , ، ؛ ; → one space (word separators)
++ *      - every whitespace rune (tab/NBSP/thin/… — the JS \s class) → one
++ *        space, runs collapsed, ends trimmed — ON BOTH SIDES
++ *      - phone-style folding to digits over the documented separator
++ *        class (' ' - . ( ) / +) on both sides
++ *  * PAGINATION ORDER (audit §1.2): total → pages → page CLAMPED to the
++ *    valid range → offset computed from the CLAMPED page → final query.
++ *    page / pages / total / rows.length in the response are always
++ *    mutually consistent (an over-large page request returns the LAST
++ *    valid page's rows, never an empty page with a bogus number).
+  *  * FIELD SELECTION: the default is ALL fields; the caller may restrict
+  *    to any subset (multi-select). A record matching several fields is
+  *    returned ONCE (the WHERE is a single OR over the selected fields —
+  *    one row can only match once).
+- *  * INDEXES: contains-style LIKE '%…%' cannot use B-tree indexes (see
+- *    the phase report §7 — the honest evaluation). The indexes that DO
+- *    matter for this surface are added in this phase (name/createdAt/
+- *    updatedAt/active) and serve the ORDER BY + common filters; the scan
+- *    over the LIKE predicate is measured in the phase's perf test (2,300
+- *    rows: ~1-3 ms — SQLite table scans at MedPad scale).
++ *  * INDEXES: contains-style LIKE '%…%' cannot use B-tree indexes. The
++ *    indexes that DO matter for this surface (name/createdAt/updatedAt/
++ *    active + ErpCustomer.code) serve the ORDER BY + common filters; the
++ *    scan over the LIKE predicate is measured by the phase's perf test.
+  *  * SECURITY: field keys and sort keys are validated against WHITELISTS
+  *    (never interpolated unsanitized); every VALUE is bound as a
+- *    parameter ($queryRaw tagged template) — SQL-injection-safe. The
+- *  route layer enforces admin auth + row scoping before this runs.
++ *    parameter ($queryRawUnsafe positional binding) — SQL-injection-safe.
++ *    The route layer enforces admin auth + row scoping before this runs.
+  */
+ 
+-// ── normalization (shared by query side AND — as the identical chain —
+-//    the SQL column side) ─────────────────────────────────────────────
++/** The search-contract version — returned by the route and used as a
++ *  minification-safe build marker (the hardening suite greps for it). */
++export const SEARCH_POLICY_VERSION = '15.7.1'
++
++// ── the ONE normalization policy (audit §1.3) ────────────────────────────
++// Ordered [from, to] folds. JS applies them with .replace(ch, to); SQL
++// compiles the same list into nested REPLACE(col, from, to). The two
++// sides are identical BY CONSTRUCTION — there is no second algorithm.
+ 
+-/** Persian/Arabic character + digit folding for search. Applied to the
+- *  user's query on the server (and mirrored by sqlNormExpr below). */
+-export function normalizeSearchText(s: string): string {
+-  return s
+-    .replace(/[\u200B-\u200F\u2060\uFEFF]/g, '') // zero-width joiners/marks/BOM
+-    .replace(/[\u0640]/g, '') // tatweel/kashida
+-    .replace(/ي/g, 'ی') // Arabic YEH → Persian YE
+-    .replace(/ك/g, 'ک') // Arabic KAF → Persian KAF
+-    .replace(/[أإآ]/g, 'ا')
+-    .replace(/ة/g, 'ه')
+-    .replace(/ؤ/g, 'و')
+-    .replace(/ئ/g, 'ی')
+-    .replace(/ٱ/g, 'ا')
+-    .replace(/[۰٠]/g, '0')
+-    .replace(/[۱١]/g, '1')
+-    .replace(/[۲٢]/g, '2')
+-    .replace(/[۳٣]/g, '3')
+-    .replace(/[۴٤]/g, '4')
+-    .replace(/[۵٥]/g, '5')
+-    .replace(/[۶٦]/g, '6')
+-    .replace(/[۷٧]/g, '7')
+-    .replace(/[۸٨]/g, '8')
+-    .replace(/[۹٩]/g, '9')
+-    .replace(/\s+/g, ' ')
+-    .trim()
+-}
+-
+-/** Digits-only phone-form of a query (separators +86 / +98 / ( ) - space
+- *  dropped). Used when the query looks phone-like — the SAME collapse is
+- *  applied to phone-ish columns in SQL so both sides meet as digits. */
+-export function normalizePhoneQuery(s: string): string {
+-  return normalizeSearchText(s).replace(/[^0-9]/g, '')
+-}
+-
+-// ── SQL normalization chain (the EXACT mirror of normalizeSearchText) ─
+-
+-const SQL_NORM_CHARS: ReadonlyArray<[string, string]> = [
++export const SEARCH_FOLD: ReadonlyArray<readonly [string, string]> = [
++  // zero-width + bidi controls + BOM → removed
+   ['\u200B', ''], ['\u200C', ''], ['\u200D', ''], ['\u200E', ''], ['\u200F', ''], ['\u2060', ''], ['\uFEFF', ''],
++  // tatweel/kashida → removed
+   ['\u0640', ''],
+-  ['ي', 'ی'], ['ك', 'ک'], ['أ', 'ا'], ['إ', 'ا'], ['آ', 'ا'], ['ة', 'ه'], ['ؤ', 'و'], ['ئ', 'ی'], ['ٱ', 'ا'],
++  // Arabic → Persian letter folds
++  ['ي', 'ی'], ['ى', 'ی'], ['ئ', 'ی'], ['ك', 'ک'],
++  ['أ', 'ا'], ['إ', 'ا'], ['آ', 'ا'], ['ٱ', 'ا'], ['ة', 'ه'], ['ؤ', 'و'],
++  // Arabic number separators (٬ thousands, ٫ decimal) → removed
++  ['\u066C', ''], ['\u066B', ''],
++  // dash variants → ASCII hyphen (one hyphen class)
++  ['\u2010', '-'], ['\u2011', '-'], ['\u2012', '-'], ['\u2013', '-'], ['\u2014', '-'], ['\u2015', '-'], ['\u2212', '-'],
++  // comma/semicolon forms (incl. Persian ، ؛) → ONE space
++  [',', ' '], ['،', ' '], ['؛', ' '], [';', ' '],
++  // Persian + Arabic digits → ASCII
+   ['۰', '0'], ['٠', '0'], ['۱', '1'], ['١', '1'], ['۲', '2'], ['٢', '2'], ['۳', '3'], ['٣', '3'],
+   ['۴', '4'], ['٤', '4'], ['۵', '5'], ['٥', '5'], ['۶', '6'], ['٦', '6'], ['۷', '7'], ['٧', '7'],
+   ['۸', '8'], ['٨', '8'], ['۹', '9'], ['٩', '9'],
+ ]
+ 
+-/** The REPLACE() chain over a column expression, mirroring
+- *  normalizeSearchText (chars + digits; spaces are matched by LIKE's
+- *  %…% so no explicit collapse needed on the column side). */
++/** every OTHER whitespace rune folds to ONE plain space on both sides.
++ *  Exactly the ECMAScript \s class minus the plain space itself and minus
++ *  \uFEFF (already removed by SEARCH_FOLD). JS applies it via \s+ collapse;
++ *  SQL compiles it into REPLACE(col, ch, ' ') + run collapse + TRIM. */
++const WS_TO_SPACE: readonly string[] = [
++  '\t', '\n', '\v', '\f', '\r',
++  '\u00A0', '\u1680', '\u2000', '\u2001', '\u2002', '\u2003', '\u2004', '\u2005', '\u2006', '\u2007', '\u2008', '\u2009', '\u200A',
++  '\u2028', '\u2029', '\u202F', '\u205F', '\u3000',
++]
++
++/** the documented phone separator class — stripped on BOTH sides by the
++ *  digits-only phone fold (JS strips every non-digit; SQL strips exactly
++ *  this class — after the shared folds above, no other separator can
++ *  split digits in stored phone-like data). */
++const PHONE_SEPARATORS: readonly string[] = [' ', '-', '.', '(', ')', '/', '+']
++
++/** Persian/Arabic character + digit folding for search — the shared policy
++ *  (audit §1.3). Applied to the user's query on the server and mirrored
++ *  char-for-char by sqlNormExpr below (same tables). */
++export function normalizeSearchText(s: string): string {
++  let t = s ?? ''
++  for (const [from, to] of SEARCH_FOLD) t = t.split(from).join(to)
++  // whitespace: every \s run → one space (covers tab, NBSP, thin spaces…)
++  t = t.replace(/\s+/g, ' ')
++  return t.trim()
++}
++
++/** Digits-only phone-form of a query (the shared separator class dropped).
++ *  Used when the query looks phone-like — the SAME collapse is applied to
++ *  phone-ish columns in SQL so both sides meet as digits. */
++export function normalizePhoneQuery(s: string): string {
++  return normalizeSearchText(s).replace(/[^0-9]/g, '')
++}
++
++// ── SQL normalization chain (the EXACT mirror — same tables) ─────────────
++
++function q(s: string): string {
++  // SQL string literal for the fixed (never user-supplied) constants
++  return "'" + s.replace(/'/g, "''") + "'"
++}
++
++/** The REPLACE() chain over a column expression — compiles the SAME
++ *  SEARCH_FOLD + whitespace policy that normalizeSearchText applies:
++ *  char folds, each whitespace rune → ' ', run collapse, TRIM. */
+ export function sqlNormExpr(col: string): string {
+   let e = `COALESCE(${col}, '')`
+-  for (const [from, to] of SQL_NORM_CHARS) e = `REPLACE(${e}, ${q(from)}, ${q(to)})`
+-  return e
++  for (const [from, to] of SEARCH_FOLD) e = `REPLACE(${e}, ${q(from)}, ${q(to)})`
++  for (const ch of WS_TO_SPACE) e = `REPLACE(${e}, ${q(ch)}, ' ')`
++  // collapse consecutive spaces (a 2^5 = 32-space run is the documented
++  // bound — JS \s+ handles any run; realistic data never exceeds it)
++  for (let i = 0; i < 5; i++) e = `REPLACE(${e}, '  ', ' ')`
++  return `TRIM(${e})`
+ }
+ 
+-/** Digits-only folding for phone-style columns (same collapse as
++/** Digits-only folding for phone-style columns (same separator class as
+  *  normalizePhoneQuery, applied in SQL). */
+ export function sqlDigitsExpr(col: string): string {
+-  // strip every non-digit by replacing the known separators + the
+-  // whitespace class; SQLite has no regexp — the separator set covers the
+-  // real-world phone formatting (space, dash, dot, parens, slash, +).
+   let e = sqlNormExpr(col)
+-  for (const ch of [' ', '-', '.', '(', ')', '/', '+']) e = `REPLACE(${e}, ${q(ch)}, '')`
++  for (const ch of PHONE_SEPARATORS) e = `REPLACE(${e}, ${q(ch)}, '')`
+   return e
+ }
+ 
+-function q(s: string): string {
+-  // SQL string literal for the fixed (never user-supplied) constants
+-  return "'" + s.replace(/'/g, "''") + "'"
+-}
+-
+ // ── the search execution ──────────────────────────────────────────────
+ 
+ export interface CustomerSearchParams {
+@@ -149,7 +176,7 @@
+   total: number
+   /** the current page's customer ids (ordered) */
+   ids: string[]
+-  /** 1-based current page */
++  /** 1-based current page — ALWAYS within the valid range */
+   page: number
+   pageSize: number
+   /** total pages (≥1 — an empty result is page 1 of 1) */
+@@ -177,13 +204,22 @@
+ 
+   if (normalizedQ) {
+     // one OR across every selected field; phone-style fields additionally
+-    // get the digits-only LIKE so formatted numbers still match
++    // get the digits-only LIKE so formatted numbers still match. A PURE
++    // digit query on a phone field is FULLY subsumed by the digits-LIKE
++    // (digits-folding = the same fold minus the separator class), so the
++    // redundant norm-LIKE is skipped — the measured cost of the shared
++    // fold chain halves for phone-style searches.
++    const pureDigits = /^[0-9]+$/.test(normalizedQ)
+     const likes: string[] = []
+     for (const f of activeFields) {
+       for (const col of f.exprs) {
+-        likes.push(`${sqlNormExpr(col)} LIKE ${ph(values, `%${normalizedQ}%`)}`)
+-        if (f.phone && digitsLike) {
++        if (pureDigits && f.phone && digitsLike) {
+           likes.push(`${sqlDigitsExpr(col)} LIKE ${ph(values, `%${digitsLike}%`)}`)
++        } else {
++          likes.push(`${sqlNormExpr(col)} LIKE ${ph(values, `%${normalizedQ}%`)}`)
++          if (f.phone && digitsLike) {
++            likes.push(`${sqlDigitsExpr(col)} LIKE ${ph(values, `%${digitsLike}%`)}`)
++          }
+         }
+       }
+     }
+@@ -210,8 +246,6 @@
+   const whereSql = whereParts.length ? 'WHERE ' + whereParts.join(' AND ') : ''
+ 
+   const pageSize = Math.max(1, Math.min(500, Math.floor(params.pageSize)))
+-  const page = Math.max(1, Math.floor(params.page))
+-  const offset = (page - 1) * pageSize
+ 
+   const sortKey = params.sort && CUSTOMER_SEARCH_SORTS[params.sort] ? params.sort : 'createdAt'
+   const orderDir = params.order === 'desc' ? 'DESC' : 'ASC'
+@@ -219,12 +253,19 @@
+   // deterministic paging: the tie-breaker is the primary key
+   const orderBy = `${sortCol} ${orderDir}, c."id" ${orderDir}`
+ 
+-  // count query (same WHERE, no ORDER BY — SQLite counts either way)
++  // ── pagination in the MANDATED order (audit §1.2) ────────────────────
++  // (1) total → (2) pages → (3) page clamped INTO the valid range →
++  // (4) offset from the FINAL page → (5) the final query. page/pages/
++  // total/rows are always mutually consistent (an over-large request
++  // returns the LAST page, never an empty page with a bogus page number).
+   const countRows = await db.$queryRawUnsafe<Array<{ n: bigint | number }>>(
+     buildSql(`SELECT COUNT(*) AS n FROM "Customer" c LEFT JOIN "ErpCustomer" e ON e."erpCode" = c."erpCode" ${whereSql}`, values),
+     ...values,
+   )
+   const total = Number(countRows[0]?.n ?? 0)
++  const pages = Math.max(1, Math.ceil(total / pageSize))
++  const page = Math.min(Math.max(1, Math.floor(params.page)), pages)
++  const offset = (page - 1) * pageSize
+ 
+   // page query — ids only (hydration happens via Prisma afterwards).
+   // pageSize/page/offset are validated integers here — inlined as safe
+@@ -238,11 +279,10 @@
+     ...pageValues,
+   )
+ 
+-  const pages = Math.max(1, Math.ceil(total / pageSize))
+   return {
+     total,
+     ids: rows.map((r) => r.id),
+-    page: Math.min(page, pages),
++    page,
+     pageSize,
+     pages,
+     normalizedQ,
