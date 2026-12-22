@@ -69,8 +69,12 @@ echo "==== [15/16] dev.11 customer notes/images G-1 matrix (Task 84 rebuild) ===
 bash "$HERE/test-customer-activity.sh" ${PKG:+"$PKG"} || RC=1
 echo "==== [16/16] dev.11 app-side advanced search backend (Task 84 rebuild) ===="
 bash "$HERE/test-app-search.sh" ${PKG:+"$PKG"} || RC=1
-echo "==== [17/17] phase 17 GetCustPay root-cause (Task 85 / v1.9.16-dev.12) ===="
+echo "==== [17/19] phase 17 GetCustPay root-cause (Task 85 / v1.9.16-dev.12) ===="
 bash "$HERE/test-holoo-phase17.sh" ${PKG:+"$PKG"} || RC=1
+echo "==== [18/19] phase 18 stored norm-column layer + fast/legacy engine (Task 86 / v1.9.16-dev.13) ===="
+bash "$HERE/test-customer-search18.sh" ${PKG:+"$PKG"} || RC=1
+echo "==== [19/19] phase 18 customer-search UX + standalone results page in a real browser (Task 86) ===="
+bash "$HERE/test-customer-search18-browser.sh" ${PKG:+"$PKG"} || RC=1
 
 echo ""
 if [ "$RC" = "0" ]; then echo "ALL-SUITES-PASS"; else echo "SOME-SUITES-FAILED"; fi
