@@ -27,7 +27,7 @@ android {
         // default + a one-shot opposite-scheme retry). versionCode strictly
         // increased from 29.
         versionCode = 30
-        versionName = "1.9.16-dev.11"
+        versionName = "1.9.16-dev.12"
     }
 
     // ─── Signing (audit phase 2 hardening) ─────────────────────────────
