@@ -84,3 +84,12 @@
 | ۶ | سیاست شاخهٔ `main` | باز — ادغام develop → main فقط توسط مالک (ایجنت هرگز main را تغییر نمی‌دهد) |
 | ۷ | کلید امضای ریلیز بعدی | همین زنجیرهٔ `6b9cbb49…` (فایل keystore نزد مالک + کپی سندباکس) یا کلید رسمی مالک |
 | ۸ | مسیر فاکتور هلو | باز — معلق به نتیجهٔ کاوش ۳۰s مالک؛ در صورت timeout: بررسی نسل facture (مستندات §۲.۱ گزارش فاز ۱۵) با پشتیبانی هلو |
+
+## v1.9.16-dev.13 (Task 86 — Dec 22 شب) — انتشار واقعی و راستی‌آزمایی‌شده
+
+- **پیش‌نیاز:** کامیت‌های develop `b686c56` (feat فاز۱۸+باندل) → `8f435d7` (تست‌ها) → `23bd99c` (نسخه‌ها؛ Android vCode **31**) → `ee8dc77` (docs Task 86 + گزارش DEV13)؛ push خالص `2137849→ee8dc77` بدون force-push؛ **main دست‌نخورده `8db3319`** (سرتاسر سشن).
+- **Pre-release id 493604278** · tag `v1.9.16-dev.13` (ساخته‌شده توسط API روی develop) → **دقیقاً روی کامیت انتشار `ee8dc77`** · `target_commitish=develop` ✓ (طبق الزام مأموریت).
+- **۵ asset:** `MedPad-offline-1.9.16-dev.13.zip` (۱۴۷٬۲۲۴٬۴۰۱ بایت · ۳٬۸۰۵ مدخل شامل پوشه‌ها · unzip -t سالم · رشته‌های نسخه هماهنگ dev.13 · install.bat CRLF=۱۹۲×/۰ · جاروی امنیتی پاک — بدون holoo.key/custom.db/.env/keystore؛ فقط نام الگوی PAT در جمله‌های تاریخی WORKLOG) · `MedPad-1.9.16-dev.13.apk` (۹٬۳۷۱,۹۵۰ بایت · vCode 31 · apksigner **v2 VERIFIED** کلید Debug زنجیرهٔ dev.1-6 · zipalign ✓) · `DEV13-MISSION-REPORT-fa.md` · `SHA256SUMS.txt` · `SHA1SUMS.txt`.
+- **SHA-256 (محلی == digest رسمی گیت‌هاب):** ZIP `a61a174513ef741f9a43581c0805a0acd344d773e9edcb05648ec429e6ecc6f5` · APK `dd3cb22502256bf9b327460135fae861e26c25748e0e011ed20bd81c2dbbccaa` · گزارش `8f27a0059c0b49dc0b46e569d803ec862a12ed8c937323b9895f76e160ffad2f`.
+- **دانلود-برگشتی:** هر ۵ asset از خود GitHub دانلود و **بایت‌به‌بایت یکسان** + هر دو هش مطابق ✓.
+- تگ/ریلیز dev.12 دست‌نخورده ماند؛ rگرسیون کامل ۱۹ سوئیت (سجل در WORKLOG Task 86).
