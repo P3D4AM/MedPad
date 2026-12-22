@@ -33,28 +33,33 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 PKG="${1:-}"
 RC=0
 
-echo "==== [1/11] process safety ===="
+echo "==== [1/13] process safety ===="
 node "$HERE/test-process-safety.mjs" || RC=1
-echo "==== [2/11] wizard security ===="
+echo "==== [2/13] wizard security ===="
 node "$HERE/test-wizard-security.mjs" ${PKG:+"$PKG"} || RC=1
-echo "==== [3/11] realtime security ===="
+echo "==== [3/13] realtime security ===="
 node "$HERE/test-realtime-security.mjs" ${PKG:+"$PKG"} || RC=1
-echo "==== [4/11] full v1.9.12 suite ===="
+echo "==== [4/13] full v1.9.12 suite ===="
 bash "$HERE/test-v1912.sh" ${PKG:+"$PKG"} || RC=1
-echo "==== [5/11] functional core (phase 1 / task 1) ===="
+echo "==== [5/13] functional core (phase 1 / task 1) ===="
 bash "$HERE/test-functional-core.sh" ${PKG:+"$PKG"} || RC=1
-echo "==== [6/11] remediation (phase 1 / task 2) ===="
+echo "==== [6/13] remediation (phase 1 / task 2) ===="
 bash "$HERE/test-remediation.sh" ${PKG:+"$PKG"} || RC=1
-echo "==== [7/11] mission 12 (Nov 2026) ===="
+echo "==== [7/13] mission 12 (Nov 2026) ===="
 bash "$HERE/test-mission12.sh" ${PKG:+"$PKG"} || RC=1
-echo "==== [8/11] customer 360 (phase 1) ===="
+echo "==== [8/13] customer 360 (phase 1) ===="
 bash "$HERE/test-customer360.sh" ${PKG:+"$PKG"} || RC=1
-echo "==== [9/11] settings center (phase 4) ===="
+echo "==== [9/13] settings center (phase 4) ===="
 bash "$HERE/test-settings-center.sh" ${PKG:+"$PKG"} || RC=1
-echo "==== [10/11] p156 workdir safety (phase 15.6.1 audit fix 1) ===="
+echo "==== [10/13] p156 workdir safety (phase 15.6.1 audit fix 1) ===="
 bash "$HERE/test-p156-workdir-safety.sh" ${PKG:+"$PKG"} || RC=1
-echo "==== [11/11] p1561 dev.8→current upgrade preservation (phase 15.6.1 task 5) ===="
+echo "==== [11/13] p1561 dev.8→current upgrade preservation (phase 15.6.1 task 5) ===="
 bash "$HERE/test-p1561-upgrade.sh" ${PKG:+"$PKG"} || RC=1
+
+echo "==== [12/13] customer search 15.7.1 audit fixes ===="
+bash "$HERE/test-customer-search1571.sh" ${PKG:+"$PKG"} || RC=1
+echo "==== [13/13] customer search UI in real browser (15.7.1 audit 1.1/1.5; honest SKIP without playwright) ===="
+bash "$HERE/test-customer-search-ui-browser.sh" ${PKG:+"$PKG"} || RC=1
 
 echo ""
 if [ "$RC" = "0" ]; then echo "ALL-SUITES-PASS"; else echo "SOME-SUITES-FAILED"; fi

@@ -1,0 +1,270 @@
+diff --git a/src/components/panel/CustomerSearchPicker.tsx b/src/components/panel/CustomerSearchPicker.tsx
+index 0bada57..e8cba50 100644
+--- a/src/components/panel/CustomerSearchPicker.tsx
++++ b/src/components/panel/CustomerSearchPicker.tsx
+@@ -116,26 +116,41 @@ export default function CustomerSearchPicker({
+     [q, fields, extraQuery],
+   )
+ 
+-  // debounced 300 ms search on q/fields change (page resets to 1)
++  // ── audit fix 1.1 (Phase 15.7.1): ONE search-trigger effect. The two
++  // previous effects BOTH listed `open`, so every open fired the SAME
++  // search TWICE — instantly (page effect) and again 300 ms later (the
++  // debounce effect): the independent audit's "duplicate-request double
++  // loop". This single effect classifies each render's change and fires
++  // exactly ONE fetch: open/page transitions are instant; q/fields
++  // changes are debounced 300 ms and reset the page to 1.
++  const prevSearchRef = useRef<{ q: string; fields: string[]; page: number; open: boolean } | null>(null)
+   useEffect(() => {
+-    if (!open) return
++    const cur = { q, fields, page, open }
++    const prev = prevSearchRef.current
++    prevSearchRef.current = cur
++    if (!open) {
++      if (timerRef.current) clearTimeout(timerRef.current)
++      return
++    }
++    const querySideChanged =
++      prev !== null && (prev.q !== q || prev.fields !== fields)
++    if (querySideChanged) {
++      if (timerRef.current) clearTimeout(timerRef.current)
++      timerRef.current = setTimeout(() => {
++        timerRef.current = null
++        if (page !== 1) setPage(1) // the page transition below fetches
++        else void doSearch(1)
++      }, 300)
++      return
++    }
++    // the first open, a reopen, or a page navigation — instant + single
+     if (timerRef.current) clearTimeout(timerRef.current)
+-    timerRef.current = setTimeout(() => {
+-      if (page !== 1) setPage(1)
+-      else void doSearch(1)
+-    }, 300)
++    void doSearch(page)
+     return () => {
+       if (timerRef.current) clearTimeout(timerRef.current)
+     }
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+-  }, [q, fields, open])
+-
+-  // page navigation + the initial open (instant)
+-  useEffect(() => {
+-    if (!open) return
+-    void doSearch(page)
+-    // eslint-disable-next-line react-hooks/exhaustive-deps
+-  }, [page, open])
++  }, [q, fields, page, open])
+ 
+   // close on outside click
+   useEffect(() => {
+diff --git a/src/components/panel/CustomersTab.tsx b/src/components/panel/CustomersTab.tsx
+index 5c8f5ce..cfbb5c2 100644
+--- a/src/components/panel/CustomersTab.tsx
++++ b/src/components/panel/CustomersTab.tsx
+@@ -244,32 +244,53 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+     [query, searchFields, page, pageSize, sort, order, fType, fActive, fEmp, fCity],
+   )
+ 
+-  // debounced auto-search on ANY filter/search input change (NOT page —
+-  // page clicks are instant). Filter changes reset to page 1.
++  // ── audit fix 1.1 (Phase 15.7.1): ONE search-trigger effect (was TWO
++  // overlapping loops — every tab MOUNT fired the same search twice: the
++  // page effect instantly AND the debounce effect again 300 ms later; the
++  // independent audit's "duplicate-request double loop"). Classification
++  // per render: the FIRST run (mount) and page-only changes fetch
++  // instantly and exactly once; query/filter/sort/pageSize changes are
++  // debounced 300 ms and reset to page 1.
++  const prevSearchRef = useRef<{
++    query: string; searchFields: string[]; fType: string; fActive: string
++    fEmp: string; fCity: string; pageSize: number; sort: string; order: string; page: number
++  } | null>(null)
+   useEffect(() => {
++    const cur = {
++      query, searchFields, fType, fActive, fEmp, fCity, pageSize, sort, order, page,
++    }
++    const prev = prevSearchRef.current
++    prevSearchRef.current = cur
++    const querySideChanged = prev !== null && (
++      prev.query !== query || prev.searchFields !== searchFields ||
++      prev.fType !== fType || prev.fActive !== fActive || prev.fEmp !== fEmp ||
++      prev.fCity !== fCity || prev.pageSize !== pageSize || prev.sort !== sort ||
++      prev.order !== order
++    )
++    if (querySideChanged) {
++      if (debounceRef.current) clearTimeout(debounceRef.current)
++      debounceRef.current = setTimeout(() => {
++        debounceRef.current = null
++        if (page !== 1) {
++          setPage(1) // the page transition below fetches
++        } else {
++          void doSearch(1)
++        }
++      }, 300)
++      return
++    }
++    // mount or page navigation — instant, single fetch
+     if (debounceRef.current) clearTimeout(debounceRef.current)
+-    debounceRef.current = setTimeout(() => {
+-      if (page !== 1) {
+-        setPage(1) // triggers the page effect below, which searches
+-      } else {
+-        void doSearch(1)
+-      }
+-    }, 300)
++    void doSearch()
+     return () => {
+       if (debounceRef.current) clearTimeout(debounceRef.current)
+     }
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+-  }, [query, searchFields, fType, fActive, fEmp, fCity, pageSize, sort, order])
+-
+-  // page navigation — instant (no debounce)
+-  useEffect(() => {
+-    void doSearch()
+-    // eslint-disable-next-line react-hooks/exhaustive-deps
+-  }, [page])
++  }, [query, searchFields, page, pageSize, sort, order, fType, fActive, fEmp, fCity])
+ 
+   // external refresh (a customer was saved/edited elsewhere) — re-fetch
+   // the CURRENT view (page + filters preserved). Skipped on first mount —
+-  // the page effect already did the initial fetch.
++  // the unified search effect already did the initial fetch.
+   const mountedRef = useRef(false)
+   useEffect(() => {
+     if (!mountedRef.current) {
+diff --git a/src/lib/customer-search.ts b/src/lib/customer-search.ts
+index a9cee60..1d78ca6 100644
+--- a/src/lib/customer-search.ts
++++ b/src/lib/customer-search.ts
+@@ -24,9 +24,15 @@ export { CUSTOMER_SEARCH_PAGE_SIZES } from './customer-search-fields'
+  *  * NORMALIZATION is symmetric: the query is normalized in JS and every
+  *    searched column is normalized IN SQL with the identical REPLACE
+  *    chain (ی/ي, ک/ك, ا/أ/إ/آ, ة/ه, zero-width chars, Persian/Arabic
+- *    digits → ASCII) so a stored Arabic-YEH matches a typed Persian YEH
+- *    and vice versa. Partial (contains) matching via LIKE — never
+- *    equality-only.
++ *    digits → ASCII, whitespace → single space with run-collapse) so a
++ *    stored Arabic-YEH matches a typed Persian YEH and vice versa, and a
++ *    stored double-space / tab / newline matches a typed single-space
++ *    phrase. Partial (contains) matching via LIKE — never equality-only.
++ *    The one DOCUMENTED asymmetry (audit fix 1.3): the exotic Unicode
++ *    space members of JS \s (U+1680, U+2000–U+200A, U+2028/U+2029,
++ *    U+202F, U+205F) are folded on the QUERY side but not mirrored on
++ *    the column side (SQLite has no regexp; those codepoints are
++ *    vanishingly rare in stored data).
+  *  * PHONE-STYLE queries additionally collapse to digits-only on both
+  *    sides (separators like + - ( ) space are dropped) so «۰۹۱۲…»,
+  *    «+98 912…» and «9121234567» all find the same row.
+@@ -92,14 +98,28 @@ const SQL_NORM_CHARS: ReadonlyArray<[string, string]> = [
+   ['۰', '0'], ['٠', '0'], ['۱', '1'], ['١', '1'], ['۲', '2'], ['٢', '2'], ['۳', '3'], ['٣', '3'],
+   ['۴', '4'], ['٤', '4'], ['۵', '5'], ['٥', '5'], ['۶', '6'], ['٦', '6'], ['۷', '7'], ['٧', '7'],
+   ['۸', '8'], ['٨', '8'], ['۹', '9'], ['٩', '9'],
++  // whitespace folds (audit fix 1.3): JS's \s+→' ' previously had NO SQL
++  // mirror — a stored tab/newline/NBSP/double-space never matched a
++  // typed single-space phrase. The common members fold to ' ' here; runs
++  // collapse in sqlNormExpr. (Exotic \s members documented above.)
++  ['\t', ' '], ['\n', ' '], ['\r', ' '], ['\u000B', ' '], ['\u000C', ' '],
++  ['\u00A0', ' '], ['\u3000', ' '],
+ ]
+ 
+ /** The REPLACE() chain over a column expression, mirroring
+- *  normalizeSearchText (chars + digits; spaces are matched by LIKE's
+- *  %…% so no explicit collapse needed on the column side). */
++ *  normalizeSearchText: chars + digits + whitespace folds, then the
++ *  space RUN collapse (JS's \s+ → single space — audit fix 1.3: the
++ *  column side previously never collapsed runs, so a stored
++ *  «word1␣␣word2» could not match a typed «word1 word2»). Each nesting
++ *  of REPLACE('  ',' ') halves a run — 4 nestings collapse any run of
++ *  ≤16 spaces to one. */
+ export function sqlNormExpr(col: string): string {
+   let e = `COALESCE(${col}, '')`
+   for (const [from, to] of SQL_NORM_CHARS) e = `REPLACE(${e}, ${q(from)}, ${q(to)})`
++  e = `REPLACE(${e}, ${q('  ')}, ${q(' ')})`
++  e = `REPLACE(${e}, ${q('  ')}, ${q(' ')})`
++  e = `REPLACE(${e}, ${q('  ')}, ${q(' ')})`
++  e = `REPLACE(${e}, ${q('  ')}, ${q(' ')})`
+   return e
+ }
+ 
+@@ -107,10 +127,16 @@ export function sqlNormExpr(col: string): string {
+  *  normalizePhoneQuery, applied in SQL). */
+ export function sqlDigitsExpr(col: string): string {
+   // strip every non-digit by replacing the known separators + the
+-  // whitespace class; SQLite has no regexp — the separator set covers the
+-  // real-world phone formatting (space, dash, dot, parens, slash, +).
++  // whitespace class; SQLite has no regexp — the separator set mirrors
++  // the real-world formatting set of normalizePhoneQuery (space, dash,
++  // dot, parens, slash, plus — audit fix 1.3 now ALSO: comma + Arabic
++  // comma, semicolon, underscore, en/em dash, Arabic thousands
++  // separator) so a number stored with ANY of these separators still
++  // matches a clean digits-only query.
+   let e = sqlNormExpr(col)
+-  for (const ch of [' ', '-', '.', '(', ')', '/', '+']) e = `REPLACE(${e}, ${q(ch)}, '')`
++  for (const ch of [' ', '-', '.', '(', ')', '/', '+', ',', '،', ';', '_', '–', '—', '٬']) {
++    e = `REPLACE(${e}, ${q(ch)}, '')`
++  }
+   return e
+ }
+ 
+@@ -126,7 +152,8 @@ export interface CustomerSearchParams {
+   q: string
+   /** selected field keys (empty/undefined = all fields) */
+   fields?: string[]
+-  /** 1-based page number */
++  /** 1-based page number (clamped to the real page count BEFORE the SQL
++   *  window is computed — audit fix 1.2) */
+   page: number
+   /** page size (allowed 25/50/100/200 — enforced by the route) */
+   pageSize: number
+@@ -149,7 +176,8 @@ export interface CustomerSearchOutcome {
+   total: number
+   /** the current page's customer ids (ordered) */
+   ids: string[]
+-  /** 1-based current page */
++  /** 1-based current page — ALWAYS the clamped page: the fetched SQL
++   *  window and the reported page can never disagree (audit fix 1.2) */
+   page: number
+   pageSize: number
+   /** total pages (≥1 — an empty result is page 1 of 1) */
+@@ -210,8 +238,7 @@ export async function searchCustomers(params: CustomerSearchParams): Promise<Cus
+   const whereSql = whereParts.length ? 'WHERE ' + whereParts.join(' AND ') : ''
+ 
+   const pageSize = Math.max(1, Math.min(500, Math.floor(params.pageSize)))
+-  const page = Math.max(1, Math.floor(params.page))
+-  const offset = (page - 1) * pageSize
++  const rawPage = Math.max(1, Math.floor(params.page))
+ 
+   const sortKey = params.sort && CUSTOMER_SEARCH_SORTS[params.sort] ? params.sort : 'createdAt'
+   const orderDir = params.order === 'desc' ? 'DESC' : 'ASC'
+@@ -226,6 +253,17 @@ export async function searchCustomers(params: CustomerSearchParams): Promise<Cus
+   )
+   const total = Number(countRows[0]?.n ?? 0)
+ 
++  // ── audit fix 1.2 (Phase 15.7.1): clamp the page to the REAL page count
++  // BEFORE computing the offset. Previously the offset was computed from
++  // the RAW page (page=999 → OFFSET 998×size → the SQL window slid past
++  // the data and returned EMPTY rows) while the response reported the
++  // CLAMPED page — the fetched window and the reported page disagreed.
++  // Now an over-large page request returns the LAST page's rows and
++  // reports that same page: window == reported page, always.
++  const pages = Math.max(1, Math.ceil(total / pageSize))
++  const page = Math.min(rawPage, pages)
++  const offset = (page - 1) * pageSize
++
+   // page query — ids only (hydration happens via Prisma afterwards).
+   // pageSize/page/offset are validated integers here — inlined as safe
+   // literals (Prisma raw binding of LIMIT is flaky across engines).
+@@ -238,11 +276,10 @@ export async function searchCustomers(params: CustomerSearchParams): Promise<Cus
+     ...pageValues,
+   )
+ 
+-  const pages = Math.max(1, Math.ceil(total / pageSize))
+   return {
+     total,
+     ids: rows.map((r) => r.id),
+-    page: Math.min(page, pages),
++    page,
+     pageSize,
+     pages,
+     normalizedQ,

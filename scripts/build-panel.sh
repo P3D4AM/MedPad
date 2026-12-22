@@ -155,11 +155,24 @@
 #           ی/ك/digits folding on BOTH sides, contains-LIKE, field picker,
 #           25/50/100/200 server pagination, sort in SQL, injection-safe)
 #           used identically by the customers tab AND the new-visit
-#           form's AJAX picker — last)
+#           form's AJAX picker) →
+#           phase15-7-1-customer-search-audit-fixes (Task / Phase
+#           15.7.1, Dec 2026: the independent-audit fixes to the 15.7
+#           search — audit 1.1 duplicate-request double loop: ONE
+#           search-trigger effect in BOTH the tab and the picker (open/
+#           page transitions fire exactly ONE fetch; query-side changes
+#           debounce 300 ms); audit 1.2 the page clamp BEFORE the offset
+#           (the SQL window and the reported page can never disagree —
+#           an over-large page returns the LAST page's rows); audit 1.3
+#           normalization parity — whitespace folds (\t \n \r \v \f NBSP
+#           U+3000 → space) + space-run collapse on the SQL column side +
+#           the phone separator set extended (comma variants, underscore,
+#           en/em dash, Arabic thousands sep) so stored double-spaces,
+#           tabs and comma-separated numbers match clean queries — last)
 #
 # This script performs the WHOLE reproducible pipeline and verifies it:
 #   1. fresh extraction of the base source (git archive)
-#   2. apply the 28-patch chain (fails hard on ANY .rej)
+#   2. apply the 32-patch chain (fails hard on ANY .rej)
 #   3. npm install --no-audit --no-fund        (tested with npm 11.19.1 / Node 24.x)
 #   4. DATABASE_URL=file:./dev.db  npx prisma generate   (3 query engines)
 #   5. DATABASE_URL=file:./build-time.db  npm run build  (next 16.4.3, standalone)
@@ -167,7 +180,7 @@
 #      with `cp -rL` — dereferencing symlinks is REQUIRED (committed bundle has
 #      zero symlinks; raw Next output has @prisma/bcryptjs symlinks in
 #      .next/node_modules — lesson from 5-C)
-#   7. run 80 hardening checks against the assembled bundle
+#   7. run 96 hardening checks against the assembled bundle
 #   8. compare the result with the committed bundle (app/panel/.next),
 #      BUILD_ID-normalized, and report equivalence
 #   9. typecheck double-report (since phase 14 the build itself enforces
@@ -191,7 +204,7 @@ set -euo pipefail
 REPO_ROOT="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 WORK="${2:-$REPO_ROOT/panel-build}"
 BASE_REF="bd9c80b:medpad-full-1.9/inst-stage/panel-src"
-CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity phase15-4-holoo-zero-sync phase15-5-holoo-invoice-payment phase15-6-incremental-sync phase15-7-reliability-customer-search"
+CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity phase15-4-holoo-zero-sync phase15-5-holoo-invoice-payment phase15-6-incremental-sync phase15-7-reliability-customer-search phase15-7-1-customer-search-audit-fixes"
 
 # RESUME mode (sandbox convenience): with MEDPAD_BUILD_RESUME=1 an existing
 # $WORK/src with node_modules (from an interrupted run — e.g. a sandbox that
@@ -222,7 +235,7 @@ fi
 if [ "$RESUME" = "1" ]; then
   say "2/9 RESUME — patch chain already applied (verified by the marker below)"
 else
-  say "2/9 applying 31-patch chain"
+  say "2/9 applying 32-patch chain"
   cd "$WORK/src"
   for p in $CHAIN; do
     patchfile="$REPO_ROOT/patches/panel-src-$p.patch"
@@ -478,6 +491,26 @@ grep -q "طبقه‌بندی پاسخ‌های GetCustPay" "$WORK/src/src/compon
 grep -q "همهٔ منابع، نه تک‌منبع" "$WORK/src/src/components/panel/HolooTab.tsx" \
   || die "phase15.7 missing: the last-success wording clarification"
 
+# phase 15.7.1 (Task — the independent-audit fixes to the 15.7 search)
+grep -q "audit fix 1.1" "$WORK/src/src/components/panel/CustomerSearchPicker.tsx" \
+  || die "phase15.7.1 missing: the picker's single search-trigger effect"
+grep -q "audit fix 1.1" "$WORK/src/src/components/panel/CustomersTab.tsx" \
+  || die "phase15.7.1 missing: the tab's single search-trigger effect"
+grep -q "audit fix 1.2" "$WORK/src/src/lib/customer-search.ts" \
+  || die "phase15.7.1 missing: the page clamp before the offset"
+grep -q "audit fix 1.3" "$WORK/src/src/lib/customer-search.ts" \
+  || die "phase15.7.1 missing: the whitespace-fold normalization parity"
+grep -q "rawPage" "$WORK/src/src/lib/customer-search.ts" \
+  || die "phase15.7.1 missing: the raw/clamped page split"
+grep -qE '\}, \[page\]\)$' "$WORK/src/src/components/panel/CustomersTab.tsx" \
+  && die "phase15.7.1 VIOLATION: the tab still has a page-only search effect"
+grep -qE '\}, \[page, open\]\)$' "$WORK/src/src/components/panel/CustomerSearchPicker.tsx" \
+  && die "phase15.7.1 VIOLATION: the picker still has the open/page-only effect"
+grep -q "prevSearchRef" "$WORK/src/src/components/panel/CustomerSearchPicker.tsx" \
+  || die "phase15.7.1 missing: the picker's change classifier"
+grep -q "prevSearchRef" "$WORK/src/src/components/panel/CustomersTab.tsx" \
+  || die "phase15.7.1 missing: the tab's change classifier"
+
 cd "$WORK/src"
 
 # ── 3. npm install ──────────────────────────────────────────────────────────
@@ -655,8 +688,14 @@ chk "search page-only hydration"        "grep -rq 'tookMs' .next/server --includ
 chk "customers tab: server search UI"    "grep -rq 'customers/search' --include='*.js' ."
 chk "customers tab: field picker UI"    "grep -rq 'فیلدهای جستجو' --include='*.js' ."
 chk "customers tab: pagination UI"      "grep -rq 'صفحهٔ بعدی' --include='*.js' ."
+# phase 15.7.1 (audit fixes): the new folds + separator set ship in the
+# built server; the behavior itself (single request per trigger, clamped
+# page window) is proven by test-customer-search1571.sh + the browser UI
+# suite against the INSTALLED bundle — behavior, not just strings.
+chk "search whitespace fold in server"  "grep -rq $'\u00A0' .next/server --include='*.js' || grep -rq 'u00A0' .next/server --include='*.js'"
+chk "search phone separators extended"  "grep -rq '٬' .next/server --include='*.js'"
 chk "plans tab: shared picker UI"       "grep -rq 'همان جستجوی تب مشتریان' --include='*.js' ."
-echo "   hardening: PASS=$P FAIL=$F / 94"
+echo "   hardening: PASS=$P FAIL=$F / 96"
 LAST_HARDENING="$P/$F PASS"
 [ "$F" -eq 0 ] || die "hardening checks failed"
 
