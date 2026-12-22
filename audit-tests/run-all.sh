@@ -24,6 +24,9 @@
 #                              in-place upgrade preserves settings,
 #                              holoo.key, data and the durable incremental
 #                              checkpoints (first post-upgrade run uses them)
+#   test-holoo-phase17.sh       phase 17 (Task 85) — the GetCustPay root-
+#                              cause suite: the 24 mandated scenarios on the
+#                              real installed bundle vs the explicit mock
 #
 # NOTE: test-process-safety.mjs always imports services.mjs from the REPO
 # (../services.mjs relative to this folder); the pkgDir argument applies to
@@ -66,6 +69,8 @@ echo "==== [15/16] dev.11 customer notes/images G-1 matrix (Task 84 rebuild) ===
 bash "$HERE/test-customer-activity.sh" ${PKG:+"$PKG"} || RC=1
 echo "==== [16/16] dev.11 app-side advanced search backend (Task 84 rebuild) ===="
 bash "$HERE/test-app-search.sh" ${PKG:+"$PKG"} || RC=1
+echo "==== [17/17] phase 17 GetCustPay root-cause (Task 85 / v1.9.16-dev.12) ===="
+bash "$HERE/test-holoo-phase17.sh" ${PKG:+"$PKG"} || RC=1
 
 echo ""
 if [ "$RC" = "0" ]; then echo "ALL-SUITES-PASS"; else echo "SOME-SUITES-FAILED"; fi

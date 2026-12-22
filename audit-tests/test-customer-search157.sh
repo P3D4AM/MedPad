@@ -254,6 +254,11 @@ VALUES (?,?,?,?,?,?,?, ?, 150, ?, ?, 1)''', rows)
 c.commit()
 print('seeded 2500 synthetic customers')
 "
+# §9.3 (Phase 17) — WARM-UP before measuring: one throwaway query warms the
+# SQLite page cache + the statement plans, so the measured numbers reflect
+# the query cost, not the first-run cold-cache variance (the pre-17 817ms
+# spike was partly first-run variance on top of the fold-chain cost).
+srch "pageSize=50"
 srch "pageSize=50"
 TOTAL2500=$(py "import json;print(json.load(open('$W/r.json'))['total'])")
 chk "P1 total = 2,506 (2,500 synthetic + 6 fixture)" "[ '$TOTAL2500' = '2506' ]"
@@ -298,8 +303,94 @@ chk "S2 pageSize=200 honored server-side (200 rows)" "py \"import json;b=json.lo
 BUNDLE_UI=$(find "$W/inst/panel/.next/standalone" -name '*.js' -path '*chunks*' 2>/dev/null | head -200)
 chk "UI-wire: the built client references /api/customers/search" \
   "grep -rq 'customers/search' $W/inst/panel/.next/standalone --include='*.js'"
-chk "UI-wire: no full /api/customers list fetch left in the client chunks" \
-  "! grep -rqE '(api/)?customers\"?,\\s*\\{' $W/inst/panel/.next/standalone --include='*.js' || ! grep -rq 'api/customers' $W/inst/panel/.next/standalone --include='*.js' | grep -v customers/search | grep -v customer-links | grep -v '/api/app/customers' | grep -q ."
+
+# ── §9.2 (Phase 17): the EXPLICIT full-list fetch detector ────────────────
+# The pre-17 assertion above the detector block was a convoluted negated-grep
+# pipeline that could go green without proving anything. It is replaced by
+# an explicit detector + INDEPENDENT positive/negative controls:
+#   * a poisoned chunk (a bare full-list customers fetch) MUST be flagged
+#   * the legal shapes (POST create, per-id template literal, the search
+#     API, the documented picker pair) must NOT be flagged
+#   * the real installed bundle must be clean: the customers tab uses ONLY
+#     /api/customers/search. The two DOCUMENTED full-list consumers are the
+#     employees-management picker (Promise.all with /api/employees +
+#     /api/assignment-requests — sibling-request identification) and the
+#     GeoTab stats (geo/tree + geo/report + the customers count). Any OTHER
+#     full-list fetch breaks the test.
+cat > "$W/detect.py" <<'DEOF'
+import os, re, sys
+ROOT = sys.argv[1]
+VIOLATIONS = []
+def scan(path):
+    try:
+        txt = open(path, encoding='utf-8', errors='replace').read()
+    except Exception:
+        return
+    # The §9.2 mandate is the CUSTOMERS book: an exact fetch-call literal
+    # `fetch("/api/customers")` (any quote kind; a POST write is exempt —
+    # method:"POST" right after the literal) is a FULL-LIST fetch. The only
+    # two DOCUMENTED legitimate consumers are identified by SIBLING request
+    # strings in the same Promise.all region: the employees-management
+    # assignment picker (/api/employees + /api/assignment-requests) and the
+    # GeoTab stats (geo/tree + geo/report). /api/employees full-lists are
+    # NOT violations: the employees management view + its pickers legitimately
+    # read their own book by design (documented in the §9.2 finding) — the
+    # detector still scans them for inventory, but the test breaks only on
+    # a customers-book full-list outside the two documented consumers.
+    for m in re.finditer(r'''fetch\((["\'`])/api/customers\1''', txt):
+        start = m.start()
+        after = txt[start:start + 40]
+        if 'method:"POST"' in after or "method:'POST'" in after:
+            continue  # the create/write path — not a list fetch
+        ctx = txt[max(0, start - 400):start + 400]
+        ok = ('/api/assignment-requests' in ctx and '/api/employees' in ctx) or \
+             ('/api/panel/geo/tree' in ctx and '/api/panel/geo/report' in ctx)
+        if not ok:
+            VIOLATIONS.append(os.path.relpath(path, ROOT) + ': full-list fetch /api/customers')
+    # inventory only (never a failure): the employees-book full-list sites —
+    # the employees management view/pickers, documented legitimate consumers
+    for m in re.finditer(r'''fetch\((["\'`])/api/employees\1''', txt):
+        start = m.start()
+        after = txt[start:start + 40]
+        if 'method:"POST"' in after or "method:'POST'" in after:
+            continue
+        print('note: employees-book fetch in ' + os.path.relpath(path, ROOT))
+for dirpath, _, files in os.walk(ROOT):
+    for fn in files:
+        if fn.endswith('.js'):
+            scan(os.path.join(dirpath, fn))
+if VIOLATIONS:
+    print('FULL-LIST VIOLATIONS:')
+    for v in VIOLATIONS:
+        print('  ' + v)
+    sys.exit(1)
+print('clean: no full-list fetch outside the documented consumers')
+DEOF
+# negative control: every legal shape in one crafted chunk
+mkdir -p "$W/negctl"
+cat > "$W/negctl/legal-chunk.js" <<'NEOF'
+// crafted §9.2 negative control — legal shapes only
+async function createCustomer(p){ return fetch("/api/customers",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(p)}) }
+async function notes(id){ return fetch(`/api/customers/${id}/notes`,{cache:"no-store"}) }
+async function searchPage(n){ return fetch("/api/customers/search?"+n.toString(),{cache:"no-store"}) }
+async function pickerPair(){ return Promise.all([fetch("/api/employees",{cache:"no-store"}),fetch("/api/assignment-requests",{cache:"no-store"})]) }
+NEOF
+python3 "$W/detect.py" "$W/negctl" > "$W/negctl.out" 2>&1
+chk "S9.2 negative control: POST-create / per-id / search / picker pair NOT flagged" \
+  "grep -q '^clean:' $W/negctl.out"
+# positive control: a poisoned chunk MUST be flagged (the detector is real)
+mkdir -p "$W/posctl"
+cat > "$W/posctl/poison-chunk.js" <<'PEOF'
+// crafted §9.2 positive control — a BARE full-list customers fetch
+async function loadBook(){ return fetch("/api/customers",{cache:"no-store"}) }
+PEOF
+python3 "$W/detect.py" "$W/posctl" > "$W/posctl.out" 2>&1
+chk "S9.2 positive control: the poisoned chunk IS flagged (detector works)" \
+  "grep -q 'full-list fetch /api/customers' $W/posctl.out"
+# the real installed bundle must be clean
+python3 "$W/detect.py" "$W/inst/panel/.next/standalone" > "$W/real.out" 2>&1
+chk "S9.2 the real bundle: zero full-list fetches outside the documented consumers" \
+  "grep -q '^clean:' $W/real.out"
 
 echo ""
 echo "== PHASE 15.7 CUSTOMER-SEARCH SUITE: PASS=$PASS FAIL=$FAIL SKIP=$SKIP =="

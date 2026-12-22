@@ -93,7 +93,7 @@ run_target "P156_WORK=$PKG_PARENT" "$PKG_REAL"; RC=$?
 chk "S4b the run HALTS for the repo's parent"                 "[ $RC -eq 2 ]"
 chk "S4b refusal mentions the parent"                        "grep -q 'parent of the project' '$W/err'"
 chk "S4 the repo sentinel survived"                           "[ -f '$S_PROJ' ]"
-chk "S4 git sees no deletions in the repo"                    "! git -C '$PKG_REAL' status --porcelain | grep -Eq '^[ADRM?]{1,2}[ MD]*D' "
+chk "S4 git sees no deletions in the repo"                    "! git -C '$PKG_REAL' status --porcelain | cut -c1-2 | grep -q 'D' "
 
 echo "== S5: a foreign dir with a sentinel file is REFUSED and preserved =="
 FD="$W/foreign"; mkdir -p "$FD"; echo precious > "$FD/sentinel-file.txt"

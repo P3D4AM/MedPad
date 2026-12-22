@@ -91,6 +91,12 @@ const MOCK_PASS_B64 = Buffer.from('HolooPass123!', 'utf8').toString('base64')
 /** issued tokens (any of them is accepted until the process exits) */
 const issued = new Set()
 let loginCount = 0
+// Phase 17 — the persistent (process-lifetime) per-code attempt counter
+// behind the 'flaky' GetCustPay mode: the first N requests for a code fail
+// with a TRANSIENT 500, the rest answer the real data — so a retry budget
+// actually recovers and the wire shows attempt 1 failing + attempt 2
+// succeeding for the SAME code (no duplicate dispatch, no duplicate rows).
+const flakySeen = new Map()
 
 const readState = () => JSON.parse(readFileSync(stateFile, 'utf8'))
 const log = (line) => appendFileSync(logFile, `${new Date().toISOString()} ${line}\n`)
@@ -376,6 +382,28 @@ const server = http.createServer((req, res) => {
       // a JSON string, a service-error envelope, an unknown object …)
       // so the classification suite can exercise EVERY response class.
       if (pm === 'raw') return json(200, state.rawGetCustPay)
+      // Phase 17 — 'flaky': a TRANSIENT NETWORK failure on the first N
+      // requests per code (persistent in-process counter; state.flakyTimes,
+      // default 1) — the socket is destroyed, exactly the transient class
+      // the panel's bounded retry budget exists for (timeout/network).
+      // With the budget the request recovers on the next attempt; without
+      // it the code fails this run and is honestly re-asked next run.
+      if (pm === 'flaky') {
+        const seen = flakySeen.get(url.searchParams.get('code') ?? '') ?? 0
+        const times = Number(state.flakyTimes) > 0 ? Number(state.flakyTimes) : 1
+        flakySeen.set(url.searchParams.get('code') ?? '', seen + 1)
+        if (seen < times) { res.destroy(); return new Promise(() => {}) }
+      }
+      // Phase 17 — 'disconnect': destroy the socket mid-flight (a genuine
+      // NETWORK failure — the client's fetch throws, classified network).
+      if (pm === 'disconnect') { res.destroy(); return new Promise(() => {}) }
+      // Phase 17 — 'brokenjson': a 200 body that is NOT parseable JSON
+      // (content-type still json) — the client's parse error class.
+      if (pm === 'brokenjson') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+        res.end('{"report":[{"Code":"79001"')
+        return
+      }
       if (state.failPay) return json(500, { error: 'simulated GetCustPay outage (MOCK)' })
       // Phase 15.5 — the DOCUMENTED parameter ONLY: `code` = کد سرفصل.
       // (the pre-15.5 undocumented customerErpCode spelling is no longer
@@ -406,7 +434,14 @@ const server = http.createServer((req, res) => {
       const m = (state.modes && state.modes.GetSarfasl) || 'real'
       if (m === 'fail') return json(500, { error: 'simulated GetSarfasl outage (MOCK)' })
       if (m === 'timeout') return new Promise(() => {}) // never responds
-      return serve('GetSarfasl', 'report', state.sarfasl ?? [])
+      // Phase 17 (the connection-battery investigation) — the DOCUMENTED
+      // per-account existence check `?code=`: a code present in the chart
+      // answers its single record; a code ABSENT from the chart answers an
+      // EMPTY list (exactly the discriminator the battery interprets).
+      const sc = url.searchParams.get('code')
+      let sList = Array.isArray(state.sarfasl) ? state.sarfasl : []
+      if (sc) sList = sList.filter((r) => String(r && r.Code) === String(sc))
+      return serve('GetSarfasl', 'report', sList)
     }
     if (req.method === 'GET' && path.endsWith('/Report/GetKardexSarfasl')) {
       await sleep(slowFor('GetKardexSarfasl'))
