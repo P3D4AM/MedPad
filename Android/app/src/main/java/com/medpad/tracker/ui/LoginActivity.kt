@@ -109,6 +109,10 @@ class LoginActivity : AppCompatActivity() {
             // https:// is preserved, doubled schemes collapse, pasted bidi
             // junk disappears. Only unusable input fails, with a specific
             // Persian message.
+            // v1.9.16-dev.11 (mission part 6) — did the user write a scheme?
+            // Only a schemeless address may get the one-shot opposite-scheme
+            // retry below; an explicitly typed scheme is always final.
+            val userTypedScheme = ServerUrl.explicitScheme(rawUrl)
             val sUrl = ServerUrl.normalize(rawUrl) ?: run {
                 val msg = when {
                     rawUrl.isBlank() -> getString(R.string.err_server_url_empty)
@@ -144,20 +148,51 @@ class LoginActivity : AppCompatActivity() {
             progress.visibility = View.VISIBLE
             scope.launch {
                 try {
-                    val resp = withContext(Dispatchers.IO) {
-                        ApiClient.login(sUrl, sUser, sPass)
+                    // v1.9.16-dev.11 (mission part 6) — HTTPS/subdomain: try
+                    // the normalized address; if the user typed NO scheme and
+                    // the guess cannot CONNECT (IOException family — the
+                    // server never answered, so an HTTP/auth error must NOT
+                    // trigger this), retry exactly ONCE with the opposite
+                    // scheme and keep the one that actually answered.
+                    var usedUrl = sUrl
+                    var resp: JSONObject? = null
+                    try {
+                        resp = withContext(Dispatchers.IO) {
+                            ApiClient.login(sUrl, sUser, sPass)
+                        }
+                    } catch (e: Exception) {
+                        val connectionLevel = e !is ApiClient.HttpException && (
+                            e is java.io.IOException ||
+                                e.cause is java.io.IOException
+                            )
+                        val flipped = ServerUrl.flipScheme(sUrl)
+                        if (!userTypedScheme && connectionLevel && flipped != null) {
+                            resp = withContext(Dispatchers.IO) {
+                                ApiClient.login(flipped, sUser, sPass)
+                            }
+                            usedUrl = flipped
+                            Toast.makeText(
+                                this@LoginActivity,
+                                getString(R.string.server_scheme_flipped, flipped.substring(0, flipped.indexOf("//") + 2)),
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        } else {
+                            throw e
+                        }
                     }
-                    if (resp.optBoolean("ok")) {
-                        Session.serverUrl = sUrl
+                    val resp0 = resp ?: throw IllegalStateException("login: no response")
+                    if (resp0.optBoolean("ok")) {
+                        Session.serverUrl = usedUrl
                         // mission 12 / item 3 — remember the address for the
                         // NEXT login (survives logout; independent of the
-                        // session token)
-                        Session.lastServerUrl = sUrl
-                        Session.token = resp.getString("token")
+                        // session token). dev.11: remember the address that
+                        // actually ANSWERED (usedUrl — maybe the flipped one)
+                        Session.lastServerUrl = usedUrl
+                        Session.token = resp0.getString("token")
                         // package 10 — persist the username choice
                         Session.rememberUsername = chkRemember.isChecked
                         Session.rememberedUsername = if (chkRemember.isChecked) sUser else ""
-                        val emp = resp.getJSONObject("employee")
+                        val emp = resp0.getJSONObject("employee")
                         Session.employeeId = emp.optString("id")
                         Session.employeeName = emp.optString("name")
                         // mission item 2 (Oct 31): first name for the greeting.

@@ -4,6 +4,12 @@
          colors come from values/colors.xml vs values-night/colors.xml, and
          AppCompatDelegate applies the user's Light/Dark/System choice. -->
     <style name="Theme.MedPad" parent="Theme.Material3.DayNight.NoActionBar">
+        <!-- v1.9.16-dev.11 (mission part 4) — the app-wide Vazirmatn Persian
+             font (res/font/vazirmatn.xml; weights 400/500/700; OFL). Applied
+             at the THEME level so every widget inherits it without touching
+             each layout — one uniform Persian typeface on every device. -->
+        <item name="android:fontFamily">@font/vazirmatn</item>
+        <item name="fontFamily">@font/vazirmatn</item>
         <item name="colorPrimary">@color/teal_600</item>
         <item name="colorPrimaryDark">@color/teal_700</item>
         <item name="colorOnPrimary">@color/white</item>

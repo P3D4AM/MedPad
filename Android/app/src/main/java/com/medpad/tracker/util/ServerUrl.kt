@@ -3,36 +3,28 @@ package com.medpad.tracker.util
 /**
  * Mission 12 / item 4 (Nov 2026) — server-address normalization.
  *
- * The login screen (and the change-server sheet) used to REJECT a bare
- * `192.168.1.10:3000` outright — the rep had to know and type the scheme
- * by hand. Now the field is forgiving in exactly one direction: what the
- * user typed is UPGRADED to a valid http(s) URL, never silently reinterpreted:
+ * v1.9.16-dev.11 (mission part 6 — HTTPS/subdomain): the scheme default
+ * is now CONTEXT-AWARE and the login/change-server flows gained a
+ * one-shot opposite-scheme retry:
  *
- *  - surrounding whitespace and invisible bidi/zero-width characters
- *    (common when an address is pasted from Persian chat apps) are removed;
- *  - a repeated scheme prefix is collapsed — `http://http://host` and
- *    `https://https://host` become single-scheme (the FIRST scheme the
- *    user typed wins — it is the deliberate one);
- *  - a bare host/IP (with optional port and path) gets the DEFAULT
- *    `http://` prefix — MedPad panels are LAN-first (see NetSecurity/P09);
- *    a public HTTPS host must be typed with its `https://` explicitly,
- *    and then it is preserved untouched;
- *  - the scheme is lower-cased (`HTTP://Host` → `http://Host`);
- *  - any OTHER scheme (`ftp://`, `file://`, …) is a hard REJECT — the
- *    honest error message says so instead of producing a network failure;
- *  - an empty host is a hard reject;
- *  - trailing slashes are dropped (Session.serverUrl does the same).
- *
- * PURE logic (no Context, no Android framework) so every rule is directly
- * unit-testable on the JVM. The normalized address is still PROBED by the
- * normal login/config flow before anything is saved — normalization never
- * turns an unreachable address into a reachable one, it only removes
- * typing friction.
+ *  - a bare PUBLIC DOMAIN (medpad.example.com) now defaults to `https://`
+ *    (the LAN-first default stays for IP literals, single-label local
+ *    names, dot-local/internal hosts and loopback — see isPublicDomain);
+ *  - when the user did NOT write an explicit scheme and the guessed
+ *    scheme cannot even CONNECT (IOException — not an HTTP error, which
+ *    means the server answered), the login / change-server flows retry
+ *    ONCE with the flipped scheme (ServerUrl.flipScheme) and save the one
+ *    that actually answered — a honest, single retry, never a silent
+ *    guess-loop;
+ *  - an explicitly typed scheme is NEVER flipped or rewritten.
  */
 object ServerUrl {
 
-    /** The default scheme prepended to a bare host (LAN-first, see P09). */
+    /** The default scheme for a bare LAN/local host (see P09). */
     const val DEFAULT_SCHEME = "http://"
+
+    /** The default scheme for a bare PUBLIC domain (dev.11 mission part 6). */
+    const val PUBLIC_DEFAULT_SCHEME = "https://"
 
     /**
      * Normalize a user-entered server address. Returns the normalized URL,
@@ -72,13 +64,83 @@ object ServerUrl {
         }
         if (s.isEmpty()) return null
 
-        val withScheme = if (scheme != null) "$scheme://$s" else DEFAULT_SCHEME + s
+        // v1.9.16-dev.11 — the bare-host default is context-aware:
+        // a PUBLIC domain upgrades to https://, everything LAN-ish stays
+        // on http:// (IP literals, single-label names, dot-local/internal,
+        // loopback). An explicit scheme is always preserved verbatim.
+        val bareHost = s.substringBefore('/').let {
+            if (it.startsWith("[")) it.substringBefore(']') + "]"
+            else it.substringBefore(':')
+        }
+        val inferred = if (isPublicDomain(bareHost)) PUBLIC_DEFAULT_SCHEME else DEFAULT_SCHEME
+        val withScheme = if (scheme != null) "$scheme://$s" else inferred + s
 
         // host sanity — NetSecurity.hostOf handles IPv6 brackets and ports
         val host = NetSecurity.hostOf(withScheme)
         if (host.isEmpty()) return null
 
         return withScheme.trimEnd('/')
+    }
+
+    /**
+     * v1.9.16-dev.11 (mission part 6) — True when [host] looks like a
+     * PUBLIC domain, i.e. the address of a server on the open internet
+     * (a subdomain the owner fronts with HTTPS). Everything LOCAL stays
+     * false so the LAN-first http:// default and the P09 cleartext rules
+     * keep applying unchanged:
+     *
+     *  - IP literals (IPv4 dotted-quad and bracketed IPv6) → false;
+     *  - loopback / localhost → false;
+     *  - single-label names (`myserver`) → false;
+     *  - dot-local / dot-internal / dot-lan / dot-home / dot-arpa → false;
+     *  - anything with a dot that is NOT an IP and has a plausible TLD
+     *    (last label ≥ 2 alphabetic chars) → true (e.g. medpad.example.com,
+     *    panel.my-clinic.ir — including with a port/path).
+     */
+    fun isPublicDomain(host: String): Boolean {
+        val h = host.trim().lowercase()
+        if (h.isEmpty()) return false
+        val noBrackets = h.removeSurrounding("[", "]")
+        // IPv6 literal (contains ':' beyond nothing else) → local
+        if (noBrackets.contains(':')) return false
+        // IPv4 dotted-quad → local
+        if (Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(noBrackets)) return false
+        // single-label and known-local names → local
+        if (!noBrackets.contains('.')) return false
+        if (noBrackets == "localhost") return false
+        if (noBrackets.endsWith(".local") || noBrackets.endsWith(".internal") ||
+            noBrackets.endsWith(".lan") || noBrackets.endsWith(".home") ||
+            noBrackets.endsWith(".arpa") || noBrackets.endsWith(".localdomain")
+        ) return false
+        // a dotted name with a plausible TLD → public
+        val labels = noBrackets.split('.').filter { it.isNotEmpty() }
+        val tld = labels.lastOrNull() ?: return false
+        return tld.length >= 2 && tld.all { it.isLetter() }
+    }
+
+    /**
+     * True when [input] carried an EXPLICIT http:// or https:// scheme the
+     * user actually typed (used to decide whether the one-shot opposite-
+     * scheme retry is allowed — an explicit scheme is never flipped).
+     */
+    fun explicitScheme(input: String): Boolean {
+        val s = input.trim().lowercase()
+        return s.startsWith("http://") || s.startsWith("https://")
+    }
+
+    /**
+     * Swap http↔https in a normalized URL — the ONE opposite-scheme retry
+     * the login / change-server flows may do when the user typed NO scheme
+     * and the guessed scheme cannot connect (IOException, not an HTTP
+     * answer). Returns null for anything else.
+     */
+    fun flipScheme(url: String): String? {
+        val s = url.trim()
+        return when {
+            s.startsWith("http://") -> "https://" + s.substring(7)
+            s.startsWith("https://") -> "http://" + s.substring(8)
+            else -> null
+        }
     }
 
     /** True when [input] carries an explicit http:// or https:// scheme —

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  v1.9.16-dev.11 (mission part 4) — the app-wide Persian font: Vazirmatn
+  v33.003 (SIL Open Font License — see Android/OFL-Vazirmatn.txt). One
+  uniform Persian/Latin typeface for every screen and widget instead of
+  whatever Naskh font each device happens to ship. Referenced from
+  Theme.MedPad's android:fontFamily (values/themes.xml).
+-->
+<font-family xmlns:android="http://schemas.android.com/apk/res/android">
+    <font
+        android:fontStyle="normal"
+        android:fontWeight="400"
+        android:font="@font/vazirmatn_regular" />
+    <font
+        android:fontStyle="normal"
+        android:fontWeight="500"
+        android:font="@font/vazirmatn_medium" />
+    <font
+        android:fontStyle="normal"
+        android:fontWeight="700"
+        android:font="@font/vazirmatn_bold" />
+</font-family>

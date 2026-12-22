@@ -18,6 +18,7 @@ import com.medpad.tracker.location.TrackingService
 import com.medpad.tracker.sync.CheckinSync
 import com.medpad.tracker.sync.LocationSync
 import com.medpad.tracker.util.NetSecurity
+import org.json.JSONObject
 import com.medpad.tracker.util.ServerUrl
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -283,6 +284,9 @@ object AccountDialogs {
                 // default http:// prefix, an explicit https:// is preserved,
                 // doubled scheme prefixes collapse and pasted bidi junk is
                 // stripped. Only genuinely unusable input is rejected.
+                // v1.9.16-dev.11 (mission part 6) — schemeless input may get
+                // the one-shot opposite-scheme retry below; explicit stays final
+                val userTypedScheme = ServerUrl.explicitScheme(rawUrl)
                 val newUrl = ServerUrl.normalize(rawUrl) ?: run {
                     errBox.text = when {
                         rawUrl.isBlank() -> activity.getString(R.string.err_server_url_empty)
@@ -337,13 +341,42 @@ object AccountDialogs {
                         return@launch
                     }
                     try {
-                        val cfg = withContext(Dispatchers.IO) { ApiClient.configAt(newUrl) }
+                        // v1.9.16-dev.11 (mission part 6) — try the normalized
+                        // address; a schemeless input whose guessed scheme
+                        // cannot CONNECT (IOException family — never an HTTP
+                        // answer) gets exactly ONE opposite-scheme retry; the
+                        // address that actually answers is the one we save.
+                        var usedUrl = newUrl
+                        var cfg: JSONObject
+                        try {
+                            cfg = withContext(Dispatchers.IO) { ApiClient.configAt(newUrl) }
+                        } catch (e: Exception) {
+                            val connectionLevel = e !is ApiClient.HttpException && (
+                                e is java.io.IOException || e.cause is java.io.IOException
+                                )
+                            val flipped = ServerUrl.flipScheme(newUrl)
+                            if (!userTypedScheme && connectionLevel && flipped != null) {
+                                usedUrl = flipped
+                                cfg = withContext(Dispatchers.IO) { ApiClient.configAt(flipped) }
+                                Toast.makeText(
+                                    activity,
+                                    activity.getString(
+                                        R.string.server_scheme_flipped,
+                                        flipped.substring(0, flipped.indexOf("//") + 2),
+                                    ),
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            } else {
+                                throw e
+                            }
+                        }
                         // 200 — the token is valid on the new server too
                         // (migrated database): keep the session, swap the URL.
-                        Session.serverUrl = newUrl
+                        Session.serverUrl = usedUrl
                         // mission 12 / item 3 — the accepted address is the one
-                        // the login screen will pre-fill from now on
-                        Session.lastServerUrl = newUrl
+                        // the login screen will pre-fill from now on (dev.11:
+                        // the one that ANSWERED — maybe the flipped scheme)
+                        Session.lastServerUrl = usedUrl
                         Session.panelVersion = cfg.optString("panelVersion", "")
                         dlg.dismiss()
                         Toast.makeText(activity, R.string.account_server_changed, Toast.LENGTH_LONG).show()
@@ -368,10 +401,11 @@ object AccountDialogs {
                             }
                             TrackingService.stop(activity)
                             Session.clear(activity)
-                            Session.serverUrl = newUrl
+                            Session.serverUrl = usedUrl
                             // mission 12 / item 3 — the NEW address is kept for
-                            // the login screen (survives the session clear)
-                            Session.lastServerUrl = newUrl
+                            // the login screen (survives the session clear;
+                            // dev.11: the one that ANSWERED — maybe flipped)
+                            Session.lastServerUrl = usedUrl
                             dlg.dismiss()
                             Toast.makeText(activity, R.string.account_server_relogin, Toast.LENGTH_LONG).show()
                             activity.startActivity(Intent(activity, LoginActivity::class.java))

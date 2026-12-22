@@ -21,8 +21,13 @@ android {
         // snapshots. versionCode strictly increased from 19 so it upgrades
         // an existing same-signature install (this APK is signed with the
         // standard Android DEBUG key).
-        versionCode = 29
-        versionName = "1.9.16-dev.6"
+        // v1.9.16-dev.11 (the integrated mission, Dec 22 2026): Vazirmatn
+        // app-wide Persian font + the server-side advanced search mode +
+        // context-aware HTTPS/subdomain connection (public domain → https
+        // default + a one-shot opposite-scheme retry). versionCode strictly
+        // increased from 29.
+        versionCode = 30
+        versionName = "1.9.16-dev.11"
     }
 
     // ─── Signing (audit phase 2 hardening) ─────────────────────────────

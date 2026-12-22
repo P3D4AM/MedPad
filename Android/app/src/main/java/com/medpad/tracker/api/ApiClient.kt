@@ -67,6 +67,73 @@ object ApiClient {
         }
     }
 
+    // ── v1.9.16-dev.11 (mission part 5) — server-side advanced search ──
+    /**
+     * One lightweight search hit from GET /api/app/customers/search — the
+     * SAME engine/normalization/pagination the panel's customers tab uses
+     * (§1.2/§1.3 fixes included), scoped by G-1 to the employee's
+     * currently-assigned customers. The row shape is deliberately LIGHT
+     * (no assignments/360 enrichment) so a 25-row page stays cheap.
+     */
+    data class ServerHit(
+        val id: String,
+        val name: String,
+        val lastName: String?,
+        val title: String?,
+        val type: String,
+        val phone: String?,
+        val phone2: String?,
+        val city: String?,
+        val province: String?,
+        val specialty: String?,
+        val erpCode: String?,
+        val active: Boolean,
+    ) {
+        val fullName: String get() = if (lastName.isNullOrBlank()) name else "$name $lastName"
+    }
+
+    /**
+     * GET /api/app/customers/search — page=1-based, pageSize ∈ {25,50,100,200}
+     * (default 25; the server clamps junk to 25 and any page beyond the last
+     * page to the LAST page — §1.2). Response: { ok, policy, total, page,
+     * pageSize, pages, tookMs, customers:[light rows] }.
+     */
+    @Throws(Exception::class)
+    fun searchCustomers(
+        q: String,
+        page: Int = 1,
+        pageSize: Int = 25,
+    ): JSONObject {
+        val enc = java.net.URLEncoder.encode(q, "UTF-8")
+        return exec(req("/api/app/customers/search?q=$enc&page=$page&pageSize=$pageSize"))
+    }
+
+    /** Parse the light row array of a searchCustomers response. */
+    fun hitsOf(resp: JSONObject): List<ServerHit> {
+        val arr = resp.optJSONArray("customers") ?: return emptyList()
+        val out = ArrayList<ServerHit>(arr.length())
+        for (i in 0 until arr.length()) {
+            val c = arr.optJSONObject(i) ?: continue
+            out.add(
+                ServerHit(
+                    id = c.optString("id"),
+                    name = c.optString("name"),
+                    lastName = if (c.isNull("lastName")) null else c.optString("lastName"),
+                    title = if (c.isNull("title")) null else c.optString("title"),
+                    type = c.optString("type", "other"),
+                    phone = if (c.isNull("phone")) null else c.optString("phone"),
+                    phone2 = if (c.isNull("phone2")) null else c.optString("phone2"),
+                    city = if (c.isNull("city")) null else c.optString("city"),
+                    province = if (c.isNull("province")) null else c.optString("province"),
+                    specialty = if (c.isNull("specialty")) null else c.optString("specialty"),
+                    erpCode = if (c.isNull("erpCode")) null else c.optString("erpCode"),
+                    active = c.optBoolean("active", true),
+                )
+            )
+        }
+        return out
+    }
+
     // ── config ──────────────────────────────────────────────
     @Throws(Exception::class)
     fun config(): JSONObject = exec(req("/api/app/config"))

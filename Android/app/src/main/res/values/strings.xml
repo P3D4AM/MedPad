@@ -452,4 +452,13 @@
     <string name="note_edited">ویرایش‌شده</string>
     <string name="notes_empty">یادداشتی برای این مشتری ثبت نشده است</string>
     <string name="customer_province">استان</string>
+    <!-- v1.9.16-dev.11 (mission part 5) — the server-side advanced search -->
+    <string name="search_server_chip">جستجوی سرور</string>
+    <string name="search_server_status">نتایج سرور: %1$s از %2$s — صفحهٔ %3$s</string>
+    <string name="search_server_more">نتیجه‌های بیشتر</string>
+    <string name="search_server_error">خطا در جستجوی سرور — نمایش نتیجه‌های محلی</string>
+    <string name="search_server_empty">نتیجه‌ای در سرور یافت نشد</string>
+    <string name="search_server_opening">در حال همگام‌سازی این مشتری…</string>
+    <!-- v1.9.16-dev.11 (mission part 6) — HTTPS/subdomain connection -->
+    <string name="server_scheme_flipped">با %1$s به سرور وصل شدیم — همین طرح ذخیره شد</string>
 </resources>
