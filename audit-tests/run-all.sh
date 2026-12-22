@@ -56,10 +56,16 @@ bash "$HERE/test-p156-workdir-safety.sh" ${PKG:+"$PKG"} || RC=1
 echo "==== [11/13] p1561 dev.8→current upgrade preservation (phase 15.6.1 task 5) ===="
 bash "$HERE/test-p1561-upgrade.sh" ${PKG:+"$PKG"} || RC=1
 
-echo "==== [12/13] customer search 15.7.1 audit fixes ===="
+echo "==== [12/16] customer search 15.7.1 audit fixes ===="
 bash "$HERE/test-customer-search1571.sh" ${PKG:+"$PKG"} || RC=1
-echo "==== [13/13] customer search UI in real browser (15.7.1 audit 1.1/1.5; honest SKIP without playwright) ===="
+echo "==== [13/16] customer search UI in real browser (15.7.1 audit 1.1/1.5; honest SKIP without playwright) ===="
 bash "$HERE/test-customer-search-ui-browser.sh" ${PKG:+"$PKG"} || RC=1
+echo "==== [14/16] dev.11 backup & restore console (Task 84 rebuild) ===="
+bash "$HERE/test-backup-restore.sh" ${PKG:+"$PKG"} || RC=1
+echo "==== [15/16] dev.11 customer notes/images G-1 matrix (Task 84 rebuild) ===="
+bash "$HERE/test-customer-activity.sh" ${PKG:+"$PKG"} || RC=1
+echo "==== [16/16] dev.11 app-side advanced search backend (Task 84 rebuild) ===="
+bash "$HERE/test-app-search.sh" ${PKG:+"$PKG"} || RC=1
 
 echo ""
 if [ "$RC" = "0" ]; then echo "ALL-SUITES-PASS"; else echo "SOME-SUITES-FAILED"; fi
