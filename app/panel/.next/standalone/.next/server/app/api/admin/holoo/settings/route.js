@@ -1,5 +1,5 @@
 var R=require("../../../../../chunks/[turbopack]_runtime.js")("server/app/api/admin/holoo/settings/route.js")
-R.c("server/chunks/[root-of-the-server]__10xmgwgjdj_re._.js")
+R.c("server/chunks/[root-of-the-server]__0hj341f_kv4lu._.js")
 R.c("server/chunks/src_lib_holoo-config_ts_1egu8t31qrh_q._.js")
 R.c("server/chunks/src_lib_holoo-secret_ts_10vfblg_xzxhr._.js")
 R.c("server/chunks/_1bvp_2wzy_n96._.js")

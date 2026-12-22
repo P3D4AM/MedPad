@@ -1,5 +1,5 @@
 var R=require("../../../../../chunks/[turbopack]_runtime.js")("server/app/api/panel/geo/nodes/route.js")
-R.c("server/chunks/[root-of-the-server]__071j-yn39bovt._.js")
+R.c("server/chunks/[root-of-the-server]__16qov95sr-d8t._.js")
 R.c("server/chunks/_1w8jw781_w0g-._.js")
 R.c("server/chunks/src_lib_geo-areas_ts_0b70gz-g9mx5c._.js")
 R.c("server/chunks/src_lib_iran-cities_ts_1oooijdptramy._.js")

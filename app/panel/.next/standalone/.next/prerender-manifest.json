@@ -5,7 +5,7 @@
       "routeType": "page",
       "response": "complete",
       "compute": "static",
-      "htmlSize": 8455,
+      "htmlSize": 8806,
       "experimentalBypassFor": [
         {
           "type": "header",
@@ -33,7 +33,7 @@
       "routeType": "page",
       "response": "complete",
       "compute": "static",
-      "htmlSize": 8788,
+      "htmlSize": 8891,
       "experimentalBypassFor": [
         {
           "type": "header",
@@ -62,7 +62,7 @@
       "routeType": "page",
       "response": "complete",
       "compute": "static",
-      "htmlSize": 10136,
+      "htmlSize": 10239,
       "experimentalBypassFor": [
         {
           "type": "header",
@@ -85,13 +85,41 @@
         "x-next-revalidated-tags",
         "x-next-revalidate-tag-token"
       ]
+    },
+    "/search": {
+      "routeType": "page",
+      "response": "complete",
+      "compute": "static",
+      "htmlSize": 9064,
+      "experimentalBypassFor": [
+        {
+          "type": "header",
+          "key": "next-action"
+        },
+        {
+          "type": "header",
+          "key": "content-type",
+          "value": "multipart/form-data;.*"
+        }
+      ],
+      "initialRevalidateSeconds": false,
+      "srcRoute": "/search",
+      "dataRoute": "/search.rsc",
+      "allowHeader": [
+        "host",
+        "x-matched-path",
+        "x-prerender-revalidate",
+        "x-prerender-revalidate-if-generated",
+        "x-next-revalidated-tags",
+        "x-next-revalidate-tag-token"
+      ]
     }
   },
   "dynamicRoutes": {},
   "notFoundRoutes": [],
   "preview": {
-    "previewModeId": "969cb2cb0dde28030bfa3875dcbb8a50",
-    "previewModeSigningKey": "ab8a0d5ec7d3880f0ecddbeaf90b605115752b0c8705dfe22f698eb49dbe73d4",
-    "previewModeEncryptionKey": "12ead24939ac77e74e116a3bec24dd1eb7b8d8a3af225a7d0f9c0b6a72eb17b6"
+    "previewModeId": "f8e89470aa0248d5a7fdf46eaddccaf3",
+    "previewModeSigningKey": "6fcd0801828832afa358e92552e12c39fb4424a0eb9d00ebbc8845d0f7f71036",
+    "previewModeEncryptionKey": "8ec1235f0b529ce7bf009f96b632dccffcaae0623760a1b7523e406868ecdeb2"
   }
 }

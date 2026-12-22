@@ -360,10 +360,10 @@ class CustomersActivity : AppCompatActivity() {
     // sync (Customers360.loadProfile — fetch + cache) then the profile.
 
     inner class ServerHitsAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
-        private companion object {
-            const val TYPE_HIT = 0
-            const val TYPE_MORE = 1
-        }
+        // (fix v1.9.16-dev.13: Kotlin forbids companion objects inside inner
+        // classes — the two view-type constants are plain instance vals.)
+        private val TYPE_HIT = 0
+        private val TYPE_MORE = 1
 
         inner class HitVH(v: View) : RecyclerView.ViewHolder(v) {
             val tvBadgeType: TextView = v.findViewById(R.id.tvBadgeType)

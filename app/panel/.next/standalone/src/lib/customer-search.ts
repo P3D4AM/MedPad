@@ -4,18 +4,31 @@ import {
   CUSTOMER_SEARCH_FIELD_KEYS,
   CUSTOMER_SEARCH_SORTS,
 } from './customer-search-fields'
+import {
+  normalizeSearchText,
+  normalizePhoneQuery,
+  sqlNormExpr,
+  sqlDigitsExpr,
+  sqlDigitsNormExpr,
+} from './customer-search-fold'
+import { fastLayerOk, FAST_COLS } from './customer-search-store'
 
 export { parseSearchFields } from './customer-search-fields'
 export { CUSTOMER_SEARCH_PAGE_SIZES } from './customer-search-fields'
+// the fold policy surface (unchanged since Phase 15.7 — now compiled from
+// the shared leaf module so the trigger layer uses the SAME tables)
+export { SEARCH_FOLD, normalizeSearchText, normalizePhoneQuery, sqlNormExpr, sqlDigitsExpr, sqlDigitsNormExpr } from './customer-search-fold'
+export { SEARCH_STORE_VERSION } from './customer-search-store'
 
 /**
  * Customer search — the ONE shared server-side search service for the
- * panel (Phase 15.7, part 3/4/5/6; audit fixes §1.2/§1.3).
+ * panel (Phase 15.7, part 3/4/5/6; audit fixes §1.2/§1.3; Phase 18).
  *
- * Used by BOTH consumers — the customers tab AND the new-visit form's
- * customer picker — over the SAME API route (GET /api/customers/search)
- * so an identical query + field selection produces IDENTICAL results in
- * both places. There is exactly ONE search implementation: this lib.
+ * Used by BOTH consumers — the customers tab, the standalone results page
+ * (Phase 18, mission §4) AND the new-visit form's customer picker — over
+ * the SAME API route (GET /api/customers/search) so an identical query +
+ * field selection produces IDENTICAL results everywhere. There is exactly
+ * ONE search implementation: this lib.
  *
  * DESIGN (per the phase instruction):
  *  * SERVER-SIDE everything: filtering, normalization, pagination
@@ -35,20 +48,33 @@ export { CUSTOMER_SEARCH_PAGE_SIZES } from './customer-search-fields'
  *      - every whitespace rune (tab/NBSP/thin/… — the JS \s class) → one
  *        space, runs collapsed, ends trimmed — ON BOTH SIDES
  *      - phone-style folding to digits over the documented separator
- *        class (' ' - . ( ) / +) on both sides
- *  * PAGINATION ORDER (audit §1.2): total → pages → page CLAMPED to the
- *    valid range → offset computed from the CLAMPED page → final query.
- *    page / pages / total / rows.length in the response are always
- *    mutually consistent (an over-large page request returns the LAST
- *    valid page's rows, never an empty page with a bogus number).
+ *        class (' ' - . ( ) / + _) on both sides
+ *  * PHASE 18 (mission §3 — the real query-cost fix): the same fold chain
+ *    is applied ONCE AT WRITE TIME into stored shadow columns (see
+ *    customer-search-store.ts — triggers + boot backfill, generated from
+ *    the same tables). When the layer is present the WHERE matches the
+ *    STORED columns with plain LIKE — zero REPLACE() per row at query
+ *    time. When absent (pre-migration boot, MEDPAD_SEARCH_LEGACY=1) the
+ *    engine runs the legacy inline REPLACE chains — identical semantics
+ *    (same builders, same tables). The equivalence is test-enforced
+ *    (test-customer-search18.sh compares both paths row-for-row).
+ *  * PAGINATION (audit §1.2 + Phase 18 single-scan): the page query
+ *    carries `COUNT(*) OVER() AS cnt` — ONE scan computes the page rows
+ *    AND the matched total (the pre-18 engine ran the full WHERE twice:
+ *    once for COUNT, once for the page). The clamp contract is preserved
+ *    exactly: an over-large page request (empty page beyond the last)
+ *    triggers the resolve-clamp-requery path and returns the LAST valid
+ *    page's rows; page/pages/total/rows stay mutually consistent.
  *  * FIELD SELECTION: the default is ALL fields; the caller may restrict
  *    to any subset (multi-select). A record matching several fields is
  *    returned ONCE (the WHERE is a single OR over the selected fields —
  *    one row can only match once).
- *  * INDEXES: contains-style LIKE '%…%' cannot use B-tree indexes. The
- *    indexes that DO matter for this surface (name/createdAt/updatedAt/
- *    active + ErpCustomer.code) serve the ORDER BY + common filters; the
- *    scan over the LIKE predicate is measured by the phase's perf test.
+ *  * INDEXES: contains-style LIKE '%…%' cannot use B-tree indexes; the
+ *    norm-column layer removes the per-row fold cost that dominated the
+ *    measured latency (the remaining scan is a plain LIKE per row). The
+ *    existing indexes (name/createdAt/updatedAt/active/type +
+ *    ErpCustomer.code) still serve the ORDER BY paths and the equality
+ *    filters exactly as before.
  *  * SECURITY: field keys and sort keys are validated against WHITELISTS
  *    (never interpolated unsanitized); every VALUE is bound as a
  *    parameter ($queryRawUnsafe positional binding) — SQL-injection-safe.
@@ -58,143 +84,6 @@ export { CUSTOMER_SEARCH_PAGE_SIZES } from './customer-search-fields'
 /** The search-contract version — returned by the route and used as a
  *  minification-safe build marker (the hardening suite greps for it). */
 export const SEARCH_POLICY_VERSION = '15.7.1'
-
-// ── the ONE normalization policy (audit §1.3) ────────────────────────────
-// Ordered [from, to] folds. JS applies them with .replace(ch, to); SQL
-// compiles the same list into nested REPLACE(col, from, to). The two
-// sides are identical BY CONSTRUCTION — there is no second algorithm.
-
-export const SEARCH_FOLD: ReadonlyArray<readonly [string, string]> = [
-  // zero-width + bidi controls + BOM → removed
-  ['\u200B', ''], ['\u200C', ''], ['\u200D', ''], ['\u200E', ''], ['\u200F', ''], ['\u2060', ''], ['\uFEFF', ''],
-  // tatweel/kashida → removed
-  ['\u0640', ''],
-  // Arabic → Persian letter folds
-  ['ي', 'ی'], ['ى', 'ی'], ['ئ', 'ی'], ['ك', 'ک'],
-  ['أ', 'ا'], ['إ', 'ا'], ['آ', 'ا'], ['ٱ', 'ا'], ['ة', 'ه'], ['ؤ', 'و'],
-  // Arabic number separators (٬ thousands, ٫ decimal) → removed
-  ['\u066C', ''], ['\u066B', ''],
-  // dash variants → ASCII hyphen (one hyphen class)
-  ['\u2010', '-'], ['\u2011', '-'], ['\u2012', '-'], ['\u2013', '-'], ['\u2014', '-'], ['\u2015', '-'], ['\u2212', '-'],
-  // comma/semicolon forms (incl. Persian ، ؛) → ONE space
-  [',', ' '], ['،', ' '], ['؛', ' '], [';', ' '],
-  // Persian + Arabic digits → ASCII
-  ['۰', '0'], ['٠', '0'], ['۱', '1'], ['١', '1'], ['۲', '2'], ['٢', '2'], ['۳', '3'], ['٣', '3'],
-  ['۴', '4'], ['٤', '4'], ['۵', '5'], ['٥', '5'], ['۶', '6'], ['٦', '6'], ['۷', '7'], ['٧', '7'],
-  ['۸', '8'], ['٨', '8'], ['۹', '9'], ['٩', '9'],
-]
-
-/** every OTHER whitespace rune folds to ONE plain space on both sides.
- *  Exactly the ECMAScript \s class minus the plain space itself and minus
- *  \uFEFF (already removed by SEARCH_FOLD). JS applies it via \s+ collapse;
- *  SQL compiles it into REPLACE(col, ch, ' ') + run collapse + TRIM. */
-const WS_TO_SPACE: readonly string[] = [
-  '\t', '\n', '\v', '\f', '\r',
-  '\u00A0', '\u1680', '\u2000', '\u2001', '\u2002', '\u2003', '\u2004', '\u2005', '\u2006', '\u2007', '\u2008', '\u2009', '\u200A',
-  '\u2028', '\u2029', '\u202F', '\u205F', '\u3000',
-]
-
-/** the documented phone separator class — stripped on BOTH sides by the
- *  digits-only phone fold (JS strips every non-digit; SQL strips exactly
- *  this class after the shared folds above). Phase 17 (mission §9.1):
- *  `_` JOINED the class — the pre-17 list lacked it while JS removed it,
- *  so stored `051_3811_0005` never matched the digits query (the SQL side
- *  kept the underscores). Comma/dash/NBSP are covered by SEARCH_FOLD/
- *  WS_TO_SPACE → space → stripped here. */
-const PHONE_SEPARATORS: readonly string[] = [' ', '-', '.', '(', ')', '/', '+', '_']
-
-/** Persian/Arabic character + digit folding for search — the shared policy
- *  (audit §1.3). Applied to the user's query on the server and mirrored
- *  char-for-char by sqlNormExpr below (same tables). */
-export function normalizeSearchText(s: string): string {
-  let t = s ?? ''
-  for (const [from, to] of SEARCH_FOLD) t = t.split(from).join(to)
-  // whitespace: every \s run → one space (covers tab, NBSP, thin spaces…)
-  t = t.replace(/\s+/g, ' ')
-  return t.trim()
-}
-
-/** Digits-only phone-form of a query (the shared separator class dropped).
- *  Used when the query looks phone-like — the SAME collapse is applied to
- *  phone-ish columns in SQL so both sides meet as digits. */
-export function normalizePhoneQuery(s: string): string {
-  return normalizeSearchText(s).replace(/[^0-9]/g, '')
-}
-
-// ── SQL normalization chain (the EXACT mirror — same tables) ─────────────
-
-function q(s: string): string {
-  // SQL string literal for the fixed (never user-supplied) constants
-  return "'" + s.replace(/'/g, "''") + "'"
-}
-
-/** The REPLACE() chain over a column expression — compiles the SAME
- *  SEARCH_FOLD + whitespace policy that normalizeSearchText applies:
- *  char folds, each whitespace rune → ' ', run collapse, TRIM. */
-export function sqlNormExpr(col: string): string {
-  let e = `COALESCE(${col}, '')`
-  for (const [from, to] of SEARCH_FOLD) e = `REPLACE(${e}, ${q(from)}, ${q(to)})`
-  for (const ch of WS_TO_SPACE) e = `REPLACE(${e}, ${q(ch)}, ' ')`
-  // collapse consecutive spaces (a 2^5 = 32-space run is the documented
-  // bound — JS \s+ handles any run; realistic data never exceeds it)
-  for (let i = 0; i < 5; i++) e = `REPLACE(${e}, '  ', ' ')`
-  return `TRIM(${e})`
-}
-
-/** Digits-only folding for phone-style columns (same separator class as
- *  normalizePhoneQuery, applied in SQL).
- *
- *  Phase 17 (mission §9.3 — the measured 817ms vs the 800ms cap): the
- *  full SEARCH_FOLD chain includes 11 LETTER folds (ي→ی، ك→ک، …) that are
- *  provably dead weight for a pure-digits comparison — a LIKE pattern of
- *  digits can never match a string containing letters, so folding letters
- *  cannot change the outcome. The digits chain therefore applies ONLY
- *  the folds that can affect a digits-vs-digits match: zero-width/BOM/
- *  tatweel removal, Arabic number separators, dash variants, comma/،/؛/;
- *  → space, Persian/Arabic digits → ASCII, and the whitespace class —
- *  then strips the separator class. Same output for any input whose
- *  digits-form matters; ~14 REPLACE() calls lighter per column per row
- *  (the phase-16 norm chain is what pushed the phone search past the
- *  threshold — this recovers it WITHOUT touching the norm path that the
- *  whitespace/name tests rely on). */
-const DIGITS_RELEVANT_FOLD: ReadonlyArray<readonly [string, string]> = SEARCH_FOLD.filter(
-  ([from]) => {
-    // keep: zero-width/BOM removals, tatweel, Arabic number separators,
-    // dash variants, comma-family → space, and the Persian/Arabic digit
-    // folds. Drop EXACTLY the 12 letter folds (by codepoint — auditable):
-    // أ 0623 · إ 0625 · آ 0627 · ٱ 0671 · ة 0629 · ؤ 0624 · ئ 0626 ·
-    // ي 064A · ك 0643 · ى 06CC · ٰ 0670 — letters cannot alter a
-    // digits-vs-digits comparison, so the REPLACEs are pure dead weight.
-    const LETTER_FOLD_CODES = new Set([0x0623, 0x0624, 0x0625, 0x0626, 0x0627, 0x0629, 0x0643, 0x064A, 0x0670, 0x0671, 0x06CC])
-    return !LETTER_FOLD_CODES.has(from.codePointAt(0) ?? -1)
-  },
-)
-
-export function sqlDigitsExpr(col: string): string {
-  let e = `COALESCE(${col}, '')`
-  for (const [from, to] of DIGITS_RELEVANT_FOLD) e = `REPLACE(${e}, ${q(from)}, ${q(to)})`
-  for (const ch of WS_TO_SPACE) e = `REPLACE(${e}, ${q(ch)}, ' ')`
-  // run-collapse is unnecessary here: every whitespace rune → ' ' and ' '
-  // itself is stripped right below; a run collapses one rune at a time.
-  for (const ch of PHONE_SEPARATORS) e = `REPLACE(${e}, ${q(ch)}, '')`
-  return e
-}
-
-/** A digits-relevant NORMAL chain — the norm-chain shape (ws → ' ', run
- *  collapse, TRIM) built from the SAME digits-relevant fold subset. Under a
- *  PURE-digits pattern the letter folds are provably irrelevant (letters
- *  can neither create nor destroy digit runs, so a digits-only LIKE match
- *  is unaffected by folding them) — using this chain for every field under
- *  pure-digit queries preserves the match outcome at ~half the cost
- *  (mission §9.3: the Phase-16 fold chain had pushed the phone search to
- *  817ms against the 800ms ceiling). */
-export function sqlDigitsNormExpr(col: string): string {
-  let e = `COALESCE(${col}, '')`
-  for (const [from, to] of DIGITS_RELEVANT_FOLD) e = `REPLACE(${e}, ${q(from)}, ${q(to)})`
-  for (const ch of WS_TO_SPACE) e = `REPLACE(${e}, ${q(ch)}, ' ')`
-  for (let i = 0; i < 5; i++) e = `REPLACE(${e}, '  ', ' ')`
-  return `TRIM(${e})`
-}
 
 // ── the search execution ──────────────────────────────────────────────
 
@@ -235,6 +124,11 @@ export interface CustomerSearchOutcome {
   normalizedQ: string
   /** which fields were searched */
   fields: string[]
+  /** Phase 18 — the DB-side time of the search queries (ms) */
+  dbMs: number
+  /** Phase 18 — which engine ran ('fast' = stored norm columns,
+   *  'legacy' = inline REPLACE chains; identical results either way) */
+  engine: 'fast' | 'legacy'
 }
 
 /** Execute the shared search (ids only — the caller hydrates the rows via
@@ -248,6 +142,8 @@ export async function searchCustomers(params: CustomerSearchParams): Promise<Cus
   const normalizedQ = normalizeSearchText(params.q ?? '')
   const digitsQ = normalizePhoneQuery(params.q ?? '')
   const digitsLike = digitsQ.length >= 3 ? digitsQ : null
+
+  const useFast = await fastLayerOk(db)
 
   const whereParts: string[] = []
   const values: Array<string | number> = []
@@ -265,22 +161,43 @@ export async function searchCustomers(params: CustomerSearchParams): Promise<Cus
     // every field's norm chain may use the digits-relevant fold subset
     // (identical match outcome, ~half the REPLACE() cost per row). The
     // phone fields' digits-LIKE keeps its separator-stripping semantics.
+    // Phase 18: on the stored-column layer the norm/digits columns ARE
+    // those folded forms (computed once at write time) — the same case
+    // analysis picks which stored column to LIKE.
     const pureDigits = /^[0-9]+$/.test(normalizedQ)
     const likes: string[] = []
     for (const f of activeFields) {
-      for (const col of f.exprs) {
-        if (pureDigits && f.phone && digitsLike) {
-          likes.push(`${sqlDigitsExpr(col)} LIKE ${ph(values, `%${digitsLike}%`)}`)
-        } else {
-          const normExpr = pureDigits ? sqlDigitsNormExpr(col) : sqlNormExpr(col)
-          likes.push(`${normExpr} LIKE ${ph(values, `%${normalizedQ}%`)}`)
-          if (f.phone && digitsLike) {
+      if (useFast) {
+        // stored norm columns: plain LIKE, zero per-row REPLACE()
+        const fast = FAST_COLS[f.key]
+        for (const col of fast.norm) {
+          if (pureDigits && f.phone && digitsLike) {
+            // fully subsumed by the digits columns below — skip
+          } else {
+            likes.push(`${col} LIKE ${ph(values, `%${normalizedQ}%`)}`)
+          }
+        }
+        if (f.phone && digitsLike) {
+          for (const col of fast.digits) {
+            likes.push(`${col} LIKE ${ph(values, `%${digitsLike}%`)}`)
+          }
+        }
+      } else {
+        // legacy inline REPLACE chains (unchanged Phase-17 behavior)
+        for (const col of f.exprs) {
+          if (pureDigits && f.phone && digitsLike) {
             likes.push(`${sqlDigitsExpr(col)} LIKE ${ph(values, `%${digitsLike}%`)}`)
+          } else {
+            const normExpr = pureDigits ? sqlDigitsNormExpr(col) : sqlNormExpr(col)
+            likes.push(`${normExpr} LIKE ${ph(values, `%${normalizedQ}%`)}`)
+            if (f.phone && digitsLike) {
+              likes.push(`${sqlDigitsExpr(col)} LIKE ${ph(values, `%${digitsLike}%`)}`)
+            }
           }
         }
       }
     }
-    whereParts.push('(' + likes.join(' OR ') + ')')
+    if (likes.length) whereParts.push('(' + likes.join(' OR ') + ')')
   }
 
   if (params.type && params.type !== 'all') {
@@ -289,7 +206,11 @@ export async function searchCustomers(params: CustomerSearchParams): Promise<Cus
   if (params.active === 'active') whereParts.push('c."active" = 1')
   if (params.active === 'inactive') whereParts.push('c."active" = 0')
   if (params.city && params.city !== 'all') {
-    whereParts.push(`${sqlNormExpr('c."city"')} = ${ph(values, normalizeSearchText(params.city))}`)
+    // the city filter is exact-match AFTER folding: the stored normCity
+    // (fast path) is sqlNormExpr(city) — the identical value the legacy
+    // path computes inline.
+    const cityEq = useFast ? `c."normCity" = ${ph(values, normalizeSearchText(params.city))}` : `${sqlNormExpr('c."city"')} = ${ph(values, normalizeSearchText(params.city))}`
+    whereParts.push(cityEq)
   }
   if (params.employeeId) {
     whereParts.push(
@@ -301,6 +222,7 @@ export async function searchCustomers(params: CustomerSearchParams): Promise<Cus
   }
 
   const whereSql = whereParts.length ? 'WHERE ' + whereParts.join(' AND ') : ''
+  const joinSql = `FROM "Customer" c LEFT JOIN "ErpCustomer" e ON e."erpCode" = c."erpCode"`
 
   const pageSize = Math.max(1, Math.min(500, Math.floor(params.pageSize)))
 
@@ -310,40 +232,54 @@ export async function searchCustomers(params: CustomerSearchParams): Promise<Cus
   // deterministic paging: the tie-breaker is the primary key
   const orderBy = `${sortCol} ${orderDir}, c."id" ${orderDir}`
 
-  // ── pagination in the MANDATED order (audit §1.2) ────────────────────
-  // (1) total → (2) pages → (3) page clamped INTO the valid range →
-  // (4) offset from the FINAL page → (5) the final query. page/pages/
-  // total/rows are always mutually consistent (an over-large request
-  // returns the LAST page, never an empty page with a bogus page number).
-  const countRows = await db.$queryRawUnsafe<Array<{ n: bigint | number }>>(
-    buildSql(`SELECT COUNT(*) AS n FROM "Customer" c LEFT JOIN "ErpCustomer" e ON e."erpCode" = c."erpCode" ${whereSql}`, values),
-    ...values,
-  )
-  const total = Number(countRows[0]?.n ?? 0)
-  const pages = Math.max(1, Math.ceil(total / pageSize))
-  const page = Math.min(Math.max(1, Math.floor(params.page)), pages)
-  const offset = (page - 1) * pageSize
+  const t0 = Date.now()
+  const run = <T>(sql: string, vals: Array<string | number>) =>
+    db.$queryRawUnsafe<T>(buildSql(sql, vals), ...vals)
 
-  // page query — ids only (hydration happens via Prisma afterwards).
-  // pageSize/page/offset are validated integers here — inlined as safe
-  // literals (Prisma raw binding of LIMIT is flaky across engines).
-  const pageValues = [...values]
-  const rows = await db.$queryRawUnsafe<Array<{ id: string }>>(
-    buildSql(
-      `SELECT c."id" FROM "Customer" c LEFT JOIN "ErpCustomer" e ON e."erpCode" = c."erpCode" ${whereSql} ORDER BY ${orderBy} LIMIT ${pageSize} OFFSET ${offset}`,
-      pageValues,
-    ),
-    ...pageValues,
+  // ── pagination, Phase 18 single-scan (contract: audit §1.2) ─────────
+  // The page query carries COUNT(*) OVER() — one scan yields the page's
+  // ids AND the matched total. The clamp contract is preserved exactly:
+  // an over-large page request (rows empty with page > 1) resolves the
+  // true total, clamps the page INTO the valid range and re-queries —
+  // the caller gets the LAST valid page's rows, page/pages/total/rows
+  // always mutually consistent.
+  let page = Math.max(1, Math.floor(params.page))
+  let offset = (page - 1) * pageSize
+  let pageRows = await run<Array<{ id: string; cnt: bigint | number }>>(
+    `SELECT c."id", COUNT(*) OVER() AS "cnt" ${joinSql} ${whereSql} ORDER BY ${orderBy} LIMIT ${pageSize} OFFSET ${offset}`,
+    values,
   )
+  let total = pageRows.length ? Number(pageRows[0].cnt) : 0
+  if (!pageRows.length && page > 1) {
+    // resolve the true total (cheap: plain equality/LIKE scan without
+    // window/sort), clamp, and re-run the page query
+    const countRows = await run<Array<{ n: bigint | number }>>(
+      `SELECT COUNT(*) AS n ${joinSql} ${whereSql}`,
+      values,
+    )
+    total = Number(countRows[0]?.n ?? 0)
+    const pages = Math.max(1, Math.ceil(total / pageSize))
+    page = Math.min(page, pages)
+    offset = (page - 1) * pageSize
+    pageRows = await run<Array<{ id: string; cnt: bigint | number }>>(
+      `SELECT c."id", COUNT(*) OVER() AS "cnt" ${joinSql} ${whereSql} ORDER BY ${orderBy} LIMIT ${pageSize} OFFSET ${offset}`,
+      values,
+    )
+    total = pageRows.length ? Number(pageRows[0].cnt) : total
+  }
+  const pages = Math.max(1, Math.ceil(total / pageSize))
+  const dbMs = Date.now() - t0
 
   return {
     total,
-    ids: rows.map((r) => r.id),
+    ids: pageRows.map((r) => r.id),
     page,
     pageSize,
     pages,
     normalizedQ,
     fields: activeFields.map((f) => f.key),
+    dbMs,
+    engine: useFast ? 'fast' : 'legacy',
   }
 }
 

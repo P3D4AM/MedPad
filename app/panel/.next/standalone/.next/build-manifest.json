@@ -7,23 +7,25 @@
     "static/chunks/0cz1d0mv5g_q7.js"
   ],
   "lowPriorityFiles": [
-    "static/ATQqhfalXaYFhkq0Ms4cb/_buildManifest.js",
-    "static/ATQqhfalXaYFhkq0Ms4cb/_ssgManifest.js",
-    "static/ATQqhfalXaYFhkq0Ms4cb/_clientMiddlewareManifest.js"
+    "static/KaORyIX-R0JrFPPOSIxVe/_buildManifest.js",
+    "static/KaORyIX-R0JrFPPOSIxVe/_ssgManifest.js",
+    "static/KaORyIX-R0JrFPPOSIxVe/_clientMiddlewareManifest.js"
   ],
   "rootMainFiles": [
-    "static/chunks/19wg2q9r2_sev.js",
-    "static/chunks/24opg69bo2fph.js",
+    "static/chunks/42d8_ot90qk-z.js",
+    "static/chunks/3srfjz42u14tx.js",
     "static/chunks/41cspuqx5kxkm.js",
+    "static/chunks/0dv54dv5s_cuo.js",
     "static/chunks/turbopack-2c3mg3r-05n1w.js"
   ],
   "rootMainFilesTree": {},
   "pagesChunkGroupBootstrapParams": {
     "/page": {
       "otherChunks": [
-        "static/chunks/19wg2q9r2_sev.js",
-        "static/chunks/24opg69bo2fph.js",
-        "static/chunks/41cspuqx5kxkm.js"
+        "static/chunks/42d8_ot90qk-z.js",
+        "static/chunks/3srfjz42u14tx.js",
+        "static/chunks/41cspuqx5kxkm.js",
+        "static/chunks/0dv54dv5s_cuo.js"
       ],
       "runtimeModuleIds": [
         94553
@@ -31,9 +33,10 @@
     },
     "/_not-found/page": {
       "otherChunks": [
-        "static/chunks/19wg2q9r2_sev.js",
-        "static/chunks/24opg69bo2fph.js",
-        "static/chunks/41cspuqx5kxkm.js"
+        "static/chunks/42d8_ot90qk-z.js",
+        "static/chunks/3srfjz42u14tx.js",
+        "static/chunks/41cspuqx5kxkm.js",
+        "static/chunks/0dv54dv5s_cuo.js"
       ],
       "runtimeModuleIds": [
         94553
@@ -41,9 +44,21 @@
     },
     "/_global-error/page": {
       "otherChunks": [
-        "static/chunks/19wg2q9r2_sev.js",
-        "static/chunks/24opg69bo2fph.js",
-        "static/chunks/41cspuqx5kxkm.js"
+        "static/chunks/42d8_ot90qk-z.js",
+        "static/chunks/3srfjz42u14tx.js",
+        "static/chunks/41cspuqx5kxkm.js",
+        "static/chunks/0dv54dv5s_cuo.js"
+      ],
+      "runtimeModuleIds": [
+        94553
+      ]
+    },
+    "/search/page": {
+      "otherChunks": [
+        "static/chunks/42d8_ot90qk-z.js",
+        "static/chunks/3srfjz42u14tx.js",
+        "static/chunks/41cspuqx5kxkm.js",
+        "static/chunks/0dv54dv5s_cuo.js"
       ],
       "runtimeModuleIds": [
         94553

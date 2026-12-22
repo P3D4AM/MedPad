@@ -90,5 +90,6 @@
   "/api/push/subscribe/route": "app/api/push/subscribe/route.js",
   "/api/route": "app/api/route.js",
   "/api/stats/route": "app/api/stats/route.js",
-  "/page": "app/page.js"
+  "/page": "app/page.js",
+  "/search/page": "app/search/page.js"
 }

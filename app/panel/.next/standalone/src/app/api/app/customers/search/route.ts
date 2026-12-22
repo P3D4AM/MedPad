@@ -6,6 +6,7 @@ import {
   parseSearchFields,
   CUSTOMER_SEARCH_PAGE_SIZES,
   SEARCH_POLICY_VERSION,
+  SEARCH_STORE_VERSION,
 } from '@/lib/customer-search'
 
 /**
@@ -76,6 +77,10 @@ export async function GET(req: NextRequest) {
   return NextResponse.json({
     ok: true,
     policy: SEARCH_POLICY_VERSION,
+    // Phase 18 evidence: which engine ran + the DB-side query time
+    engine: out.engine,
+    engineVersion: SEARCH_STORE_VERSION,
+    dbMs: out.dbMs,
     total: out.total,
     page: out.page,
     pageSize: out.pageSize,

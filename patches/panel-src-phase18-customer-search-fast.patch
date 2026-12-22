@@ -1,0 +1,1741 @@
+diff --git a/src/app/api/app/customers/search/route.ts b/src/app/api/app/customers/search/route.ts
+index e2778ea..3bc9c68 100644
+--- a/src/app/api/app/customers/search/route.ts
++++ b/src/app/api/app/customers/search/route.ts
+@@ -6,6 +6,7 @@ import {
+   parseSearchFields,
+   CUSTOMER_SEARCH_PAGE_SIZES,
+   SEARCH_POLICY_VERSION,
++  SEARCH_STORE_VERSION,
+ } from '@/lib/customer-search'
+ 
+ /**
+@@ -76,6 +77,10 @@ export async function GET(req: NextRequest) {
+   return NextResponse.json({
+     ok: true,
+     policy: SEARCH_POLICY_VERSION,
++    // Phase 18 evidence: which engine ran + the DB-side query time
++    engine: out.engine,
++    engineVersion: SEARCH_STORE_VERSION,
++    dbMs: out.dbMs,
+     total: out.total,
+     page: out.page,
+     pageSize: out.pageSize,
+diff --git a/src/app/api/customers/search/route.ts b/src/app/api/customers/search/route.ts
+index 95e8043..9a08927 100644
+--- a/src/app/api/customers/search/route.ts
++++ b/src/app/api/customers/search/route.ts
+@@ -6,6 +6,7 @@ import {
+   parseSearchFields,
+   CUSTOMER_SEARCH_PAGE_SIZES,
+   SEARCH_POLICY_VERSION,
++  SEARCH_STORE_VERSION,
+ } from '@/lib/customer-search'
+ 
+ /**
+@@ -87,6 +88,10 @@ export async function GET(req: NextRequest) {
+   return NextResponse.json({
+     ok: true,
+     policy: SEARCH_POLICY_VERSION,
++    // Phase 18 evidence: which engine ran + the DB-side query time
++    engine: out.engine,
++    engineVersion: SEARCH_STORE_VERSION,
++    dbMs: out.dbMs,
+     total: out.total,
+     page: out.page,
+     pageSize: out.pageSize,
+diff --git a/src/app/search/page.tsx b/src/app/search/page.tsx
+new file mode 100644
+index 0000000..23296c9
+--- /dev/null
++++ b/src/app/search/page.tsx
+@@ -0,0 +1,50 @@
++'use client'
++
++/**
++ * The STANDALONE customer-search results route (Phase 18, mission §4).
++ *
++ * A real page of the panel app — pressing Enter in the customers tab
++ * navigates here (/search). Same origin, same session cookie, same shared
++ * search engine: the page simply renders the results view starting from
++ * the EXACT search the tab had. Not authenticated → back to the login
++ * page (the standing access model of the panel).
++ */
++import { useEffect, useState } from 'react'
++import { useRouter } from 'next/navigation'
++import CustomerSearchResultsPage from '@/components/panel/CustomerSearchResultsPage'
++
++export default function SearchPage() {
++  const router = useRouter()
++  const [authed, setAuthed] = useState<boolean | null>(null)
++
++  useEffect(() => {
++    ;(async () => {
++      // session check via a cheap authenticated endpoint
++      try {
++        const res = await fetch('/api/stats', { cache: 'no-store' })
++        setAuthed(res.ok)
++      } catch {
++        setAuthed(false)
++      }
++    })()
++  }, [router])
++
++  if (authed === null) {
++    return (
++      <div className="min-h-screen flex items-center justify-center">
++        <div className="h-8 w-8 animate-spin rounded-full border-4 border-primary border-t-transparent" />
++      </div>
++    )
++  }
++
++  if (!authed) {
++    router.replace('/')
++    return (
++      <div className="min-h-screen flex items-center justify-center">
++        <p className="text-sm text-muted-foreground">در حال انتقال به صفحهٔ ورود…</p>
++      </div>
++    )
++  }
++
++  return <CustomerSearchResultsPage />
++}
+diff --git a/src/components/panel/CustomerSearchResultsPage.tsx b/src/components/panel/CustomerSearchResultsPage.tsx
+new file mode 100644
+index 0000000..3067389
+--- /dev/null
++++ b/src/components/panel/CustomerSearchResultsPage.tsx
+@@ -0,0 +1,464 @@
++'use client'
++
++/**
++ * The STANDALONE customer-search results page (Phase 18, mission §4).
++ *
++ * Reached by pressing Enter in the customers tab; it starts from the
++ * EXACT view the tab had (query + fields + filters + sort + pageSize —
++ * the shared persisted state, see lib/search-state.ts) and lets the
++ * admin browse the FULL result set with REAL server-side pagination —
++ * the browser never receives the whole table, every page is one bounded
++ * AJAX request to the SAME shared engine (GET /api/customers/search).
++ *
++ * Returning to the customers tab (بازگشت) carries the current search
++ * state back — the tab restores the query, filters AND the position
++ * without a second keystroke. Opening a customer's profile works exactly
++ * as in the tab (the same CustomerProfile dialog).
++ */
++import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
++import { useRouter } from 'next/navigation'
++import { Button } from '@/components/ui/button'
++import { Input } from '@/components/ui/input'
++import { Badge } from '@/components/ui/badge'
++import { ScrollArea } from '@/components/ui/scroll-area'
++import { Checkbox } from '@/components/ui/checkbox'
++import { ArrowRight, CalendarCheck, Package, Search, X } from 'lucide-react'
++import CustomerProfile from './CustomerProfile'
++import type { Customer, Employee } from '@/lib/types'
++import { faDate } from '@/lib/realtime'
++import { IRAN_CITIES } from '@/lib/iran-cities'
++import { CUSTOMER_SEARCH_FIELDS, CUSTOMER_SEARCH_FIELD_KEYS, CUSTOMER_SEARCH_PAGE_SIZES } from '@/lib/customer-search-fields'
++import { loadSearchState, saveSearchState } from '@/lib/search-state'
++
++/** Customer row as served by GET /api/customers/search (same shape as the
++ *  customers tab — the shared hydration of the search route). */
++interface CustomerRow extends Customer {
++  lastName?: string | null
++  title?: string | null
++  specialty?: string | null
++  managerName?: string | null
++  phone2?: string | null
++  district?: string | null
++  postalCode?: string | null
++  active?: boolean
++  lastVisitAt?: string | null
++  purchaseTotal?: number
++  lastPurchaseAt?: string | null
++}
++
++function typeFa(t: string) {
++  return t === 'doctor' ? 'پزشک' : t === 'clinic' ? 'کلینیک' : t === 'pharmacy' ? 'داروخانه' : 'سایر'
++}
++
++export default function CustomerSearchResultsPage() {
++  const router = useRouter()
++
++  // the shared persisted state — the tab's exact view at Enter-time
++  const restored = useMemo(() => loadSearchState(), [])
++  const [query, setQuery] = useState(restored.query)
++  const [fType, setFType] = useState<string>(restored.fType)
++  const [fActive, setFActive] = useState<string>(restored.fActive)
++  const [fEmp, setFEmp] = useState<string>(restored.fEmp)
++  const [fCity, setFCity] = useState<string>(restored.fCity)
++  const [searchFields, setSearchFields] = useState<string[]>(restored.fields)
++  const [fieldsOpen, setFieldsOpen] = useState(false)
++  const [sort, setSort] = useState<string>(restored.sort)
++  const [order, setOrder] = useState<'asc' | 'desc'>(restored.order)
++  const [pageSize, setPageSize] = useState<number>(restored.pageSize)
++  const [page, setPage] = useState(1) // always start the browsing at page 1
++
++  const [rows, setRows] = useState<CustomerRow[]>([])
++  const [total, setTotal] = useState(0)
++  const [pages, setPages] = useState(1)
++  const [loading, setLoading] = useState(true)
++  const [searchError, setSearchError] = useState<string | null>(null)
++  const [tookMs, setTookMs] = useState<number | null>(null)
++  const [employees, setEmployees] = useState<Employee[]>([])
++  const [profileId, setProfileId] = useState<string | null>(null)
++
++  const abortRef = useRef<AbortController | null>(null)
++  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
++  const lastReqKeyRef = useRef<string | null>(null)
++
++  const doSearch = useCallback(
++    async (overridePage?: number) => {
++      abortRef.current?.abort()
++      const ac = new AbortController()
++      abortRef.current = ac
++      const effPage = overridePage ?? page
++      const params = new URLSearchParams()
++      if (query.trim()) params.set('q', query.trim())
++      if (searchFields.length < CUSTOMER_SEARCH_FIELD_KEYS.length) {
++        params.set('fields', searchFields.join(','))
++      }
++      params.set('page', String(effPage))
++      params.set('pageSize', String(pageSize))
++      params.set('sort', sort)
++      params.set('order', order)
++      if (fType !== 'all') params.set('type', fType)
++      if (fActive !== 'all') params.set('active', fActive)
++      if (fCity !== 'all') params.set('city', fCity)
++      if (fEmp !== 'all') params.set('employeeId', fEmp)
++      const reqKey = params.toString()
++      if (reqKey === lastReqKeyRef.current) return // identical view — already served
++      lastReqKeyRef.current = reqKey
++      setLoading(true)
++      setSearchError(null)
++      try {
++        const res = await fetch('/api/customers/search?' + reqKey, {
++          cache: 'no-store',
++          signal: ac.signal,
++        })
++        if (!res.ok) throw new Error(String(res.status))
++        const data = await res.json()
++        if (ac !== abortRef.current) return // superseded — drop the stale answer
++        if (data.ok) {
++          setRows(data.customers ?? [])
++          setTotal(data.total ?? 0)
++          setPages(data.pages ?? 1)
++          setTookMs(data.tookMs ?? null)
++          if (overridePage) setPage(overridePage)
++        } else {
++          setSearchError(data.error ?? 'خطا در جستجو')
++        }
++      } catch (e) {
++        if ((e as Error)?.name === 'AbortError') return
++        lastReqKeyRef.current = null
++        setSearchError('خطا در ارتباط هنگام جستجوی مشتریان')
++      } finally {
++        if (ac === abortRef.current) setLoading(false)
++      }
++    },
++    [query, searchFields, page, pageSize, sort, order, fType, fActive, fEmp, fCity],
++  )
++
++  // initial fetch + page navigation — instant (no debounce). The mount
++  // run fetches page 1; every page click is one bounded request.
++  useEffect(() => {
++    void doSearch()
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [page])
++
++  // debounced re-search on ANY search/filter change (NOT page — pagination
++  // is instant). Filter changes reset to page 1. Phase 18: 150 ms.
++  // First-run guard: the page effect above already fetched the initial
++  // page — a second scheduled search on mount would be a duplicate.
++  const filterEffectRanRef = useRef(false)
++  useEffect(() => {
++    if (!filterEffectRanRef.current) {
++      filterEffectRanRef.current = true
++      return
++    }
++    if (debounceRef.current) clearTimeout(debounceRef.current)
++    debounceRef.current = setTimeout(() => {
++      if (page !== 1) {
++        setPage(1)
++      } else {
++        void doSearch(1)
++      }
++    }, 150)
++    return () => {
++      if (debounceRef.current) clearTimeout(debounceRef.current)
++    }
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [query, searchFields, fType, fActive, fEmp, fCity, pageSize, sort, order])
++
++  // one-time loads: employees (for the rep filter)
++  useEffect(() => {
++    ;(async () => {
++      try {
++        const res = await fetch('/api/employees', { cache: 'no-store' })
++        const data = await res.json()
++        if (data.ok) setEmployees(data.employees)
++      } catch { /* optional filter only */ }
++    })()
++  }, [])
++
++  // persist the shared state on every change — returning to the tab
++  // restores THIS view (mission §4 item 8)
++  useEffect(() => {
++    saveSearchState({ query, fields: searchFields, fType, fActive, fEmp, fCity, sort, order, pageSize, page, ts: 0 })
++  }, [query, searchFields, fType, fActive, fEmp, fCity, sort, order, pageSize, page])
++
++  const cities = useMemo(() => {
++    const s = new Set<string>()
++    IRAN_CITIES.forEach((c) => s.add(c.city))
++    return [...s].sort((a, b) => a.localeCompare(b, 'fa'))
++  }, [])
++
++  // ── PROFILE MODE (mission §4 item 7) — the same full-width dossier the
++  // customers tab shows: while a profile is open, the results list is
++  // replaced by the profile + a بازگشت به نتایج button (the CustomerProfile
++  // component itself has no close control — the parent owns it).
++  if (profileId) {
++    return (
++      <div className="min-h-screen bg-background" dir="rtl" data-testid="search-results-page">
++        <div className="mx-auto max-w-5xl space-y-3 p-4">
++          <div className="flex items-center gap-2">
++            <Button
++              variant="ghost"
++              size="sm"
++              onClick={() => setProfileId(null)}
++              data-testid="search-results-profile-back"
++              title="بازگشت به نتایج جستجو"
++            >
++              <ArrowRight className="h-4 w-4" /> بازگشت به نتایج
++            </Button>
++            <h1 className="text-base font-semibold">پروندهٔ مشتری</h1>
++          </div>
++          <CustomerProfile customerId={profileId} onClose={() => setProfileId(null)} />
++        </div>
++      </div>
++    )
++  }
++
++  return (
++    <div className="min-h-screen bg-background" dir="rtl" data-testid="search-results-page">
++      <div className="mx-auto max-w-5xl space-y-3 p-4">
++        {/* header — back to the customers tab (state preserved) */}
++        <div className="flex items-center gap-2">
++          <Button
++            variant="outline"
++            size="sm"
++            onClick={() => router.push('/#tab=customers')}
++            data-testid="search-results-back"
++            title="بازگشت به تب مشتریان — عبارت جستجو، فیلترها و وضعیت حفظ می‌شود"
++          >
++            <ArrowRight className="h-4 w-4" /> بازگشت به تب مشتریان
++          </Button>
++          <h1 className="text-base font-semibold">نتایج جستجوی مشتریان</h1>
++        </div>
++
++        {/* the search bar — starts from the tab's exact query */}
++        <div className="space-y-2 rounded-xl border bg-card p-2.5">
++          <div className="flex items-center gap-2">
++            <div className="relative flex-1">
++              <Search className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
++              <Input
++                value={query}
++                onChange={(e) => setQuery(e.target.value)}
++                onKeyDown={(e) => {
++                  // Enter here = immediate re-search (already on the page)
++                  if (e.key === 'Enter') {
++                    if (debounceRef.current) clearTimeout(debounceRef.current)
++                    if (page !== 1) setPage(1)
++                    else void doSearch(1)
++                  }
++                }}
++                placeholder="عبارت جستجو…"
++                className="h-9 pr-8 pl-9"
++                data-testid="search-results-input"
++              />
++              {loading && (
++                <span className="absolute left-8 top-1/2 -translate-y-1/2 text-[10px] text-muted-foreground">در حال جستجو…</span>
++              )}
++              {query && (
++                <button onClick={() => setQuery('')} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground" aria-label="پاک کردن جستجو" data-testid="search-results-clear">
++                  <X className="h-3.5 w-3.5" />
++                </button>
++              )}
++            </div>
++            {/* field picker — the same shared registry */}
++            <div className="relative">
++              <Button variant="outline" size="sm" className="h-9 whitespace-nowrap" onClick={() => setFieldsOpen((v) => !v)} title="فیلدهای جستجو" data-testid="search-results-fields-btn">
++                فیلدها
++                <Badge variant="secondary" className="ml-1">
++                  {searchFields.length === CUSTOMER_SEARCH_FIELD_KEYS.length ? 'همه' : searchFields.length.toLocaleString('fa-IR')}
++                </Badge>
++              </Button>
++              {fieldsOpen && (
++                <div className="absolute right-0 z-30 mt-1 max-h-72 w-64 overflow-auto rounded-lg border bg-popover p-2 shadow-lg">
++                  <div className="flex items-center justify-between border-b pb-1.5">
++                    <span className="text-xs font-medium">جستجو در کدام فیلدها؟</span>
++                    <button className="text-[10px] text-muted-foreground underline" onClick={() => setSearchFields([...CUSTOMER_SEARCH_FIELD_KEYS])}>
++                      همهٔ فیلدها
++                    </button>
++                  </div>
++                  {CUSTOMER_SEARCH_FIELDS.map((f) => (
++                    <label key={f.key} className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 hover:bg-muted/50" data-testid={`search-results-field-${f.key}`}>
++                      <Checkbox
++                        checked={searchFields.includes(f.key)}
++                        onCheckedChange={(v) => {
++                          setSearchFields((cur) => (v ? [...cur, f.key] : cur.filter((k) => k !== f.key)))
++                        }}
++                      />
++                      <span className="text-xs">{f.label}</span>
++                    </label>
++                  ))}
++                  <p className="mt-1 border-t pt-1.5 text-[10px] leading-4 text-muted-foreground">
++                    حالت پیش‌فرض: همهٔ فیلدها. انتخاب فیلدها روی همین صفحه و بعد از بازگشت به تب مشتریان هم حفظ می‌شود.
++                  </p>
++                </div>
++              )}
++            </div>
++          </div>
++
++          {/* the same filter bar as the tab — preserved (mission §4 item 6) */}
++          <div className="flex flex-wrap gap-1.5 text-xs">
++            <select value={fType} onChange={(e) => setFType(e.target.value)} className="h-8 rounded-lg border border-input bg-background px-2 text-xs" aria-label="نوع مشتری">
++              <option value="all">همهٔ انواع</option>
++              <option value="doctor">پزشک</option>
++              <option value="clinic">کلینیک</option>
++              <option value="pharmacy">داروخانه</option>
++              <option value="other">سایر</option>
++            </select>
++            <select value={fActive} onChange={(e) => setFActive(e.target.value)} className="h-8 rounded-lg border border-input bg-background px-2 text-xs" aria-label="وضعیت">
++              <option value="all">فعال و غیرفعال</option>
++              <option value="active">فقط فعال</option>
++              <option value="inactive">فقط غیرفعال</option>
++            </select>
++            <select value={fEmp} onChange={(e) => setFEmp(e.target.value)} className="h-8 max-w-36 rounded-lg border border-input bg-background px-2 text-xs" aria-label="مدرپ">
++              <option value="all">همهٔ مدرپ‌ها</option>
++              {employees.map((e) => (
++                <option key={e.id} value={e.id}>{e.name}</option>
++              ))}
++            </select>
++            <select value={fCity} onChange={(e) => setFCity(e.target.value)} className="h-8 max-w-32 rounded-lg border border-input bg-background px-2 text-xs" aria-label="شهر">
++              <option value="all">همهٔ شهرها</option>
++              {cities.map((ct) => (
++                <option key={ct} value={ct}>{ct}</option>
++              ))}
++            </select>
++            <select
++              value={sort + ':' + order}
++              onChange={(e) => {
++                const [s, o] = e.target.value.split(':')
++                setSort(s)
++                setOrder(o === 'asc' ? 'asc' : 'desc')
++              }}
++              className="h-8 rounded-lg border border-input bg-background px-2 text-xs"
++              aria-label="مرتب‌سازی"
++            >
++              <option value="createdAt:desc">تاریخ ثبت (جدیدترین)</option>
++              <option value="createdAt:asc">تاریخ ثبت (قدیمی‌ترین)</option>
++              <option value="name:asc">نام (الفبا)</option>
++              <option value="name:desc">نام (برعکس)</option>
++              <option value="lastName:asc">نام خانوادگی (الفبا)</option>
++              <option value="updatedAt:desc">آخرین به‌روزرسانی</option>
++            </select>
++            <select
++              value={pageSize}
++              onChange={(e) => setPageSize(Number(e.target.value))}
++              className="h-8 rounded-lg border border-input bg-background px-2 text-xs"
++              aria-label="تعداد در هر صفحه"
++            >
++              {CUSTOMER_SEARCH_PAGE_SIZES.map((n) => (
++                <option key={n} value={n}>{n.toLocaleString('fa-IR')} در صفحه</option>
++              ))}
++            </select>
++            <span className="ml-auto self-center text-[11px] text-muted-foreground" data-testid="search-results-summary">
++              {/* the search phrase + the total count (mission §4 items 1+2) */}
++              {query.trim() ? `«${query.trim()}» — ` : ''}
++              {total > 0
++                ? `${((page - 1) * pageSize + 1).toLocaleString('fa-IR')}–${Math.min(page * pageSize, total).toLocaleString('fa-IR')} از ${total.toLocaleString('fa-IR')}`
++                : '۰'}
++              {tookMs !== null && ` · ${tookMs.toLocaleString('fa-IR')}ms`}
++            </span>
++          </div>
++          {searchError && (
++            <p className="text-xs text-red-700 dark:text-red-400">{searchError}</p>
++          )}
++        </div>
++
++        {/* the results — server-side pagination (mission §4 item 3) */}
++        <ScrollArea className="h-[62vh] rounded-xl border">
++          <div className={`divide-y mp-scroll transition-opacity ${loading ? 'opacity-60' : ''}`}>
++            {loading && rows.length === 0 && (
++              <p className="p-8 text-center text-sm text-muted-foreground">در حال بارگذاری…</p>
++            )}
++            {rows.length === 0 && !loading && (
++              <p className="p-8 text-center text-sm text-muted-foreground" data-testid="search-results-empty">
++                نتیجه‌ای با این جستجو/فیلترها یافت نشد
++              </p>
++            )}
++            {rows.map((c) => (
++              <div
++                key={c.id}
++                onClick={() => setProfileId(c.id)}
++                data-testid="search-results-row"
++                className="cursor-pointer p-3 transition-colors hover:bg-muted/60"
++              >
++                <div className="flex items-center gap-2">
++                  <Badge variant="secondary" className="shrink-0">{typeFa(c.type)}</Badge>
++                  {(!c.assignments || c.assignments.length === 0) && (
++                    <Badge className="shrink-0 bg-warning/15 text-warning-foreground hover:bg-warning/15">بدون تخصیص</Badge>
++                  )}
++                  {c.active === false && (
++                    <Badge variant="destructive" className="shrink-0">غیرفعال</Badge>
++                  )}
++                  <span className="flex-1 truncate font-medium">
++                    {c.name}{c.lastName ? ` ${c.lastName}` : ''}
++                  </span>
++                  {c.city && (
++                    <span className="hidden shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground sm:inline" title={c.province || undefined}>
++                      {c.city}
++                    </span>
++                  )}
++                </div>
++                {(c.address || c.specialty) && (
++                  <p className="mt-1 truncate text-xs text-muted-foreground">
++                    {c.specialty ? `${c.specialty} — ` : ''}{c.address || ''}
++                  </p>
++                )}
++                <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-xs text-muted-foreground">
++                  {c.lastVisitAt && (
++                    <span className="flex items-center gap-1">
++                      <CalendarCheck className="h-3 w-3 text-success" />
++                      آخرین ویزیت: {faDate(c.lastVisitAt)}
++                    </span>
++                  )}
++                  {c.lastPurchaseAt && (
++                    <span className="flex items-center gap-1">
++                      <Package className="h-3 w-3 text-chart-4" />
++                      آخرین خرید: {faDate(c.lastPurchaseAt)}
++                    </span>
++                  )}
++                  <span>چک‌این‌ها: {(c._count?.checkins ?? 0).toLocaleString('fa-IR')}</span>
++                  {c.assignments && c.assignments.length > 0 && (
++                    <span>مدرپ: {c.assignments.map((a) => a.employee.name).join('، ')}</span>
++                  )}
++                </div>
++              </div>
++            ))}
++          </div>
++        </ScrollArea>
++
++        {/* pagination — page numbers, prev/next, count (mission §4 items 4+5) */}
++        {pages > 1 || total > pageSize ? (
++          <div className="flex flex-wrap items-center justify-center gap-1.5 text-xs">
++            <Button variant="outline" size="sm" className="h-7" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))} data-testid="search-results-page-prev">
++              صفحهٔ قبلی
++            </Button>
++            {Array.from({ length: Math.min(7, pages) }, (_, i) => {
++              let p = i + 1
++              if (pages > 7) {
++                const mid = 4
++                p = page <= mid ? i + 1 : page > pages - mid ? pages - 6 + i : page - mid + i
++                p = Math.min(Math.max(1, p), pages)
++              }
++              return (
++                <Button
++                  key={p}
++                  variant={p === page ? 'default' : 'outline'}
++                  size="sm"
++                  className="h-7 min-w-8"
++                  disabled={p === page}
++                  onClick={() => setPage(p)}
++                >
++                  {p.toLocaleString('fa-IR')}
++                </Button>
++              )
++            })}
++            <Button variant="outline" size="sm" className="h-7" disabled={page >= pages} onClick={() => setPage((p) => Math.min(pages, p + 1))} data-testid="search-results-page-next">
++              صفحهٔ بعدی
++            </Button>
++            <span className="text-muted-foreground" data-testid="search-results-pages-label">
++              صفحهٔ {page.toLocaleString('fa-IR')} از {pages.toLocaleString('fa-IR')} · مجموع {total.toLocaleString('fa-IR')} مشتری
++            </span>
++          </div>
++        ) : null}
++      </div>
++
++    </div>
++  )
++}
+diff --git a/src/components/panel/CustomersTab.tsx b/src/components/panel/CustomersTab.tsx
+index aeb5b19..bbd8c38 100644
+--- a/src/components/panel/CustomersTab.tsx
++++ b/src/components/panel/CustomersTab.tsx
+@@ -1,6 +1,7 @@
+ 'use client'
+ 
+ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
++import { useRouter } from 'next/navigation'
+ import { Button } from '@/components/ui/button'
+ import { Input } from '@/components/ui/input'
+ import { Label } from '@/components/ui/label'
+@@ -25,6 +26,7 @@ import type { Customer, Employee } from '@/lib/types'
+ import { faDate, faDateTime } from '@/lib/realtime'
+ import { findIranCity, IRAN_CITIES } from '@/lib/iran-cities'
+ import { CUSTOMER_SEARCH_FIELDS, CUSTOMER_SEARCH_FIELD_KEYS } from '@/lib/customer-search-fields'
++import { loadSearchState, saveSearchState } from '@/lib/search-state'
+ 
+ /** Customer row as served by GET /api/customers (Customer-360 extension). */
+ interface CustomerRow extends Customer {
+@@ -97,28 +99,40 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+   const [geoCity, setGeoCity] = useState<string | null>(null)
+   const [geoHint, setGeoHint] = useState<string | null>(null)
+   // Customer 360 — search + filters (mission §6.1)
+-  const [query, setQuery] = useState('')
+-  const [fType, setFType] = useState<string>('all')
+-  const [fActive, setFActive] = useState<string>('all')
+-  const [fEmp, setFEmp] = useState<string>('all')
+-  const [fCity, setFCity] = useState<string>('all')
++  // Phase 18 (mission §2/§4): the state is the SHARED persisted search
++  // state — the tab hydrates from sessionStorage on mount (returning from
++  // the /search results page restores query + filters + position) and
++  // writes it on every change, so Enter can carry the EXACT same search
++  // into the standalone results page.
++  const restored = useMemo(() => loadSearchState(), [])
++  const [query, setQuery] = useState(restored.query)
++  const [fType, setFType] = useState<string>(restored.fType)
++  const [fActive, setFActive] = useState<string>(restored.fActive)
++  const [fEmp, setFEmp] = useState<string>(restored.fEmp)
++  const [fCity, setFCity] = useState<string>(restored.fCity)
+   // ── Phase 15.7 — SERVER-SIDE search state (pagination/sort/fields).
+   // The full-customer-list fetch is GONE: the tab requests exactly one
+   // page of results from the shared /api/customers/search endpoint
+-  // (300 ms debounce + AbortController — stale responses are dropped).
++  // (Phase 18: 150 ms debounce + AbortController — stale responses are
++  // dropped; the previous page STAYS visible while the next loads).
+   const [total, setTotal] = useState(0)
+-  const [page, setPage] = useState(1)
+-  const [pageSize, setPageSize] = useState(50)
++  const [page, setPage] = useState(restored.page)
++  const [pageSize, setPageSize] = useState(restored.pageSize)
+   const [pages, setPages] = useState(1)
+-  const [sort, setSort] = useState<string>('createdAt')
+-  const [order, setOrder] = useState<'asc' | 'desc'>('desc')
+-  const [searchFields, setSearchFields] = useState<string[]>([...CUSTOMER_SEARCH_FIELD_KEYS])
++  const [sort, setSort] = useState<string>(restored.sort)
++  const [order, setOrder] = useState<'asc' | 'desc'>(restored.order)
++  const [searchFields, setSearchFields] = useState<string[]>(restored.fields)
+   const [fieldsOpen, setFieldsOpen] = useState(false)
+   const [searchError, setSearchError] = useState<string | null>(null)
+   const [tookMs, setTookMs] = useState<number | null>(null)
+   const [unassignedTotal, setUnassignedTotal] = useState(0)
+   const abortRef = useRef<AbortController | null>(null)
+   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
++  // Phase 18 (mission §2) — duplicate-request guard: the exact key of the
++  // last SEARCH request. Identical views (same params + page) are skipped
++  // unless forced (explicit refresh / post-mutation re-fetch). A FAILED
++  // request clears the key so the retry is never blocked.
++  const lastReqKeyRef = useRef<string | null>(null)
+   // package 7 — bulk select + bulk dialog + result
+   const [selectMode, setSelectMode] = useState(false)
+   const [checked, setChecked] = useState<Set<string>>(new Set())
+@@ -138,6 +152,20 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+   const [assignEmps, setAssignEmps] = useState<Set<string>>(new Set())
+   const [assignBusy, setAssignBusy] = useState(false)
+ 
++  const router = useRouter()
++
++  /** Phase 18 (mission §4) — Enter opens the STANDALONE results page
++   *  (/search) carrying the exact current search: query + fields +
++   *  filters + sort + pageSize. The shared state is persisted (see the
++   *  effect above) so the results page starts from THIS view. An EMPTY
++   * query never opens the page (mission: «اگر عبارت جستجو خالی باشد،
++   *  Enter نباید صفحهٔ نتایج باز کند»). */
++  function openResultsPage() {
++    if (!query.trim()) return
++    saveSearchState({ query, fields: searchFields, fType, fActive, fEmp, fCity, sort, order, pageSize, page, ts: 0 })
++    router.push('/search')
++  }
++
+   function openAssign(c: CustomerRow) {
+     setAssignTarget(c)
+     setAssignEmps(new Set((c.assignments ?? []).map((a) => a.employee.id)))
+@@ -185,7 +213,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+           results.push(`⚠ ${emp?.name ?? empId} — خطای شبکه`)
+         }
+       }
+-      await doSearch()
++      await doSearch(undefined, true)
+       setAssignTarget(null)
+       alert(`«${assignTarget.name}»:\n\n${results.join('\n') || 'تغییری اعمال نشد'}`)
+     } finally {
+@@ -195,29 +223,37 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+ 
+   // ── Phase 15.7 — the SERVER-SIDE paginated search (the old full-list
+   //    fetch + client-side filtering is REPLACED). One page per request,
+-  //    debounced (300 ms) with AbortController-stale-response guards.
++  //    debounced (Phase 18: 150 ms) with AbortController-stale-response
++  //    guards; the previous results REMAIN while the new page loads.
++  //    Phase 18 (mission §2): the duplicate-request guard skips an
++  //    IDENTICAL view (same params + page) unless forced — every keystroke
++  //    that changes nothing is not a request.
+   const doSearch = useCallback(
+-    async (overridePage?: number) => {
++    async (overridePage?: number, force?: boolean) => {
+       abortRef.current?.abort()
+       const ac = new AbortController()
+       abortRef.current = ac
++      const effPage = overridePage ?? page
++      const params = new URLSearchParams()
++      if (query.trim()) params.set('q', query.trim())
++      if (searchFields.length < CUSTOMER_SEARCH_FIELD_KEYS.length) {
++        params.set('fields', searchFields.join(','))
++      }
++      params.set('page', String(effPage))
++      params.set('pageSize', String(pageSize))
++      params.set('sort', sort)
++      params.set('order', order)
++      if (fType !== 'all') params.set('type', fType)
++      if (fActive !== 'all') params.set('active', fActive)
++      if (fCity !== 'all') params.set('city', fCity)
++      if (fEmp !== 'all') params.set('employeeId', fEmp)
++      const reqKey = params.toString()
++      if (!force && reqKey === lastReqKeyRef.current) return // identical view — already served
++      lastReqKeyRef.current = reqKey
+       setLoading(true)
+       setSearchError(null)
+       try {
+-        const params = new URLSearchParams()
+-        if (query.trim()) params.set('q', query.trim())
+-        if (searchFields.length < CUSTOMER_SEARCH_FIELD_KEYS.length) {
+-          params.set('fields', searchFields.join(','))
+-        }
+-        params.set('page', String(overridePage ?? page))
+-        params.set('pageSize', String(pageSize))
+-        params.set('sort', sort)
+-        params.set('order', order)
+-        if (fType !== 'all') params.set('type', fType)
+-        if (fActive !== 'all') params.set('active', fActive)
+-        if (fCity !== 'all') params.set('city', fCity)
+-        if (fEmp !== 'all') params.set('employeeId', fEmp)
+-        const res = await fetch('/api/customers/search?' + params.toString(), {
++        const res = await fetch('/api/customers/search?' + reqKey, {
+           cache: 'no-store',
+           signal: ac.signal,
+         })
+@@ -235,7 +271,10 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+           setSearchError(data.error ?? 'خطا در جستجو')
+         }
+       } catch (e) {
+-        if ((e as Error)?.name === 'AbortError') return // superseded — fine
++        if ((e as Error)?.name === 'AbortError') { // superseded — fine
++          return
++        }
++        lastReqKeyRef.current = null // never block the retry of a failed view
+         setSearchError('خطا در ارتباط هنگام جستجوی مشتریان')
+       } finally {
+         if (ac === abortRef.current) setLoading(false)
+@@ -246,6 +285,9 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+ 
+   // debounced auto-search on ANY filter/search input change (NOT page —
+   // page clicks are instant). Filter changes reset to page 1.
++  // Phase 18 (mission §2): the debounce is 150 ms (was 300) — the search
++  // fires from the FIRST typed character (no minimum length) while the
++  // previous results stay on screen.
+   // Phase 15.7 audit §1.1: the FIRST run of this effect (component mount)
+   // must NOT schedule a second search — the page effect above already
+   // fetched the initial page. Without the guard the tab fired a duplicate
+@@ -263,7 +305,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+       } else {
+         void doSearch(1)
+       }
+-    }, 300)
++    }, 150)
+     return () => {
+       if (debounceRef.current) clearTimeout(debounceRef.current)
+     }
+@@ -277,18 +319,28 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+   }, [page])
+ 
+   // external refresh (a customer was saved/edited elsewhere) — re-fetch
+-  // the CURRENT view (page + filters preserved). Skipped on first mount —
+-  // the page effect already did the initial fetch.
++  // the CURRENT view (page + filters preserved), FORCED (bypasses the
++  // duplicate-request guard: the data changed even if the view is
++  // identical). Skipped on first mount — the page effect already did the
++  // initial fetch.
+   const mountedRef = useRef(false)
+   useEffect(() => {
+     if (!mountedRef.current) {
+       mountedRef.current = true
+       return
+     }
+-    void doSearch()
++    void doSearch(undefined, true)
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [refreshKey])
+ 
++  // Phase 18 (mission §2/§4) — persist the shared search state on every
++  // change: Enter carries this exact view into the standalone results
++  // page, and returning to the tab restores it. Cheap (sessionStorage
++  // write, no network).
++  useEffect(() => {
++    saveSearchState({ query, fields: searchFields, fType, fActive, fEmp, fCity, sort, order, pageSize, page, ts: 0 })
++  }, [query, searchFields, fType, fActive, fEmp, fCity, sort, order, pageSize, page])
++
+   // one-time loads: employees + geo tree + the unassigned count (never
+   // the whole customer list)
+   useEffect(() => {
+@@ -435,7 +487,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+       if (data.ok) {
+         setEditing(null)
+         setCreating(false)
+-        await doSearch()
++        await doSearch(undefined, true)
+       } else if (res.status === 409 && data.duplicate && !force) {
+         if (confirm(`${data.error}\n\nبا وجود این ذخیره شود؟`)) {
+           setSaving(false)
+@@ -494,7 +546,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+         })
+         setSelectMode(false)
+         setChecked(new Set())
+-        await doSearch()
++        await doSearch(undefined, true)
+       } else {
+         alert(data.error || 'خطا در عملیات گروهی')
+       }
+@@ -582,7 +634,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+               const data = await res.json().catch(() => null)
+               if (res.ok && data?.ok) {
+                 setPickMode(null)
+-                await doSearch()
++                await doSearch(undefined, true)
+                 // reopen the edit dialog on the freshly-persisted row
+                 if (data.customer) openEdit(data.customer)
+               } else {
+@@ -608,7 +660,12 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+               <Input
+                 value={query}
+                 onChange={(e) => setQuery(e.target.value)}
+-                placeholder="جستجو در همهٔ فیلدها: نام / موبایل / آدرس / کد هلو… (سرور-سایت)"
++                onKeyDown={(e) => {
++                  // Phase 18 (mission §4) — Enter opens the standalone
++                  // results page; empty query → nothing (mission rule)
++                  if (e.key === 'Enter') openResultsPage()
++                }}
++                placeholder="جستجو در همهٔ فیلدها: نام / موبایل / آدرس / کد هلو… (سرور-سایت) — با Enter صفحهٔ نتایج"
+                 className="h-9 pr-8 pl-9"
+                 data-testid="cust-search-input"
+               />
+@@ -745,7 +802,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+               <Button variant="outline" size="sm" onClick={() => { setSelectMode(true); setChecked(new Set()) }} title="انتخاب چند مشتری برای عملیات گروهی">
+                 <Layers className="h-4 w-4" /> عملیات گروهی
+               </Button>
+-              <Button variant="outline" size="sm" onClick={() => void doSearch()} disabled={loading}>
++              <Button variant="outline" size="sm" onClick={() => void doSearch(undefined, true)} disabled={loading}>
+                 <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+               </Button>
+             </>
+@@ -793,7 +850,9 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
+           )}
+         </div>
+         <ScrollArea className="h-[56vh] rounded-xl border">
+-          <div className="divide-y mp-scroll">
++          <div className={`divide-y mp-scroll transition-opacity ${loading ? 'opacity-60' : ''}`}>
++            {/* Phase 18 (mission §2): the previous results STAY visible while
++                the next page loads — the area dims instead of emptying. */}
+             {loading && filtered.length === 0 && (
+               <p className="p-8 text-center text-sm text-muted-foreground">در حال بارگذاری…</p>
+             )}
+diff --git a/src/instrumentation.ts b/src/instrumentation.ts
+index 605ad49..a5899c6 100644
+--- a/src/instrumentation.ts
++++ b/src/instrumentation.ts
+@@ -623,11 +623,22 @@ export async function register() {
+   const { PrismaClient } = await import('@prisma/client')
+   const db = new PrismaClient()
+   let applied = 0
++  // ── Phase 18 (v1.9.16-dev.13, mission §3) — the stored norm-column
++  // layer for the shared customer search: shadow norm/digits columns on
++  // Customer + ErpCustomer, maintained by AFTER INSERT / AFTER UPDATE
++  // OF <source columns> triggers, plus the idempotent backfill for
++  // pre-existing rows. Every statement is generated from the SAME fold
++  // tables the search engine compiles (lib/customer-search-store.ts) —
++  // stored-column LIKE returns the rows the inline REPLACE chains
++  // returned, by construction. Appended LAST so it runs after all
++  // earlier ALTERs; idempotent (duplicate-column / trigger-exists errors
++  // are skipped by the loop's try/catch, the established pattern).
++  const { CUSTOMER_SEARCH_FAST_DDL } = await import('./lib/customer-search-store')
+   // mission item 7 — the reconcile MUST run BEFORE the partial unique
+   // index is created (a violating legacy row would otherwise fail the
+   // index creation loudly); both are idempotent, so every boot just
+   // re-applies them as no-ops.
+-  for (const sql of [...MIGRATIONS, AUDIT_TABLE_DDL, PLANNED_VISIT_DDL, PLANNED_VISIT_INDEX_DDL, NOTIF_EVENTKEY_DDL, NOTIF_EVENTKEY_INDEX_DDL, PANEL_NOTIFICATION_DDL, PANEL_NOTIFICATION_INDEX_DDL, ASSIGNMENT_REQUEST_DDL, ASSIGNMENT_REQUEST_PENDING_INDEX_DDL, ...CUSTOMER_CITY_DDL, CHECKIN_NOTE_VERSION_DDL, CHECKIN_NOTE_VERSION_INDEX_DDL, LOCATION_PING_DDL, LOCATION_PING_LOCALID_INDEX_DDL, LOCATION_PING_ROUTE_INDEX_DDL, TRACK_STATUS_DDL, VISIT_ONE_OPEN_RECONCILE_DDL, VISIT_ONE_OPEN_INDEX_DDL, OP_EVENT_DDL, OP_EVENT_EMP_IDX_DDL, OP_EVENT_TYPE_IDX_DDL, OP_EVENT_TIME_IDX_DDL, OP_EVENT_REQUEST_ID_INDEX_DDL, VOICE_FILE_DDL, VOICE_FILE_PATH_INDEX_DDL, VOICE_FILE_CHECKIN_INDEX_DDL, VOICE_FILE_BACKFILL_SQL, ...CUSTOMER_360_DDL, CUSTOMER_APPLOCALID_INDEX_DDL, CUSTOMER_LINK_DDL, CUSTOMER_LINK_UNIQUE_DDL, CUSTOMER_LINK_PHYSICIAN_INDEX_DDL, PURCHASE_DDL, PURCHASE_CUSTOMER_DATE_INDEX_DDL, PURCHASE_EXTERNALID_INDEX_DDL, PURCHASE_EXTERNALID_UNIQUE_DDL, PURCHASE_ITEM_DDL, PURCHASE_ITEM_INDEX_DDL, ...TRACK_STATUS_ACK_DDL, PUSH_SUBSCRIPTION_DDL, ...HOLOO_CUSTOMER_DDL, HOLOO_CUSTOMER_ERPCODE_INDEX_DDL, ERP_CUSTOMER_DDL, ...ERP_CUSTOMER_PHASE152_DDL, ...ERP_CUSTOMER_PHASE155_DDL, ERP_CUSTOMER_UNIQUE_DDL, ERP_CUSTOMER_ACTIVE_INDEX_DDL, ERP_PRODUCT_DDL, ERP_PRODUCT_UNIQUE_DDL, ERP_PAYMENT_DDL, ERP_PAYMENT_UNIQUE_DDL, ERP_PAYMENT_CUSTOMER_INDEX_DDL, HOLOO_SYNC_LOG_DDL, HOLOO_SYNC_LOG_TIME_INDEX_DDL, ...HOLOO_SYNC_LOG_PHASE14_DDL, HOLOO_SYNC_STATE_DDL, HOLOO_SYNC_LOG_STALE_DDL, ...GEO_CUSTOMER_DDL, GEO_CUSTOMER_NH_INDEX_DDL, GEO_CUSTOMER_ST_INDEX_DDL, GEO_AREA_DDL, GEO_AREA_UNIQUE_DDL, GEO_AREA_CODE_UNIQUE_DDL, GEO_AREA_TYPE_INDEX_DDL, GEO_AREA_PARENT_INDEX_DDL, ...CUSTOMER_SEARCH_PHASE157_DDL, ...CUSTOMER_ACTIVITY_DEV11_DDL]) {
++  for (const sql of [...MIGRATIONS, AUDIT_TABLE_DDL, PLANNED_VISIT_DDL, PLANNED_VISIT_INDEX_DDL, NOTIF_EVENTKEY_DDL, NOTIF_EVENTKEY_INDEX_DDL, PANEL_NOTIFICATION_DDL, PANEL_NOTIFICATION_INDEX_DDL, ASSIGNMENT_REQUEST_DDL, ASSIGNMENT_REQUEST_PENDING_INDEX_DDL, ...CUSTOMER_CITY_DDL, CHECKIN_NOTE_VERSION_DDL, CHECKIN_NOTE_VERSION_INDEX_DDL, LOCATION_PING_DDL, LOCATION_PING_LOCALID_INDEX_DDL, LOCATION_PING_ROUTE_INDEX_DDL, TRACK_STATUS_DDL, VISIT_ONE_OPEN_RECONCILE_DDL, VISIT_ONE_OPEN_INDEX_DDL, OP_EVENT_DDL, OP_EVENT_EMP_IDX_DDL, OP_EVENT_TYPE_IDX_DDL, OP_EVENT_TIME_IDX_DDL, OP_EVENT_REQUEST_ID_INDEX_DDL, VOICE_FILE_DDL, VOICE_FILE_PATH_INDEX_DDL, VOICE_FILE_CHECKIN_INDEX_DDL, VOICE_FILE_BACKFILL_SQL, ...CUSTOMER_360_DDL, CUSTOMER_APPLOCALID_INDEX_DDL, CUSTOMER_LINK_DDL, CUSTOMER_LINK_UNIQUE_DDL, CUSTOMER_LINK_PHYSICIAN_INDEX_DDL, PURCHASE_DDL, PURCHASE_CUSTOMER_DATE_INDEX_DDL, PURCHASE_EXTERNALID_INDEX_DDL, PURCHASE_EXTERNALID_UNIQUE_DDL, PURCHASE_ITEM_DDL, PURCHASE_ITEM_INDEX_DDL, ...TRACK_STATUS_ACK_DDL, PUSH_SUBSCRIPTION_DDL, ...HOLOO_CUSTOMER_DDL, HOLOO_CUSTOMER_ERPCODE_INDEX_DDL, ERP_CUSTOMER_DDL, ...ERP_CUSTOMER_PHASE152_DDL, ...ERP_CUSTOMER_PHASE155_DDL, ERP_CUSTOMER_UNIQUE_DDL, ERP_CUSTOMER_ACTIVE_INDEX_DDL, ERP_PRODUCT_DDL, ERP_PRODUCT_UNIQUE_DDL, ERP_PAYMENT_DDL, ERP_PAYMENT_UNIQUE_DDL, ERP_PAYMENT_CUSTOMER_INDEX_DDL, HOLOO_SYNC_LOG_DDL, HOLOO_SYNC_LOG_TIME_INDEX_DDL, ...HOLOO_SYNC_LOG_PHASE14_DDL, HOLOO_SYNC_STATE_DDL, HOLOO_SYNC_LOG_STALE_DDL, ...GEO_CUSTOMER_DDL, GEO_CUSTOMER_NH_INDEX_DDL, GEO_CUSTOMER_ST_INDEX_DDL, GEO_AREA_DDL, GEO_AREA_UNIQUE_DDL, GEO_AREA_CODE_UNIQUE_DDL, GEO_AREA_TYPE_INDEX_DDL, GEO_AREA_PARENT_INDEX_DDL, ...CUSTOMER_SEARCH_PHASE157_DDL, ...CUSTOMER_ACTIVITY_DEV11_DDL, ...CUSTOMER_SEARCH_FAST_DDL]) {
+     try {
+       await db.$executeRawUnsafe(sql)
+       applied++
+diff --git a/src/lib/customer-search-fold.ts b/src/lib/customer-search-fold.ts
+new file mode 100644
+index 0000000..c787f9b
+--- /dev/null
++++ b/src/lib/customer-search-fold.ts
+@@ -0,0 +1,146 @@
++/**
++ * The search FOLD POLICY leaf module (Phase 18 / v1.9.16-dev.13).
++ *
++ * History: these tables + builders lived inside src/lib/customer-search.ts
++ * (Phase 15.7, audit §1.3). Phase 18 needs the SAME tables to ALSO compile
++ * the trigger bodies that maintain the stored norm columns (see
++ * src/lib/customer-search-store.ts) — so the tables moved to this leaf so
++ * every consumer (engine, store, DDL) imports ONE definition. The public
++ * surface is re-exported unchanged by customer-search.ts, so no consumer
++ * import changes.
++ *
++ * The policy itself is UNCHANGED — Phase 18 only removes the per-query
++ * REPLACE() cost, never the semantics: normalizeSearchText() (JS side) and
++ * sqlNormExpr()/sqlDigitsExpr() (SQL side) remain byte-identical compilers
++ * of these same tables. The stored-column layer (customer-search-store.ts)
++ * is generated FROM these tables, so query-time and write-time folding are
++ * symmetric BY CONSTRUCTION — there is still exactly ONE algorithm.
++ */
++
++/** Ordered [from, to] folds. JS applies them with .replace(ch, to); SQL
++ *  compiles the same list into nested REPLACE(col, from, to). The two
++ *  sides are identical BY CONSTRUCTION — there is no second algorithm. */
++export const SEARCH_FOLD: ReadonlyArray<readonly [string, string]> = [
++  // zero-width + bidi controls + BOM → removed
++  ['\u200B', ''], ['\u200C', ''], ['\u200D', ''], ['\u200E', ''], ['\u200F', ''], ['\u2060', ''], ['\uFEFF', ''],
++  // tatweel/kashida → removed
++  ['\u0640', ''],
++  // Arabic → Persian letter folds
++  ['ي', 'ی'], ['ى', 'ی'], ['ئ', 'ی'], ['ك', 'ک'],
++  ['أ', 'ا'], ['إ', 'ا'], ['آ', 'ا'], ['ٱ', 'ا'], ['ة', 'ه'], ['ؤ', 'و'],
++  // Arabic number separators (٬ thousands, ٫ decimal) → removed
++  ['\u066C', ''], ['\u066B', ''],
++  // dash variants → ASCII hyphen (one hyphen class)
++  ['\u2010', '-'], ['\u2011', '-'], ['\u2012', '-'], ['\u2013', '-'], ['\u2014', '-'], ['\u2015', '-'], ['\u2212', '-'],
++  // comma/semicolon forms (incl. Persian ، ؛) → ONE space
++  [',', ' '], ['،', ' '], ['؛', ' '], [';', ' '],
++  // Persian + Arabic digits → ASCII
++  ['۰', '0'], ['٠', '0'], ['۱', '1'], ['١', '1'], ['۲', '2'], ['٢', '2'], ['۳', '3'], ['٣', '3'],
++  ['۴', '4'], ['٤', '4'], ['۵', '5'], ['٥', '5'], ['۶', '6'], ['٦', '6'], ['۷', '7'], ['٧', '7'],
++  ['۸', '8'], ['٨', '8'], ['۹', '9'], ['٩', '9'],
++]
++
++/** every OTHER whitespace rune folds to ONE plain space on both sides.
++ *  Exactly the ECMAScript \s class minus the plain space itself and minus
++ *  \uFEFF (already removed by SEARCH_FOLD). JS applies it via \s+ collapse;
++ *  SQL compiles it into REPLACE(col, ch, ' ') + run collapse + TRIM. */
++export const WS_TO_SPACE: readonly string[] = [
++  '\t', '\n', '\v', '\f', '\r',
++  '\u00A0', '\u1680', '\u2000', '\u2001', '\u2002', '\u2003', '\u2004', '\u2005', '\u2006', '\u2007', '\u2008', '\u2009', '\u200A',
++  '\u2028', '\u2029', '\u202F', '\u205F', '\u3000',
++]
++
++/** the documented phone separator class — stripped on BOTH sides by the
++ *  digits-only phone fold (JS strips every non-digit; SQL strips exactly
++ *  this class after the shared folds above). Phase 17 (mission §9.1):
++ *  `_` JOINED the class — the pre-17 list lacked it while JS removed it,
++ *  so stored `051_3811_0005` never matched the digits query (the SQL side
++ *  kept the underscores). Comma/dash/NBSP are covered by SEARCH_FOLD/
++ *  WS_TO_SPACE → space → stripped here. */
++export const PHONE_SEPARATORS: readonly string[] = [' ', '-', '.', '(', ')', '/', '+', '_']
++
++/** Persian/Arabic character + digit folding for search — the shared policy
++ *  (audit §1.3). Applied to the user's query on the server and mirrored
++ *  char-for-char by sqlNormExpr below (same tables). */
++export function normalizeSearchText(s: string): string {
++  let t = s ?? ''
++  for (const [from, to] of SEARCH_FOLD) t = t.split(from).join(to)
++  // whitespace: every \s run → one space (covers tab, NBSP, thin spaces…)
++  t = t.replace(/\s+/g, ' ')
++  return t.trim()
++}
++
++/** Digits-only phone-form of a query (the shared separator class dropped).
++ *  Used when the query looks phone-like — the SAME collapse is applied to
++ *  phone-ish columns in SQL so both sides meet as digits. */
++export function normalizePhoneQuery(s: string): string {
++  return normalizeSearchText(s).replace(/[^0-9]/g, '')
++}
++
++// ── SQL normalization chain (the EXACT mirror — same tables) ─────────────
++
++export function q(s: string): string {
++  // SQL string literal for the fixed (never user-supplied) constants
++  return "'" + s.replace(/'/g, "''") + "'"
++}
++
++/** The REPLACE() chain over a column expression — compiles the SAME
++ *  SEARCH_FOLD + whitespace policy that normalizeSearchText applies:
++ *  char folds, each whitespace rune → ' ', run collapse, TRIM. */
++export function sqlNormExpr(col: string): string {
++  let e = `COALESCE(${col}, '')`
++  for (const [from, to] of SEARCH_FOLD) e = `REPLACE(${e}, ${q(from)}, ${q(to)})`
++  for (const ch of WS_TO_SPACE) e = `REPLACE(${e}, ${q(ch)}, ' ')`
++  // collapse consecutive spaces (a 2^5 = 32-space run is the documented
++  // bound — JS \s+ handles any run; realistic data never exceeds it)
++  for (let i = 0; i < 5; i++) e = `REPLACE(${e}, '  ', ' ')`
++  return `TRIM(${e})`
++}
++
++/** Digits-only folding for phone-style columns (same separator class as
++ *  normalizePhoneQuery, applied in SQL).
++ *
++ *  Phase 17 (mission §9.3 — the measured 817ms vs the 800ms cap): the
++ *  full SEARCH_FOLD chain includes 11 LETTER folds (ي→ی، ك→ک، …) that are
++ *  provably dead weight for a pure-digits comparison — a LIKE pattern of
++ *  digits can never match a string containing letters, so folding letters
++ *  cannot change the outcome. The digits chain therefore applies ONLY the
++ *  folds that can affect a digits-vs-digits match: zero-width/BOM/
++ *  tatweel removal, Arabic number separators, dash variants, comma/،/؛/;
++ *  → space, Persian/Arabic digits → ASCII, and the whitespace class —
++ *  then strips the separator class. Same output for any input whose
++ *  digits-form matters; ~14 REPLACE() calls lighter per column per row
++ *  (the phase-16 norm chain is what pushed the phone search past the
++ *  threshold — this recovers it WITHOUT touching the norm path that the
++ *  whitespace/name tests rely on). */
++const LETTER_FOLD_CODES = new Set([0x0623, 0x0624, 0x0625, 0x0626, 0x0627, 0x0629, 0x0643, 0x064A, 0x0670, 0x0671, 0x06CC])
++
++export const DIGITS_RELEVANT_FOLD: ReadonlyArray<readonly [string, string]> = SEARCH_FOLD.filter(
++  ([from]) => !LETTER_FOLD_CODES.has(from.codePointAt(0) ?? -1),
++)
++
++export function sqlDigitsExpr(col: string): string {
++  let e = `COALESCE(${col}, '')`
++  for (const [from, to] of DIGITS_RELEVANT_FOLD) e = `REPLACE(${e}, ${q(from)}, ${q(to)})`
++  for (const ch of WS_TO_SPACE) e = `REPLACE(${e}, ${q(ch)}, ' ')`
++  // run-collapse is unnecessary here: every whitespace rune → ' ' and ' '
++  // itself is stripped right below; a run collapses one rune at a time.
++  for (const ch of PHONE_SEPARATORS) e = `REPLACE(${e}, ${q(ch)}, '')`
++  return e
++}
++
++/** A digits-relevant NORMAL chain — the norm-chain shape (ws → ' ', run
++ *  collapse, TRIM) built from the SAME digits-relevant fold subset. Under a
++ *  PURE-digits pattern the letter folds are provably irrelevant (letters
++ *  can neither create nor destroy digit runs, so a digits-only LIKE match
++ *  is unaffected by folding them) — using this chain for every field under
++ *  pure-digit queries preserves the match outcome at ~half the cost
++ *  (mission §9.3: the Phase-16 fold chain had pushed the phone search to
++ *  817ms against the 800ms ceiling). */
++export function sqlDigitsNormExpr(col: string): string {
++  let e = `COALESCE(${col}, '')`
++  for (const [from, to] of DIGITS_RELEVANT_FOLD) e = `REPLACE(${e}, ${q(from)}, ${q(to)})`
++  for (const ch of WS_TO_SPACE) e = `REPLACE(${e}, ${q(ch)}, ' ')`
++  for (let i = 0; i < 5; i++) e = `REPLACE(${e}, '  ', ' ')`
++  return `TRIM(${e})`
++}
+diff --git a/src/lib/customer-search-store.ts b/src/lib/customer-search-store.ts
+new file mode 100644
+index 0000000..4ff0e44
+--- /dev/null
++++ b/src/lib/customer-search-store.ts
+@@ -0,0 +1,206 @@
++/**
++ * The stored NORM-COLUMN layer (Phase 18 / v1.9.16-dev.13, mission §3).
++ *
++ * WHY: the Phase-15.7 engine applied the whole fold chain as nested
++ * REPLACE() expressions over the columns AT QUERY TIME — correct, but every
++ * searched row paid ~70 REPLACE() calls per column per field, twice per
++ * request (count + page). Measured on the dev.12 bundle (2,500-row dataset,
++ * this sandbox): phone 736ms · name 844ms · address 392ms — the REPLACE
++ * chains ARE the dominant cost (contains-LIKE can never use a B-tree
++ * index, so the fold chain ran on every row of every scan).
++ *
++ * WHAT: the SAME fold policy, applied ONCE AT WRITE TIME into stored
++ * shadow columns:
++ *   Customer    : 13 norm text columns + 4 digits columns
++ *   ErpCustomer :  5 norm text columns + 5 digits columns
++ * maintained by AFTER INSERT / AFTER UPDATE OF <source columns> triggers
++ * (they fire for EVERY writer — Prisma, raw SQL, the app API, Holoo sync —
++ * because they live in the database, not in app code), plus an idempotent
++ * boot backfill for pre-existing rows.
++ *
++ * IDENTICAL RESULTS BY CONSTRUCTION: every stored expression is compiled
++ * by the ONE fold module (customer-search-fold.ts) — the exact same
++ * sqlNormExpr()/sqlDigitsExpr() builders the query-time engine used. A
++ * LIKE over the stored column returns the same rows the inline REPLACE
++ * chain returned, for every input, because both sides are the same
++ * function of the same source text.
++ *
++ * SAFETY (the mission's migration constraints):
++ *  * every statement is idempotent (ADD COLUMN / IF NOT EXISTS / no-op
++ *    backfill) — the established boot-migration pattern of this codebase
++ *    (see instrumentation.ts);
++ *  * purely ADDITIVE — no existing column, row or value is touched; the
++ *    backfill only fills the new NULL columns;
++ *  * older panel versions writing to a migrated database still fire the
++ *    triggers (the DB owns them) — the columns simply stay fresh;
++ *  * Prisma never SELECTs/INSERTs these columns (its queries enumerate
++ *    schema fields), so the layer is invisible to the app model;
++ *  * the engine falls back to the legacy inline chain whenever the layer
++ *    is absent (fresh database pre-boot, MEDPAD_SEARCH_LEGACY=1, or any
++ *    migration hiccup) — identical semantics either way.
++ */
++import {
++  sqlNormExpr,
++  sqlDigitsExpr,
++} from './customer-search-fold'
++
++/** The stored-column layer version — surfaced by the search routes as
++ *  `engine` (additive evidence field; the search POLICY version stays
++ *  '15.7.1' — the wire contract is unchanged). */
++export const SEARCH_STORE_VERSION = '18.1'
++
++// ── the column maps (source column → stored norm/digits column) ──────────
++// Customer text norms: the 13 searchable source columns of Customer.
++const CUSTOMER_TEXT: ReadonlyArray<readonly [string, string]> = [
++  ['name', 'normName'],
++  ['lastName', 'normLastName'],
++  ['title', 'normTitle'],
++  ['specialty', 'normSpecialty'],
++  ['managerName', 'normManagerName'],
++  ['phone', 'normPhone'],
++  ['phone2', 'normPhone2'],
++  ['address', 'normAddress'],
++  ['district', 'normDistrict'],
++  ['city', 'normCity'],
++  ['province', 'normProvince'],
++  ['postalCode', 'normPostalCode'],
++  ['erpCode', 'normErpCode'],
++]
++// Customer digits norms: the phone-style subset (mission §3 keeps phone
++// search with full Persian/Arabic digit + separator folding — the digits
++// column is exactly sqlDigitsExpr() of the source).
++const CUSTOMER_DIGITS: ReadonlyArray<readonly [string, string]> = [
++  ['phone', 'digitsPhone'],
++  ['phone2', 'digitsPhone2'],
++  ['postalCode', 'digitsPostalCode'],
++  ['erpCode', 'digitsErpCode'],
++]
++// ErpCustomer: every searched expr of the Holoo mirror is phone-style.
++const ERP_TEXT: ReadonlyArray<readonly [string, string]> = [
++  ['code', 'normCode'],
++  ['bedSarfasl', 'normBedSarfasl'],
++  ['besSarfasl', 'normBesSarfasl'],
++  ['nationalId', 'normNationalId'],
++  ['economicId', 'normEconomicId'],
++]
++const ERP_DIGITS: ReadonlyArray<readonly [string, string]> = [
++  ['code', 'digitsCode'],
++  ['bedSarfasl', 'digitsBedSarfasl'],
++  ['besSarfasl', 'digitsBesSarfasl'],
++  ['nationalId', 'digitsNationalId'],
++  ['economicId', 'digitsEconomicId'],
++]
++
++/** the norm assignments of one table's trigger body, over NEW.<col> */
++function triggerSets(
++  table: 'Customer' | 'ErpCustomer',
++  text: ReadonlyArray<readonly [string, string]>,
++  digits: ReadonlyArray<readonly [string, string]>,
++): string {
++  const sets: string[] = []
++  for (const [src, dst] of text) sets.push(`"${dst}" = ${sqlNormExpr(`NEW."${src}"`)}`)
++  for (const [src, dst] of digits) sets.push(`"${dst}" = ${sqlDigitsExpr(`NEW."${src}"`)}`)
++  return sets.join(', ')
++}
++
++/** one table's full DDL: ALTERs + INSERT trigger + UPDATE-OF trigger */
++function tableDdl(
++  table: 'Customer' | 'ErpCustomer',
++  text: ReadonlyArray<readonly [string, string]>,
++  digits: ReadonlyArray<readonly [string, string]>,
++): string[] {
++  const all = [...text, ...digits]
++  const sourceCols = all.map(([src]) => `"${src}"`).join(', ')
++  const alters = all.map(([, dst]) => `ALTER TABLE "${table}" ADD COLUMN "${dst}" TEXT`)
++  const sets = triggerSets(table, text, digits)
++  return [
++    ...alters,
++    `CREATE TRIGGER IF NOT EXISTS "${table}_norm_ins" AFTER INSERT ON "${table}" BEGIN UPDATE "${table}" SET ${sets} WHERE "id" = NEW."id"; END`,
++    `CREATE TRIGGER IF NOT EXISTS "${table}_norm_upd" AFTER UPDATE OF ${sourceCols} ON "${table}" BEGIN UPDATE "${table}" SET ${sets} WHERE "id" = NEW."id"; END`,
++  ]
++}
++
++/** the idempotent backfills: fill every still-NULL shadow column from its
++ *  source (a no-op once converged — rows written through the triggers
++ *  always carry the folded values; a NULL source folds to '' , never
++ *  NULL, so 'normX IS NULL' identifies exactly the un-backfilled rows) */
++function backfills(
++  table: 'Customer' | 'ErpCustomer',
++  text: ReadonlyArray<readonly [string, string]>,
++  digits: ReadonlyArray<readonly [string, string]>,
++): string[] {
++  const all = [...text, ...digits]
++  const sets = all
++    .map(([src, dst]) =>
++      text.some(([s, d]) => s === src && d === dst)
++        ? `"${dst}" = ${sqlNormExpr(`"${src}"`)}`
++        : `"${dst}" = ${sqlDigitsExpr(`"${src}"`)}`,
++    )
++    .join(', ')
++  const where = all
++    .map(([src, dst]) => `("${dst}" IS NULL AND "${src}" IS NOT NULL)`)
++    .join(' OR ')
++  return [`UPDATE "${table}" SET ${sets} WHERE ${where}`]
++}
++
++/** The complete Phase-18 layer, in application order:
++ *  ALTERs → triggers → backfill (per table). Boot-idempotent. */
++export const CUSTOMER_SEARCH_FAST_DDL: string[] = [
++  ...tableDdl('Customer', CUSTOMER_TEXT, CUSTOMER_DIGITS),
++  ...backfills('Customer', CUSTOMER_TEXT, CUSTOMER_DIGITS),
++  ...tableDdl('ErpCustomer', ERP_TEXT, ERP_DIGITS),
++  ...backfills('ErpCustomer', ERP_TEXT, ERP_DIGITS),
++]
++
++/** The stored norm columns per searchable expression — the engine's fast
++ *  WHERE is compiled from THIS map (keys = the wire field keys). NULL for
++ *  fields whose fast path is absent (none today — every expr is stored). */
++export const FAST_COLS: Record<string, { norm: string[]; digits: string[] }> = {
++  name: { norm: ['c."normName"'], digits: [] },
++  lastName: { norm: ['c."normLastName"'], digits: [] },
++  title: { norm: ['c."normTitle"', 'c."normSpecialty"'], digits: [] },
++  managerName: { norm: ['c."normManagerName"'], digits: [] },
++  phone: { norm: ['c."normPhone"'], digits: ['c."digitsPhone"'] },
++  phone2: { norm: ['c."normPhone2"'], digits: ['c."digitsPhone2"'] },
++  address: { norm: ['c."normAddress"', 'c."normDistrict"'], digits: [] },
++  city: { norm: ['c."normCity"'], digits: [] },
++  province: { norm: ['c."normProvince"'], digits: [] },
++  postalCode: { norm: ['c."normPostalCode"'], digits: ['c."digitsPostalCode"'] },
++  code: { norm: ['c."normErpCode"', 'e."normCode"'], digits: ['c."digitsErpCode"', 'e."digitsCode"'] },
++  sarfasl: { norm: ['e."normBedSarfasl"', 'e."normBesSarfasl"'], digits: ['e."digitsBedSarfasl"', 'e."digitsBesSarfasl"'] },
++  nationalId: { norm: ['e."normNationalId"'], digits: ['e."digitsNationalId"'] },
++  economicId: { norm: ['e."normEconomicId"'], digits: ['e."digitsEconomicId"'] },
++}
++
++/** minimal Prisma surface for the layer probe (keeps this module free of
++ *  a db import — callers pass their own client). */
++interface RawDb {
++  $queryRawUnsafe<T = unknown>(sql: string): Promise<T>
++}
++
++let layerCache: boolean | null = null
++
++/** Is the stored-norm layer present AND usable on THIS database?
++ *  MEDPAD_SEARCH_LEGACY=1 forces the legacy inline engine (mission §5:
++ *  the equivalence tests A/B-compare both paths). The probe is cached per
++ *  process — the boot migration installs the layer before the server
++ *  accepts its first search request, so the cache can never go stale in a
++ *  live process. */
++export async function fastLayerOk(db: RawDb): Promise<boolean> {
++  if (process.env.MEDPAD_SEARCH_LEGACY === '1') return false
++  if (layerCache !== null) return layerCache
++  try {
++    const rows = await db.$queryRawUnsafe<Array<{ c: number; e: number }>>(
++      `SELECT (SELECT COUNT(*) FROM pragma_table_info('Customer') WHERE name='normName') AS c, (SELECT COUNT(*) FROM pragma_table_info('ErpCustomer') WHERE name='normCode') AS e`,
++    )
++    layerCache = (rows[0]?.c ?? 0) > 0 && (rows[0]?.e ?? 0) > 0
++  } catch {
++    layerCache = false // any probe failure → the legacy engine (same results)
++  }
++  return layerCache
++}
++
++/** test hook: reset the layer cache (fresh probes after a migration) */
++export function resetFastLayerCache(): void {
++  layerCache = null
++}
+diff --git a/src/lib/customer-search.ts b/src/lib/customer-search.ts
+index f7672bd..51e9fd4 100644
+--- a/src/lib/customer-search.ts
++++ b/src/lib/customer-search.ts
+@@ -4,18 +4,31 @@ import {
+   CUSTOMER_SEARCH_FIELD_KEYS,
+   CUSTOMER_SEARCH_SORTS,
+ } from './customer-search-fields'
++import {
++  normalizeSearchText,
++  normalizePhoneQuery,
++  sqlNormExpr,
++  sqlDigitsExpr,
++  sqlDigitsNormExpr,
++} from './customer-search-fold'
++import { fastLayerOk, FAST_COLS } from './customer-search-store'
+ 
+ export { parseSearchFields } from './customer-search-fields'
+ export { CUSTOMER_SEARCH_PAGE_SIZES } from './customer-search-fields'
++// the fold policy surface (unchanged since Phase 15.7 — now compiled from
++// the shared leaf module so the trigger layer uses the SAME tables)
++export { SEARCH_FOLD, normalizeSearchText, normalizePhoneQuery, sqlNormExpr, sqlDigitsExpr, sqlDigitsNormExpr } from './customer-search-fold'
++export { SEARCH_STORE_VERSION } from './customer-search-store'
+ 
+ /**
+  * Customer search — the ONE shared server-side search service for the
+- * panel (Phase 15.7, part 3/4/5/6; audit fixes §1.2/§1.3).
++ * panel (Phase 15.7, part 3/4/5/6; audit fixes §1.2/§1.3; Phase 18).
+  *
+- * Used by BOTH consumers — the customers tab AND the new-visit form's
+- * customer picker — over the SAME API route (GET /api/customers/search)
+- * so an identical query + field selection produces IDENTICAL results in
+- * both places. There is exactly ONE search implementation: this lib.
++ * Used by BOTH consumers — the customers tab, the standalone results page
++ * (Phase 18, mission §4) AND the new-visit form's customer picker — over
++ * the SAME API route (GET /api/customers/search) so an identical query +
++ * field selection produces IDENTICAL results everywhere. There is exactly
++ * ONE search implementation: this lib.
+  *
+  * DESIGN (per the phase instruction):
+  *  * SERVER-SIDE everything: filtering, normalization, pagination
+@@ -35,20 +48,33 @@ export { CUSTOMER_SEARCH_PAGE_SIZES } from './customer-search-fields'
+  *      - every whitespace rune (tab/NBSP/thin/… — the JS \s class) → one
+  *        space, runs collapsed, ends trimmed — ON BOTH SIDES
+  *      - phone-style folding to digits over the documented separator
+- *        class (' ' - . ( ) / +) on both sides
+- *  * PAGINATION ORDER (audit §1.2): total → pages → page CLAMPED to the
+- *    valid range → offset computed from the CLAMPED page → final query.
+- *    page / pages / total / rows.length in the response are always
+- *    mutually consistent (an over-large page request returns the LAST
+- *    valid page's rows, never an empty page with a bogus number).
++ *        class (' ' - . ( ) / + _) on both sides
++ *  * PHASE 18 (mission §3 — the real query-cost fix): the same fold chain
++ *    is applied ONCE AT WRITE TIME into stored shadow columns (see
++ *    customer-search-store.ts — triggers + boot backfill, generated from
++ *    the same tables). When the layer is present the WHERE matches the
++ *    STORED columns with plain LIKE — zero REPLACE() per row at query
++ *    time. When absent (pre-migration boot, MEDPAD_SEARCH_LEGACY=1) the
++ *    engine runs the legacy inline REPLACE chains — identical semantics
++ *    (same builders, same tables). The equivalence is test-enforced
++ *    (test-customer-search18.sh compares both paths row-for-row).
++ *  * PAGINATION (audit §1.2 + Phase 18 single-scan): the page query
++ *    carries `COUNT(*) OVER() AS cnt` — ONE scan computes the page rows
++ *    AND the matched total (the pre-18 engine ran the full WHERE twice:
++ *    once for COUNT, once for the page). The clamp contract is preserved
++ *    exactly: an over-large page request (empty page beyond the last)
++ *    triggers the resolve-clamp-requery path and returns the LAST valid
++ *    page's rows; page/pages/total/rows stay mutually consistent.
+  *  * FIELD SELECTION: the default is ALL fields; the caller may restrict
+  *    to any subset (multi-select). A record matching several fields is
+  *    returned ONCE (the WHERE is a single OR over the selected fields —
+  *    one row can only match once).
+- *  * INDEXES: contains-style LIKE '%…%' cannot use B-tree indexes. The
+- *    indexes that DO matter for this surface (name/createdAt/updatedAt/
+- *    active + ErpCustomer.code) serve the ORDER BY + common filters; the
+- *    scan over the LIKE predicate is measured by the phase's perf test.
++ *  * INDEXES: contains-style LIKE '%…%' cannot use B-tree indexes; the
++ *    norm-column layer removes the per-row fold cost that dominated the
++ *    measured latency (the remaining scan is a plain LIKE per row). The
++ *    existing indexes (name/createdAt/updatedAt/active/type +
++ *    ErpCustomer.code) still serve the ORDER BY paths and the equality
++ *    filters exactly as before.
+  *  * SECURITY: field keys and sort keys are validated against WHITELISTS
+  *    (never interpolated unsanitized); every VALUE is bound as a
+  *    parameter ($queryRawUnsafe positional binding) — SQL-injection-safe.
+@@ -59,143 +85,6 @@ export { CUSTOMER_SEARCH_PAGE_SIZES } from './customer-search-fields'
+  *  minification-safe build marker (the hardening suite greps for it). */
+ export const SEARCH_POLICY_VERSION = '15.7.1'
+ 
+-// ── the ONE normalization policy (audit §1.3) ────────────────────────────
+-// Ordered [from, to] folds. JS applies them with .replace(ch, to); SQL
+-// compiles the same list into nested REPLACE(col, from, to). The two
+-// sides are identical BY CONSTRUCTION — there is no second algorithm.
+-
+-export const SEARCH_FOLD: ReadonlyArray<readonly [string, string]> = [
+-  // zero-width + bidi controls + BOM → removed
+-  ['\u200B', ''], ['\u200C', ''], ['\u200D', ''], ['\u200E', ''], ['\u200F', ''], ['\u2060', ''], ['\uFEFF', ''],
+-  // tatweel/kashida → removed
+-  ['\u0640', ''],
+-  // Arabic → Persian letter folds
+-  ['ي', 'ی'], ['ى', 'ی'], ['ئ', 'ی'], ['ك', 'ک'],
+-  ['أ', 'ا'], ['إ', 'ا'], ['آ', 'ا'], ['ٱ', 'ا'], ['ة', 'ه'], ['ؤ', 'و'],
+-  // Arabic number separators (٬ thousands, ٫ decimal) → removed
+-  ['\u066C', ''], ['\u066B', ''],
+-  // dash variants → ASCII hyphen (one hyphen class)
+-  ['\u2010', '-'], ['\u2011', '-'], ['\u2012', '-'], ['\u2013', '-'], ['\u2014', '-'], ['\u2015', '-'], ['\u2212', '-'],
+-  // comma/semicolon forms (incl. Persian ، ؛) → ONE space
+-  [',', ' '], ['،', ' '], ['؛', ' '], [';', ' '],
+-  // Persian + Arabic digits → ASCII
+-  ['۰', '0'], ['٠', '0'], ['۱', '1'], ['١', '1'], ['۲', '2'], ['٢', '2'], ['۳', '3'], ['٣', '3'],
+-  ['۴', '4'], ['٤', '4'], ['۵', '5'], ['٥', '5'], ['۶', '6'], ['٦', '6'], ['۷', '7'], ['٧', '7'],
+-  ['۸', '8'], ['٨', '8'], ['۹', '9'], ['٩', '9'],
+-]
+-
+-/** every OTHER whitespace rune folds to ONE plain space on both sides.
+- *  Exactly the ECMAScript \s class minus the plain space itself and minus
+- *  \uFEFF (already removed by SEARCH_FOLD). JS applies it via \s+ collapse;
+- *  SQL compiles it into REPLACE(col, ch, ' ') + run collapse + TRIM. */
+-const WS_TO_SPACE: readonly string[] = [
+-  '\t', '\n', '\v', '\f', '\r',
+-  '\u00A0', '\u1680', '\u2000', '\u2001', '\u2002', '\u2003', '\u2004', '\u2005', '\u2006', '\u2007', '\u2008', '\u2009', '\u200A',
+-  '\u2028', '\u2029', '\u202F', '\u205F', '\u3000',
+-]
+-
+-/** the documented phone separator class — stripped on BOTH sides by the
+- *  digits-only phone fold (JS strips every non-digit; SQL strips exactly
+- *  this class after the shared folds above). Phase 17 (mission §9.1):
+- *  `_` JOINED the class — the pre-17 list lacked it while JS removed it,
+- *  so stored `051_3811_0005` never matched the digits query (the SQL side
+- *  kept the underscores). Comma/dash/NBSP are covered by SEARCH_FOLD/
+- *  WS_TO_SPACE → space → stripped here. */
+-const PHONE_SEPARATORS: readonly string[] = [' ', '-', '.', '(', ')', '/', '+', '_']
+-
+-/** Persian/Arabic character + digit folding for search — the shared policy
+- *  (audit §1.3). Applied to the user's query on the server and mirrored
+- *  char-for-char by sqlNormExpr below (same tables). */
+-export function normalizeSearchText(s: string): string {
+-  let t = s ?? ''
+-  for (const [from, to] of SEARCH_FOLD) t = t.split(from).join(to)
+-  // whitespace: every \s run → one space (covers tab, NBSP, thin spaces…)
+-  t = t.replace(/\s+/g, ' ')
+-  return t.trim()
+-}
+-
+-/** Digits-only phone-form of a query (the shared separator class dropped).
+- *  Used when the query looks phone-like — the SAME collapse is applied to
+- *  phone-ish columns in SQL so both sides meet as digits. */
+-export function normalizePhoneQuery(s: string): string {
+-  return normalizeSearchText(s).replace(/[^0-9]/g, '')
+-}
+-
+-// ── SQL normalization chain (the EXACT mirror — same tables) ─────────────
+-
+-function q(s: string): string {
+-  // SQL string literal for the fixed (never user-supplied) constants
+-  return "'" + s.replace(/'/g, "''") + "'"
+-}
+-
+-/** The REPLACE() chain over a column expression — compiles the SAME
+- *  SEARCH_FOLD + whitespace policy that normalizeSearchText applies:
+- *  char folds, each whitespace rune → ' ', run collapse, TRIM. */
+-export function sqlNormExpr(col: string): string {
+-  let e = `COALESCE(${col}, '')`
+-  for (const [from, to] of SEARCH_FOLD) e = `REPLACE(${e}, ${q(from)}, ${q(to)})`
+-  for (const ch of WS_TO_SPACE) e = `REPLACE(${e}, ${q(ch)}, ' ')`
+-  // collapse consecutive spaces (a 2^5 = 32-space run is the documented
+-  // bound — JS \s+ handles any run; realistic data never exceeds it)
+-  for (let i = 0; i < 5; i++) e = `REPLACE(${e}, '  ', ' ')`
+-  return `TRIM(${e})`
+-}
+-
+-/** Digits-only folding for phone-style columns (same separator class as
+- *  normalizePhoneQuery, applied in SQL).
+- *
+- *  Phase 17 (mission §9.3 — the measured 817ms vs the 800ms cap): the
+- *  full SEARCH_FOLD chain includes 11 LETTER folds (ي→ی، ك→ک، …) that are
+- *  provably dead weight for a pure-digits comparison — a LIKE pattern of
+- *  digits can never match a string containing letters, so folding letters
+- *  cannot change the outcome. The digits chain therefore applies ONLY
+- *  the folds that can affect a digits-vs-digits match: zero-width/BOM/
+- *  tatweel removal, Arabic number separators, dash variants, comma/،/؛/;
+- *  → space, Persian/Arabic digits → ASCII, and the whitespace class —
+- *  then strips the separator class. Same output for any input whose
+- *  digits-form matters; ~14 REPLACE() calls lighter per column per row
+- *  (the phase-16 norm chain is what pushed the phone search past the
+- *  threshold — this recovers it WITHOUT touching the norm path that the
+- *  whitespace/name tests rely on). */
+-const DIGITS_RELEVANT_FOLD: ReadonlyArray<readonly [string, string]> = SEARCH_FOLD.filter(
+-  ([from]) => {
+-    // keep: zero-width/BOM removals, tatweel, Arabic number separators,
+-    // dash variants, comma-family → space, and the Persian/Arabic digit
+-    // folds. Drop EXACTLY the 12 letter folds (by codepoint — auditable):
+-    // أ 0623 · إ 0625 · آ 0627 · ٱ 0671 · ة 0629 · ؤ 0624 · ئ 0626 ·
+-    // ي 064A · ك 0643 · ى 06CC · ٰ 0670 — letters cannot alter a
+-    // digits-vs-digits comparison, so the REPLACEs are pure dead weight.
+-    const LETTER_FOLD_CODES = new Set([0x0623, 0x0624, 0x0625, 0x0626, 0x0627, 0x0629, 0x0643, 0x064A, 0x0670, 0x0671, 0x06CC])
+-    return !LETTER_FOLD_CODES.has(from.codePointAt(0) ?? -1)
+-  },
+-)
+-
+-export function sqlDigitsExpr(col: string): string {
+-  let e = `COALESCE(${col}, '')`
+-  for (const [from, to] of DIGITS_RELEVANT_FOLD) e = `REPLACE(${e}, ${q(from)}, ${q(to)})`
+-  for (const ch of WS_TO_SPACE) e = `REPLACE(${e}, ${q(ch)}, ' ')`
+-  // run-collapse is unnecessary here: every whitespace rune → ' ' and ' '
+-  // itself is stripped right below; a run collapses one rune at a time.
+-  for (const ch of PHONE_SEPARATORS) e = `REPLACE(${e}, ${q(ch)}, '')`
+-  return e
+-}
+-
+-/** A digits-relevant NORMAL chain — the norm-chain shape (ws → ' ', run
+- *  collapse, TRIM) built from the SAME digits-relevant fold subset. Under a
+- *  PURE-digits pattern the letter folds are provably irrelevant (letters
+- *  can neither create nor destroy digit runs, so a digits-only LIKE match
+- *  is unaffected by folding them) — using this chain for every field under
+- *  pure-digit queries preserves the match outcome at ~half the cost
+- *  (mission §9.3: the Phase-16 fold chain had pushed the phone search to
+- *  817ms against the 800ms ceiling). */
+-export function sqlDigitsNormExpr(col: string): string {
+-  let e = `COALESCE(${col}, '')`
+-  for (const [from, to] of DIGITS_RELEVANT_FOLD) e = `REPLACE(${e}, ${q(from)}, ${q(to)})`
+-  for (const ch of WS_TO_SPACE) e = `REPLACE(${e}, ${q(ch)}, ' ')`
+-  for (let i = 0; i < 5; i++) e = `REPLACE(${e}, '  ', ' ')`
+-  return `TRIM(${e})`
+-}
+-
+ // ── the search execution ──────────────────────────────────────────────
+ 
+ export interface CustomerSearchParams {
+@@ -235,6 +124,11 @@ export interface CustomerSearchOutcome {
+   normalizedQ: string
+   /** which fields were searched */
+   fields: string[]
++  /** Phase 18 — the DB-side time of the search queries (ms) */
++  dbMs: number
++  /** Phase 18 — which engine ran ('fast' = stored norm columns,
++   *  'legacy' = inline REPLACE chains; identical results either way) */
++  engine: 'fast' | 'legacy'
+ }
+ 
+ /** Execute the shared search (ids only — the caller hydrates the rows via
+@@ -249,6 +143,8 @@ export async function searchCustomers(params: CustomerSearchParams): Promise<Cus
+   const digitsQ = normalizePhoneQuery(params.q ?? '')
+   const digitsLike = digitsQ.length >= 3 ? digitsQ : null
+ 
++  const useFast = await fastLayerOk(db)
++
+   const whereParts: string[] = []
+   const values: Array<string | number> = []
+ 
+@@ -265,22 +161,43 @@ export async function searchCustomers(params: CustomerSearchParams): Promise<Cus
+     // every field's norm chain may use the digits-relevant fold subset
+     // (identical match outcome, ~half the REPLACE() cost per row). The
+     // phone fields' digits-LIKE keeps its separator-stripping semantics.
++    // Phase 18: on the stored-column layer the norm/digits columns ARE
++    // those folded forms (computed once at write time) — the same case
++    // analysis picks which stored column to LIKE.
+     const pureDigits = /^[0-9]+$/.test(normalizedQ)
+     const likes: string[] = []
+     for (const f of activeFields) {
+-      for (const col of f.exprs) {
+-        if (pureDigits && f.phone && digitsLike) {
+-          likes.push(`${sqlDigitsExpr(col)} LIKE ${ph(values, `%${digitsLike}%`)}`)
+-        } else {
+-          const normExpr = pureDigits ? sqlDigitsNormExpr(col) : sqlNormExpr(col)
+-          likes.push(`${normExpr} LIKE ${ph(values, `%${normalizedQ}%`)}`)
+-          if (f.phone && digitsLike) {
++      if (useFast) {
++        // stored norm columns: plain LIKE, zero per-row REPLACE()
++        const fast = FAST_COLS[f.key]
++        for (const col of fast.norm) {
++          if (pureDigits && f.phone && digitsLike) {
++            // fully subsumed by the digits columns below — skip
++          } else {
++            likes.push(`${col} LIKE ${ph(values, `%${normalizedQ}%`)}`)
++          }
++        }
++        if (f.phone && digitsLike) {
++          for (const col of fast.digits) {
++            likes.push(`${col} LIKE ${ph(values, `%${digitsLike}%`)}`)
++          }
++        }
++      } else {
++        // legacy inline REPLACE chains (unchanged Phase-17 behavior)
++        for (const col of f.exprs) {
++          if (pureDigits && f.phone && digitsLike) {
+             likes.push(`${sqlDigitsExpr(col)} LIKE ${ph(values, `%${digitsLike}%`)}`)
++          } else {
++            const normExpr = pureDigits ? sqlDigitsNormExpr(col) : sqlNormExpr(col)
++            likes.push(`${normExpr} LIKE ${ph(values, `%${normalizedQ}%`)}`)
++            if (f.phone && digitsLike) {
++              likes.push(`${sqlDigitsExpr(col)} LIKE ${ph(values, `%${digitsLike}%`)}`)
++            }
+           }
+         }
+       }
+     }
+-    whereParts.push('(' + likes.join(' OR ') + ')')
++    if (likes.length) whereParts.push('(' + likes.join(' OR ') + ')')
+   }
+ 
+   if (params.type && params.type !== 'all') {
+@@ -289,7 +206,11 @@ export async function searchCustomers(params: CustomerSearchParams): Promise<Cus
+   if (params.active === 'active') whereParts.push('c."active" = 1')
+   if (params.active === 'inactive') whereParts.push('c."active" = 0')
+   if (params.city && params.city !== 'all') {
+-    whereParts.push(`${sqlNormExpr('c."city"')} = ${ph(values, normalizeSearchText(params.city))}`)
++    // the city filter is exact-match AFTER folding: the stored normCity
++    // (fast path) is sqlNormExpr(city) — the identical value the legacy
++    // path computes inline.
++    const cityEq = useFast ? `c."normCity" = ${ph(values, normalizeSearchText(params.city))}` : `${sqlNormExpr('c."city"')} = ${ph(values, normalizeSearchText(params.city))}`
++    whereParts.push(cityEq)
+   }
+   if (params.employeeId) {
+     whereParts.push(
+@@ -301,6 +222,7 @@ export async function searchCustomers(params: CustomerSearchParams): Promise<Cus
+   }
+ 
+   const whereSql = whereParts.length ? 'WHERE ' + whereParts.join(' AND ') : ''
++  const joinSql = `FROM "Customer" c LEFT JOIN "ErpCustomer" e ON e."erpCode" = c."erpCode"`
+ 
+   const pageSize = Math.max(1, Math.min(500, Math.floor(params.pageSize)))
+ 
+@@ -310,40 +232,54 @@ export async function searchCustomers(params: CustomerSearchParams): Promise<Cus
+   // deterministic paging: the tie-breaker is the primary key
+   const orderBy = `${sortCol} ${orderDir}, c."id" ${orderDir}`
+ 
+-  // ── pagination in the MANDATED order (audit §1.2) ────────────────────
+-  // (1) total → (2) pages → (3) page clamped INTO the valid range →
+-  // (4) offset from the FINAL page → (5) the final query. page/pages/
+-  // total/rows are always mutually consistent (an over-large request
+-  // returns the LAST page, never an empty page with a bogus page number).
+-  const countRows = await db.$queryRawUnsafe<Array<{ n: bigint | number }>>(
+-    buildSql(`SELECT COUNT(*) AS n FROM "Customer" c LEFT JOIN "ErpCustomer" e ON e."erpCode" = c."erpCode" ${whereSql}`, values),
+-    ...values,
+-  )
+-  const total = Number(countRows[0]?.n ?? 0)
+-  const pages = Math.max(1, Math.ceil(total / pageSize))
+-  const page = Math.min(Math.max(1, Math.floor(params.page)), pages)
+-  const offset = (page - 1) * pageSize
++  const t0 = Date.now()
++  const run = <T>(sql: string, vals: Array<string | number>) =>
++    db.$queryRawUnsafe<T>(buildSql(sql, vals), ...vals)
+ 
+-  // page query — ids only (hydration happens via Prisma afterwards).
+-  // pageSize/page/offset are validated integers here — inlined as safe
+-  // literals (Prisma raw binding of LIMIT is flaky across engines).
+-  const pageValues = [...values]
+-  const rows = await db.$queryRawUnsafe<Array<{ id: string }>>(
+-    buildSql(
+-      `SELECT c."id" FROM "Customer" c LEFT JOIN "ErpCustomer" e ON e."erpCode" = c."erpCode" ${whereSql} ORDER BY ${orderBy} LIMIT ${pageSize} OFFSET ${offset}`,
+-      pageValues,
+-    ),
+-    ...pageValues,
++  // ── pagination, Phase 18 single-scan (contract: audit §1.2) ─────────
++  // The page query carries COUNT(*) OVER() — one scan yields the page's
++  // ids AND the matched total. The clamp contract is preserved exactly:
++  // an over-large page request (rows empty with page > 1) resolves the
++  // true total, clamps the page INTO the valid range and re-queries —
++  // the caller gets the LAST valid page's rows, page/pages/total/rows
++  // always mutually consistent.
++  let page = Math.max(1, Math.floor(params.page))
++  let offset = (page - 1) * pageSize
++  let pageRows = await run<Array<{ id: string; cnt: bigint | number }>>(
++    `SELECT c."id", COUNT(*) OVER() AS "cnt" ${joinSql} ${whereSql} ORDER BY ${orderBy} LIMIT ${pageSize} OFFSET ${offset}`,
++    values,
+   )
++  let total = pageRows.length ? Number(pageRows[0].cnt) : 0
++  if (!pageRows.length && page > 1) {
++    // resolve the true total (cheap: plain equality/LIKE scan without
++    // window/sort), clamp, and re-run the page query
++    const countRows = await run<Array<{ n: bigint | number }>>(
++      `SELECT COUNT(*) AS n ${joinSql} ${whereSql}`,
++      values,
++    )
++    total = Number(countRows[0]?.n ?? 0)
++    const pages = Math.max(1, Math.ceil(total / pageSize))
++    page = Math.min(page, pages)
++    offset = (page - 1) * pageSize
++    pageRows = await run<Array<{ id: string; cnt: bigint | number }>>(
++      `SELECT c."id", COUNT(*) OVER() AS "cnt" ${joinSql} ${whereSql} ORDER BY ${orderBy} LIMIT ${pageSize} OFFSET ${offset}`,
++      values,
++    )
++    total = pageRows.length ? Number(pageRows[0].cnt) : total
++  }
++  const pages = Math.max(1, Math.ceil(total / pageSize))
++  const dbMs = Date.now() - t0
+ 
+   return {
+     total,
+-    ids: rows.map((r) => r.id),
++    ids: pageRows.map((r) => r.id),
+     page,
+     pageSize,
+     pages,
+     normalizedQ,
+     fields: activeFields.map((f) => f.key),
++    dbMs,
++    engine: useFast ? 'fast' : 'legacy',
+   }
+ }
+ 
+diff --git a/src/lib/search-state.ts b/src/lib/search-state.ts
+new file mode 100644
+index 0000000..e682cb5
+--- /dev/null
++++ b/src/lib/search-state.ts
+@@ -0,0 +1,89 @@
++/**
++ * The shared CLIENT-SIDE search-state store (Phase 18, mission §2/§4).
++ *
++ * The customers tab and the standalone results page (/search) must agree
++ * on ONE state: the query, the selected fields, the active filters, the
++ * sort/pageSize — so pressing Enter carries the tab's exact search into
++ * the results page, and returning to the tab restores it (query, filters
++ * AND the previous position) without a second keystroke.
++ *
++ * sessionStorage (per-tab, cleared with the browser session) — never
++ * localStorage: this is transient UI state, not user data, and it must
++ * not outlive the session. All reads/writes are guarded (SSR/private-mode
++ * safe). A tiny schema version invalidates stale shapes silently.
++ */
++import { CUSTOMER_SEARCH_FIELD_KEYS } from './customer-search-fields'
++
++export const SEARCH_STATE_KEY = 'medpad.custSearchState.v1'
++
++export interface CustSearchState {
++  /** the raw query text (unnormalized — the server normalizes) */
++  query: string
++  /** selected field keys (validated against the registry on read) */
++  fields: string[]
++  /** the tab's filter bar */
++  fType: string
++  fActive: string
++  fEmp: string
++  fCity: string
++  /** server-side sort + page size */
++  sort: string
++  order: 'asc' | 'desc'
++  pageSize: number
++  /** the last viewed page (restored on return) */
++  page: number
++  /** ms timestamp of the last write (debug/evidence) */
++  ts: number
++}
++
++export const DEFAULT_SEARCH_STATE: CustSearchState = {
++  query: '',
++  fields: [...CUSTOMER_SEARCH_FIELD_KEYS],
++  fType: 'all',
++  fActive: 'all',
++  fEmp: 'all',
++  fCity: 'all',
++  sort: 'createdAt',
++  order: 'desc',
++  pageSize: 50,
++  page: 1,
++  ts: 0,
++}
++
++/** read + sanitize; any structural doubt → the documented defaults */
++export function loadSearchState(): CustSearchState {
++  if (typeof window === 'undefined') return { ...DEFAULT_SEARCH_STATE }
++  try {
++    const raw = window.sessionStorage.getItem(SEARCH_STATE_KEY)
++    if (!raw) return { ...DEFAULT_SEARCH_STATE }
++    const s = JSON.parse(raw) as Partial<CustSearchState>
++    const fields = Array.isArray(s.fields)
++      ? s.fields.filter((k) => CUSTOMER_SEARCH_FIELD_KEYS.includes(k))
++      : []
++    return {
++      query: typeof s.query === 'string' ? s.query : '',
++      fields: fields.length ? [...new Set(fields)] : [...CUSTOMER_SEARCH_FIELD_KEYS],
++      fType: typeof s.fType === 'string' ? s.fType : 'all',
++      fActive: typeof s.fActive === 'string' ? s.fActive : 'all',
++      fEmp: typeof s.fEmp === 'string' ? s.fEmp : 'all',
++      fCity: typeof s.fCity === 'string' ? s.fCity : 'all',
++      sort: typeof s.sort === 'string' ? s.sort : 'createdAt',
++      order: s.order === 'asc' ? 'asc' : 'desc',
++      pageSize: typeof s.pageSize === 'number' && [25, 50, 100, 200].includes(s.pageSize) ? s.pageSize : 50,
++      page: typeof s.page === 'number' && s.page >= 1 ? Math.floor(s.page) : 1,
++      ts: typeof s.ts === 'number' ? s.ts : 0,
++    }
++  } catch {
++    return { ...DEFAULT_SEARCH_STATE }
++  }
++}
++
++/** write (best-effort — a full/private sessionStorage simply drops it) */
++export function saveSearchState(s: CustSearchState): void {
++  if (typeof window === 'undefined') return
++  try {
++    window.sessionStorage.setItem(SEARCH_STATE_KEY, JSON.stringify({ ...s, ts: Date.now() }))
++  } catch {
++    /* transient UI state only — never worth an error */
++  }
++}

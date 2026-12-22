@@ -632,6 +632,12 @@
       "regex": "^/api/stats(?:/)?$",
       "routeKeys": {},
       "namedRegex": "^/api/stats(?:/)?$"
+    },
+    {
+      "page": "/search",
+      "regex": "^/search(?:/)?$",
+      "routeKeys": {},
+      "namedRegex": "^/search(?:/)?$"
     }
   ],
   "dataRoutes": [],

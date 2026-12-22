@@ -340,13 +340,15 @@ object AccountDialogs {
                             .show()
                         return@launch
                     }
+                    // v1.9.16-dev.11 (mission part 6) — try the normalized
+                    // address; a schemeless input whose guessed scheme
+                    // cannot CONNECT (IOException family — never an HTTP
+                    // answer) gets exactly ONE opposite-scheme retry; the
+                    // address that actually answers is the one we save.
+                    // (fix v1.9.16-dev.13: hoisted above the try — the 401
+                    // catch below also needs the address that answered.)
+                    var usedUrl = newUrl
                     try {
-                        // v1.9.16-dev.11 (mission part 6) — try the normalized
-                        // address; a schemeless input whose guessed scheme
-                        // cannot CONNECT (IOException family — never an HTTP
-                        // answer) gets exactly ONE opposite-scheme retry; the
-                        // address that actually answers is the one we save.
-                        var usedUrl = newUrl
                         var cfg: JSONObject
                         try {
                             cfg = withContext(Dispatchers.IO) { ApiClient.configAt(newUrl) }

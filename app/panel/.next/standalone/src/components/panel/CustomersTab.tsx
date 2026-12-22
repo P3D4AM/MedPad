@@ -1,6 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useRouter } from 'next/navigation'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -25,6 +26,7 @@ import type { Customer, Employee } from '@/lib/types'
 import { faDate, faDateTime } from '@/lib/realtime'
 import { findIranCity, IRAN_CITIES } from '@/lib/iran-cities'
 import { CUSTOMER_SEARCH_FIELDS, CUSTOMER_SEARCH_FIELD_KEYS } from '@/lib/customer-search-fields'
+import { loadSearchState, saveSearchState } from '@/lib/search-state'
 
 /** Customer row as served by GET /api/customers (Customer-360 extension). */
 interface CustomerRow extends Customer {
@@ -97,28 +99,40 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
   const [geoCity, setGeoCity] = useState<string | null>(null)
   const [geoHint, setGeoHint] = useState<string | null>(null)
   // Customer 360 — search + filters (mission §6.1)
-  const [query, setQuery] = useState('')
-  const [fType, setFType] = useState<string>('all')
-  const [fActive, setFActive] = useState<string>('all')
-  const [fEmp, setFEmp] = useState<string>('all')
-  const [fCity, setFCity] = useState<string>('all')
+  // Phase 18 (mission §2/§4): the state is the SHARED persisted search
+  // state — the tab hydrates from sessionStorage on mount (returning from
+  // the /search results page restores query + filters + position) and
+  // writes it on every change, so Enter can carry the EXACT same search
+  // into the standalone results page.
+  const restored = useMemo(() => loadSearchState(), [])
+  const [query, setQuery] = useState(restored.query)
+  const [fType, setFType] = useState<string>(restored.fType)
+  const [fActive, setFActive] = useState<string>(restored.fActive)
+  const [fEmp, setFEmp] = useState<string>(restored.fEmp)
+  const [fCity, setFCity] = useState<string>(restored.fCity)
   // ── Phase 15.7 — SERVER-SIDE search state (pagination/sort/fields).
   // The full-customer-list fetch is GONE: the tab requests exactly one
   // page of results from the shared /api/customers/search endpoint
-  // (300 ms debounce + AbortController — stale responses are dropped).
+  // (Phase 18: 150 ms debounce + AbortController — stale responses are
+  // dropped; the previous page STAYS visible while the next loads).
   const [total, setTotal] = useState(0)
-  const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(50)
+  const [page, setPage] = useState(restored.page)
+  const [pageSize, setPageSize] = useState(restored.pageSize)
   const [pages, setPages] = useState(1)
-  const [sort, setSort] = useState<string>('createdAt')
-  const [order, setOrder] = useState<'asc' | 'desc'>('desc')
-  const [searchFields, setSearchFields] = useState<string[]>([...CUSTOMER_SEARCH_FIELD_KEYS])
+  const [sort, setSort] = useState<string>(restored.sort)
+  const [order, setOrder] = useState<'asc' | 'desc'>(restored.order)
+  const [searchFields, setSearchFields] = useState<string[]>(restored.fields)
   const [fieldsOpen, setFieldsOpen] = useState(false)
   const [searchError, setSearchError] = useState<string | null>(null)
   const [tookMs, setTookMs] = useState<number | null>(null)
   const [unassignedTotal, setUnassignedTotal] = useState(0)
   const abortRef = useRef<AbortController | null>(null)
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Phase 18 (mission §2) — duplicate-request guard: the exact key of the
+  // last SEARCH request. Identical views (same params + page) are skipped
+  // unless forced (explicit refresh / post-mutation re-fetch). A FAILED
+  // request clears the key so the retry is never blocked.
+  const lastReqKeyRef = useRef<string | null>(null)
   // package 7 — bulk select + bulk dialog + result
   const [selectMode, setSelectMode] = useState(false)
   const [checked, setChecked] = useState<Set<string>>(new Set())
@@ -137,6 +151,20 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
   const [assignTarget, setAssignTarget] = useState<CustomerRow | null>(null)
   const [assignEmps, setAssignEmps] = useState<Set<string>>(new Set())
   const [assignBusy, setAssignBusy] = useState(false)
+
+  const router = useRouter()
+
+  /** Phase 18 (mission §4) — Enter opens the STANDALONE results page
+   *  (/search) carrying the exact current search: query + fields +
+   *  filters + sort + pageSize. The shared state is persisted (see the
+   *  effect above) so the results page starts from THIS view. An EMPTY
+   * query never opens the page (mission: «اگر عبارت جستجو خالی باشد،
+   *  Enter نباید صفحهٔ نتایج باز کند»). */
+  function openResultsPage() {
+    if (!query.trim()) return
+    saveSearchState({ query, fields: searchFields, fType, fActive, fEmp, fCity, sort, order, pageSize, page, ts: 0 })
+    router.push('/search')
+  }
 
   function openAssign(c: CustomerRow) {
     setAssignTarget(c)
@@ -185,7 +213,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
           results.push(`⚠ ${emp?.name ?? empId} — خطای شبکه`)
         }
       }
-      await doSearch()
+      await doSearch(undefined, true)
       setAssignTarget(null)
       alert(`«${assignTarget.name}»:\n\n${results.join('\n') || 'تغییری اعمال نشد'}`)
     } finally {
@@ -195,29 +223,37 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
 
   // ── Phase 15.7 — the SERVER-SIDE paginated search (the old full-list
   //    fetch + client-side filtering is REPLACED). One page per request,
-  //    debounced (300 ms) with AbortController-stale-response guards.
+  //    debounced (Phase 18: 150 ms) with AbortController-stale-response
+  //    guards; the previous results REMAIN while the new page loads.
+  //    Phase 18 (mission §2): the duplicate-request guard skips an
+  //    IDENTICAL view (same params + page) unless forced — every keystroke
+  //    that changes nothing is not a request.
   const doSearch = useCallback(
-    async (overridePage?: number) => {
+    async (overridePage?: number, force?: boolean) => {
       abortRef.current?.abort()
       const ac = new AbortController()
       abortRef.current = ac
+      const effPage = overridePage ?? page
+      const params = new URLSearchParams()
+      if (query.trim()) params.set('q', query.trim())
+      if (searchFields.length < CUSTOMER_SEARCH_FIELD_KEYS.length) {
+        params.set('fields', searchFields.join(','))
+      }
+      params.set('page', String(effPage))
+      params.set('pageSize', String(pageSize))
+      params.set('sort', sort)
+      params.set('order', order)
+      if (fType !== 'all') params.set('type', fType)
+      if (fActive !== 'all') params.set('active', fActive)
+      if (fCity !== 'all') params.set('city', fCity)
+      if (fEmp !== 'all') params.set('employeeId', fEmp)
+      const reqKey = params.toString()
+      if (!force && reqKey === lastReqKeyRef.current) return // identical view — already served
+      lastReqKeyRef.current = reqKey
       setLoading(true)
       setSearchError(null)
       try {
-        const params = new URLSearchParams()
-        if (query.trim()) params.set('q', query.trim())
-        if (searchFields.length < CUSTOMER_SEARCH_FIELD_KEYS.length) {
-          params.set('fields', searchFields.join(','))
-        }
-        params.set('page', String(overridePage ?? page))
-        params.set('pageSize', String(pageSize))
-        params.set('sort', sort)
-        params.set('order', order)
-        if (fType !== 'all') params.set('type', fType)
-        if (fActive !== 'all') params.set('active', fActive)
-        if (fCity !== 'all') params.set('city', fCity)
-        if (fEmp !== 'all') params.set('employeeId', fEmp)
-        const res = await fetch('/api/customers/search?' + params.toString(), {
+        const res = await fetch('/api/customers/search?' + reqKey, {
           cache: 'no-store',
           signal: ac.signal,
         })
@@ -235,7 +271,10 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
           setSearchError(data.error ?? 'خطا در جستجو')
         }
       } catch (e) {
-        if ((e as Error)?.name === 'AbortError') return // superseded — fine
+        if ((e as Error)?.name === 'AbortError') { // superseded — fine
+          return
+        }
+        lastReqKeyRef.current = null // never block the retry of a failed view
         setSearchError('خطا در ارتباط هنگام جستجوی مشتریان')
       } finally {
         if (ac === abortRef.current) setLoading(false)
@@ -246,6 +285,9 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
 
   // debounced auto-search on ANY filter/search input change (NOT page —
   // page clicks are instant). Filter changes reset to page 1.
+  // Phase 18 (mission §2): the debounce is 150 ms (was 300) — the search
+  // fires from the FIRST typed character (no minimum length) while the
+  // previous results stay on screen.
   // Phase 15.7 audit §1.1: the FIRST run of this effect (component mount)
   // must NOT schedule a second search — the page effect above already
   // fetched the initial page. Without the guard the tab fired a duplicate
@@ -263,7 +305,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
       } else {
         void doSearch(1)
       }
-    }, 300)
+    }, 150)
     return () => {
       if (debounceRef.current) clearTimeout(debounceRef.current)
     }
@@ -277,17 +319,27 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
   }, [page])
 
   // external refresh (a customer was saved/edited elsewhere) — re-fetch
-  // the CURRENT view (page + filters preserved). Skipped on first mount —
-  // the page effect already did the initial fetch.
+  // the CURRENT view (page + filters preserved), FORCED (bypasses the
+  // duplicate-request guard: the data changed even if the view is
+  // identical). Skipped on first mount — the page effect already did the
+  // initial fetch.
   const mountedRef = useRef(false)
   useEffect(() => {
     if (!mountedRef.current) {
       mountedRef.current = true
       return
     }
-    void doSearch()
+    void doSearch(undefined, true)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshKey])
+
+  // Phase 18 (mission §2/§4) — persist the shared search state on every
+  // change: Enter carries this exact view into the standalone results
+  // page, and returning to the tab restores it. Cheap (sessionStorage
+  // write, no network).
+  useEffect(() => {
+    saveSearchState({ query, fields: searchFields, fType, fActive, fEmp, fCity, sort, order, pageSize, page, ts: 0 })
+  }, [query, searchFields, fType, fActive, fEmp, fCity, sort, order, pageSize, page])
 
   // one-time loads: employees + geo tree + the unassigned count (never
   // the whole customer list)
@@ -435,7 +487,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
       if (data.ok) {
         setEditing(null)
         setCreating(false)
-        await doSearch()
+        await doSearch(undefined, true)
       } else if (res.status === 409 && data.duplicate && !force) {
         if (confirm(`${data.error}\n\nبا وجود این ذخیره شود؟`)) {
           setSaving(false)
@@ -494,7 +546,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
         })
         setSelectMode(false)
         setChecked(new Set())
-        await doSearch()
+        await doSearch(undefined, true)
       } else {
         alert(data.error || 'خطا در عملیات گروهی')
       }
@@ -582,7 +634,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
               const data = await res.json().catch(() => null)
               if (res.ok && data?.ok) {
                 setPickMode(null)
-                await doSearch()
+                await doSearch(undefined, true)
                 // reopen the edit dialog on the freshly-persisted row
                 if (data.customer) openEdit(data.customer)
               } else {
@@ -608,7 +660,12 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
               <Input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="جستجو در همهٔ فیلدها: نام / موبایل / آدرس / کد هلو… (سرور-سایت)"
+                onKeyDown={(e) => {
+                  // Phase 18 (mission §4) — Enter opens the standalone
+                  // results page; empty query → nothing (mission rule)
+                  if (e.key === 'Enter') openResultsPage()
+                }}
+                placeholder="جستجو در همهٔ فیلدها: نام / موبایل / آدرس / کد هلو… (سرور-سایت) — با Enter صفحهٔ نتایج"
                 className="h-9 pr-8 pl-9"
                 data-testid="cust-search-input"
               />
@@ -745,7 +802,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
               <Button variant="outline" size="sm" onClick={() => { setSelectMode(true); setChecked(new Set()) }} title="انتخاب چند مشتری برای عملیات گروهی">
                 <Layers className="h-4 w-4" /> عملیات گروهی
               </Button>
-              <Button variant="outline" size="sm" onClick={() => void doSearch()} disabled={loading}>
+              <Button variant="outline" size="sm" onClick={() => void doSearch(undefined, true)} disabled={loading}>
                 <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
               </Button>
             </>
@@ -793,7 +850,9 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
           )}
         </div>
         <ScrollArea className="h-[56vh] rounded-xl border">
-          <div className="divide-y mp-scroll">
+          <div className={`divide-y mp-scroll transition-opacity ${loading ? 'opacity-60' : ''}`}>
+            {/* Phase 18 (mission §2): the previous results STAY visible while
+                the next page loads — the area dims instead of emptying. */}
             {loading && filtered.length === 0 && (
               <p className="p-8 text-center text-sm text-muted-foreground">در حال بارگذاری…</p>
             )}

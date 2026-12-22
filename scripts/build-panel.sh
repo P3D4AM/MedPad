@@ -228,7 +228,16 @@ BASE_REF="bd9c80b:medpad-full-1.9/inst-stage/panel-src"
 # the GetSarfasl chart cross-check, bounded concurrency + transient retry,
 # per-request timing percentiles, the paydiag export, the §9.1 `_` separator
 # fix + the slim digits chain (§9.3), and the investigation battery.
-CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity phase15-4-holoo-zero-sync phase15-5-holoo-invoice-payment phase15-6-incremental-sync phase15-7-reliability-customer-search phase16-backup-customer-activity phase17-getcustpay-rootcause"
+# The 34th slot (phase18-customer-search-fast, v1.9.16-dev.13 / Task 86) is
+# the customer-search speed + results-page mission: the stored norm-column
+# layer (shadow norm/digits columns on Customer + ErpCustomer maintained by
+# AFTER INSERT / UPDATE-OF triggers + an idempotent boot backfill, generated
+# from the ONE fold module — engine LIKEs the stored columns when present,
+# legacy inline chains otherwise, identical results by construction), the
+# single-scan window COUNT pagination (clamp contract preserved), the 150ms
+# debounce + duplicate-request guard + Enter→/search standalone results
+# page (server-side pagination, state carried through sessionStorage).
+CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity phase15-4-holoo-zero-sync phase15-5-holoo-invoice-payment phase15-6-incremental-sync phase15-7-reliability-customer-search phase16-backup-customer-activity phase17-getcustpay-rootcause phase18-customer-search-fast"
 
 # RESUME mode (sandbox convenience): with MEDPAD_BUILD_RESUME=1 an existing
 # $WORK/src with node_modules (from an interrupted run — e.g. a sandbox that
@@ -259,7 +268,7 @@ fi
 if [ "$RESUME" = "1" ]; then
   say "2/9 RESUME — patch chain already applied (verified by the marker below)"
 else
-  say "2/9 applying 33-patch chain"
+  say "2/9 applying 34-patch chain"
   cd "$WORK/src"
   for p in $CHAIN; do
     patchfile="$REPO_ROOT/patches/panel-src-$p.patch"
@@ -572,10 +581,40 @@ grep -q "investigation" "$WORK/src/src/app/api/admin/holoo/test/route.ts" \
   || die "phase17 missing: the root-cause investigation battery"
 grep -q "keyCount: allKeys.length" "$WORK/src/src/lib/holoo-sync.ts" \
   || die "phase17 missing: the real-keyCount fix"
-grep -q "'_'" "$WORK/src/src/lib/customer-search.ts" \
-  || die "phase17 missing: the §9.1 underscore separator fix"
-grep -q "DIGITS_RELEVANT_FOLD" "$WORK/src/src/lib/customer-search.ts" \
-  || die "phase17 missing: the §9.3 slim digits chain"
+grep -q "'_'" "$WORK/src/src/lib/customer-search-fold.ts" \
+  || die "phase17 missing: the §9.1 underscore separator fix (moved to the fold leaf in phase18)"
+grep -q "DIGITS_RELEVANT_FOLD" "$WORK/src/src/lib/customer-search-fold.ts" \
+  || die "phase17 missing: the §9.3 slim digits chain (moved to the fold leaf in phase18)"
+
+# phase 18 (v1.9.16-dev.13 / Task 86 — customer-search speed + the
+# standalone results page): the stored norm-column layer + fast/legacy
+# engine + the /search page
+[ -f "$WORK/src/src/lib/customer-search-fold.ts" ] \
+  || die "phase18 missing: the fold leaf module (the ONE policy source)"
+[ -f "$WORK/src/src/lib/customer-search-store.ts" ] \
+  || die "phase18 missing: the norm-column store (DDL + layer probe)"
+[ -f "$WORK/src/src/lib/search-state.ts" ] \
+  || die "phase18 missing: the shared client search-state module"
+[ -f "$WORK/src/src/app/search/page.tsx" ] \
+  || die "phase18 missing: the /search results route"
+[ -f "$WORK/src/src/components/panel/CustomerSearchResultsPage.tsx" ] \
+  || die "phase18 missing: the standalone results page component"
+grep -q "CUSTOMER_SEARCH_FAST_DDL" "$WORK/src/src/instrumentation.ts" \
+  || die "phase18 missing: the boot DDL wiring"
+grep -q "fastLayerOk" "$WORK/src/src/lib/customer-search.ts" \
+  || die "phase18 missing: the fast-path layer probe"
+grep -q "OVER() AS" "$WORK/src/src/lib/customer-search.ts" \
+  || die "phase18 missing: the single-scan window pagination"
+grep -q ", 150)" "$WORK/src/src/components/panel/CustomersTab.tsx" \
+  || die "phase18 missing: the 150ms debounce"
+grep -q "router.push('/search')" "$WORK/src/src/components/panel/CustomersTab.tsx" \
+  || die "phase18 missing: the Enter→/search navigation"
+grep -q "lastReqKeyRef" "$WORK/src/src/components/panel/CustomersTab.tsx" \
+  || die "phase18 missing: the duplicate-request guard"
+grep -q "loadSearchState" "$WORK/src/src/components/panel/CustomersTab.tsx" \
+  || die "phase18 missing: the state hydration"
+grep -q "dbMs" "$WORK/src/src/lib/customer-search.ts" \
+  || die "phase18 missing: the DB-side timing evidence"
 
 cd "$WORK/src"
 
@@ -782,7 +821,21 @@ chk "holoo 17 export UI chunks"         "grep -rq 'دریافت خروجی دی�
 chk "holoo 17 investigation battery"    "grep -rq 'بررسی علت پاسخ‌های خالی' .next/server --include='*.js'"
 chk "holoo 17 timing UI"                "grep -rq 'زمان پاسخ‌ها' --include='*.js' ."
 chk "holoo 17 paydiag CSV header"        "grep -rq 'sarfasl,klass,httpStatus' .next/server --include='*.js'"
-echo "   hardening: PASS=$P FAIL=$F / 118"
+# phase 18 (dev.13 — customer-search speed + results page): the stored
+# norm-column layer, the fast/legacy engine and the /search page must ship
+chk "engine: norm columns"          "grep -rq 'normName' .next/server --include='*.js'"
+chk "engine: trigger DDL"           "grep -rq '_norm_ins' .next/server --include='*.js'"
+chk "engine: layer probe"           "grep -rq 'pragma_table_info' .next/server --include='*.js'"
+chk "engine: window count"          "grep -rq 'OVER() AS' .next/server --include='*.js'"
+chk "engine: legacy escape"         "grep -rq 'MEDPAD_SEARCH_LEGACY' .next/server --include='*.js'"
+chk "page: /search route"           "[ -f .next/server/app/search/page.js ]"
+chk "page: results testids"         "grep -rq 'search-results-page' --include='*.js' ."
+chk "page: back button testid"      "grep -rq 'search-results-back' --include='*.js' ."
+chk "page: back hash target"         "grep -rq '#tab=customers' --include='*.js' ."
+chk "page: state key"               "grep -rq 'medpad.custSearchState' --include='*.js' ."
+chk "page: results title fa"        "grep -rq 'نتایج جستجوی مشتریان' --include='*.js' ."
+chk "page: pager testids"           "grep -rq 'search-results-page-next' --include='*.js' ."
+echo "   hardening: PASS=$P FAIL=$F / 130"
 LAST_HARDENING="$P/$F PASS"
 [ "$F" -eq 0 ] || die "hardening checks failed"
 

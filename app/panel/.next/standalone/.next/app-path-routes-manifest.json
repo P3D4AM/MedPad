@@ -90,5 +90,6 @@
   "/api/push/subscribe/route": "/api/push/subscribe",
   "/api/route": "/api",
   "/api/stats/route": "/api/stats",
-  "/page": "/"
+  "/page": "/",
+  "/search/page": "/search"
 }
