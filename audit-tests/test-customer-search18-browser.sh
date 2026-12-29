@@ -208,8 +208,10 @@ with sync_playwright() as p:
     step("ux4_page_marker", lambda: page.wait_for_selector('[data-testid="search-results-page"]', timeout=8000) is not None)
     step("ux4_query_echo", lambda: page.wait_for_function("() => document.body.innerText.includes('مصنوعی')", timeout=8000) is not None)
     step("ux4_rows", lambda: page.wait_for_selector('[data-testid="search-results-row"]', timeout=8000) is not None)
-    # all 80 rows match (every seeded address contains 'مصنوعی')
-    step("ux4_total", lambda: page.wait_for_function("() => document.body.innerText.includes('از ۸۰')", timeout=8000) is not None)
+    # Phase 19: the default fields are now name+lastName, so 'مصنوعی'
+    # matches the 78 name-matching rows (the 2 named rows match only by
+    # ADDRESS — not searched by default anymore) → 'از ۷۸'
+    step("ux4_total", lambda: page.wait_for_function("() => document.body.innerText.includes('از ۷۸')", timeout=8000) is not None)
 
     # ── UX5: pagination on /search — one instant page-2 request ──
     def page2():
