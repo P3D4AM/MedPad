@@ -168,7 +168,7 @@ echo "== L1: the norm-column layer exists =="
 CUST_COLS=$(py "import sqlite3;c=sqlite3.connect('$DB');cols=[r[1] for r in c.execute('PRAGMA table_info(\"Customer\")')];print(sum(1 for x in cols if x.startswith('norm')) , sum(1 for x in cols if x.startswith('digits')))")
 ERP_COLS=$(py "import sqlite3;c=sqlite3.connect('$DB');cols=[r[1] for r in c.execute('PRAGMA table_info(\"ErpCustomer\")')];print(sum(1 for x in cols if x.startswith('norm')) , sum(1 for x in cols if x.startswith('digits')))")
 chk "L1 Customer: 13 norm + 4 digits shadow columns"   "[ '$CUST_COLS' = '13 4' ]"
-chk "L1 ErpCustomer: 5 norm + 5 digits shadow columns" "[ '$ERP_COLS' = '5 5' ]"
+chk "L1 ErpCustomer: 12 norm + 8 digits shadow columns (Phase 19: +7 mirror norms +3 mirror digits)" "[ '$ERP_COLS' = '12 8' ]"
 
 # ═══ L2 — the maintenance triggers exist ════════════════════════════
 TRIGGERS=$(py "import sqlite3;c=sqlite3.connect('$DB');print(sorted(r[0] for r in c.execute('SELECT name FROM sqlite_master WHERE type=\"trigger\" AND name LIKE \"%_norm_%\"')))")
@@ -236,7 +236,7 @@ if [ "$T4" = "('0084563211', '0084563211', '3010003')" ]; then t "T4 ErpCustomer
 echo "== E1: the phase-18 response evidence =="
 srch "q=رضا&pageSize=50"
 chk "E1 engine=fast + engineVersion + dbMs + policy unchanged (15.7.1)" \
-  "py \"import json;d=json.load(open('$W/r.json'));exit(0 if d.get('engine')=='fast' and d.get('engineVersion')=='18.1' and isinstance(d.get('dbMs'),int) and d.get('policy')=='15.7.1' and 'tookMs' in d else 1)\""
+  "py \"import json;d=json.load(open('$W/r.json'));exit(0 if d.get('engine')=='fast' and d.get('engineVersion')=='19.1' and isinstance(d.get('dbMs'),int) and d.get('policy')=='15.7.1' and 'tookMs' in d else 1)\""
 
 # ═══ P1 — the perf dataset (2,500 synthetic) + warm + after-numbers ═
 echo "== P1: perf dataset (2,500 synthetic customers, direct seed) =="

@@ -165,12 +165,12 @@ with sync_playwright() as p:
     step("cs1_row_rendered", lambda: True)
 
     # CS2: type a single-match query → ONE debounced request + render
-    page.fill('input[placeholder^="جستجو در همهٔ فیلدها"]', "رستگ")
+    page.fill('input[placeholder^="جستجو در نام و نام خانوادگی"]', "رستگ")
     step("cs2_search_count", lambda: settle(2))
     step("cs2_row_rendered", lambda: page.wait_for_function("() => document.body.innerText.includes('رضا رستگار')", timeout=15000) is not None)
 
     # CS3: a multi-page query → page 1; next-page → ONE instant request
-    page.fill('input[placeholder^="جستجو در همهٔ فیلدها"]', "مصنوعی")
+    page.fill('input[placeholder^="جستجو در نام و نام خانوادگی"]', "مصنوعی")
     step("cs3_p1_count", lambda: settle(3))
     page.locator('button:has-text("صفحهٔ بعدی")').click()
     step("cs3_p2_count", lambda: settle(4))

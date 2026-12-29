@@ -162,7 +162,7 @@ with sync_playwright() as p:
     def type_to_request():
         before = len(search_requests)
         ts0 = time.time()
-        page.fill('input[placeholder^="جستجو در همهٔ فیلدها"]', "رستگ")
+        page.fill('input[placeholder^="جستجو در نام و نام خانوادگی"]', "رستگ")
         deadline = time.time() + 3.0
         while time.time() < deadline and len(search_requests) <= before:
             page.wait_for_timeout(10)
@@ -175,7 +175,7 @@ with sync_playwright() as p:
     def keep_old_results():
         # the CURRENT results (رستگ) are rendered; a slow new query is on
         # its way — the old row must STILL be in the DOM right now
-        page.fill('input[placeholder^="جستجو در همهٔ فیلدها"]', "مصنوعی")
+        page.fill('input[placeholder^="جستجو در نام و نام خانوادگی"]', "مصنوعی")
         page.wait_for_timeout(30)   # mid-flight (before the new response)
         return page.locator('div[data-testid="cust-row"]').count() > 0
     step("ux2_old_results_kept", keep_old_results)
@@ -188,10 +188,10 @@ with sync_playwright() as p:
     def overwrite_protection():
         before = len(search_requests)
         # type then QUICKLY extend the same word (within the 150ms window)
-        page.fill('input[placeholder^="جستجو در همهٔ فیلدها"]', "")
-        page.type('input[placeholder^="جستجو در همهٔ فیلدها"]', "مرک", delay=20)
+        page.fill('input[placeholder^="جستجو در نام و نام خانوادگی"]', "")
+        page.type('input[placeholder^="جستجو در نام و نام خانوادگی"]', "مرک", delay=20)
         page.wait_for_timeout(60)
-        page.type('input[placeholder^="جستجو در همهٔ فیلدها"]', "ز بهداشت", delay=20)
+        page.type('input[placeholder^="جستجو در نام و نام خانوادگی"]', "ز بهداشت", delay=20)
         page.wait_for_timeout(900)   # past the debounce + response
         return len(search_requests) - before
     step("ux3_requests_for_coalesced_typing", overwrite_protection)
@@ -199,9 +199,9 @@ with sync_playwright() as p:
 
     # ── UX4: Enter opens the standalone results page ──
     def enter_opens_search():
-        page.fill('input[placeholder^="جستجو در همهٔ فیلدها"]', "مصنوعی")
+        page.fill('input[placeholder^="جستجو در نام و نام خانوادگی"]', "مصنوعی")
         page.wait_for_timeout(900)  # let the tab's own search settle
-        page.press('input[placeholder^="جستجو در همهٔ فیلدها"]', "Enter")
+        page.press('input[placeholder^="جستجو در نام و نام خانوادگی"]', "Enter")
         page.wait_for_url("**/search", timeout=8000)
         return page.url
     step("ux4_url", enter_opens_search)

@@ -237,7 +237,7 @@ BASE_REF="bd9c80b:medpad-full-1.9/inst-stage/panel-src"
 # single-scan window COUNT pagination (clamp contract preserved), the 150ms
 # debounce + duplicate-request guard + Enter→/search standalone results
 # page (server-side pagination, state carried through sessionStorage).
-CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity phase15-4-holoo-zero-sync phase15-5-holoo-invoice-payment phase15-6-incremental-sync phase15-7-reliability-customer-search phase16-backup-customer-activity phase17-getcustpay-rootcause phase18-customer-search-fast"
+CHAIN="phase1-task1 phase2-remediation phase2-task1 phase2-task2 phase2-dev2-fixes phase2-package4 phase2-madrep phase2-package6 phase2-package7 phase2-package9 phase2-package5 phase2-package13 phase3-package14 phase4-package15 phase5-package16 phase6-customer360 phase7-central-settings phase8-owner-fixes phase9-holoo phase10-holoo-hardening phase11-holoo-secret-encryption phase12-holoo-extraction phase13-geo-mashhad phase14-strict-types phase15-holoo-reliability phase15-2-holoo-kardex phase15-3-holoo-powershell-parity phase15-4-holoo-zero-sync phase15-5-holoo-invoice-payment phase15-6-incremental-sync phase15-7-reliability-customer-search phase16-backup-customer-activity phase17-getcustpay-rootcause phase18-customer-search-fast phase19-six-mission"
 
 # RESUME mode (sandbox convenience): with MEDPAD_BUILD_RESUME=1 an existing
 # $WORK/src with node_modules (from an interrupted run — e.g. a sandbox that
@@ -268,7 +268,7 @@ fi
 if [ "$RESUME" = "1" ]; then
   say "2/9 RESUME — patch chain already applied (verified by the marker below)"
 else
-  say "2/9 applying 34-patch chain"
+  say "2/9 applying 35-patch chain"
   cd "$WORK/src"
   for p in $CHAIN; do
     patchfile="$REPO_ROOT/patches/panel-src-$p.patch"
@@ -597,6 +597,12 @@ grep -q "DIGITS_RELEVANT_FOLD" "$WORK/src/src/lib/customer-search-fold.ts" \
   || die "phase18 missing: the shared client search-state module"
 [ -f "$WORK/src/src/app/search/page.tsx" ] \
   || die "phase18 missing: the /search results route"
+
+# phase 19 markers (dev.14 six-mission: group planning + photos + plans search)
+[ -f "$WORK/src/src/lib/planned-visit-group.ts" ] || die "patch chain did not produce planned-visit-group.ts"
+[ -f "$WORK/src/src/lib/checkin-photo.ts" ] || die "patch chain did not produce checkin-photo.ts"
+[ -d "$WORK/src/src/app/api/planned-visits/groups" ] || die "patch chain did not produce the groups API"
+[ -f "$WORK/src/src/app/api/app/plans/search/route.ts" ] || die "patch chain did not produce the app plans search"
 [ -f "$WORK/src/src/components/panel/CustomerSearchResultsPage.tsx" ] \
   || die "phase18 missing: the standalone results page component"
 grep -q "CUSTOMER_SEARCH_FAST_DDL" "$WORK/src/src/instrumentation.ts" \
@@ -848,6 +854,18 @@ LAST_HARDENING="$P/$F PASS"
 # comparison extracts each side's build dir from its own metadata
 # (outputFileTracingRoot) and replaces it with a placeholder before judging
 # equivalence; BUILD_ID differences in file NAMES are normalized as well.
+# phase 19 (dev.14 — six-mission): the new API surfaces + layers must ship
+chk "api: planned-visits bulk"      "[ -f .next/server/app/api/planned-visits/bulk/route.js ]"
+chk "api: planned-visits groups"    "[ -f .next/server/app/api/planned-visits/groups/route.js ]"
+chk "api: app plans search"          "[ -f .next/server/app/api/app/plans/search/route.js ]"
+chk "photo store module in server"   "grep -rq 'CHECKIN_PHOTO' .next/server --include='*.js'"
+chk "photo table DDL in server"      "grep -rq 'CheckinPhoto' .next/server --include='*.js'"
+chk "group table DDL in server"       "grep -rq 'PlannedVisitGroup' .next/server --include='*.js'"
+chk "media photo branch shipped"     "grep -rq 'checkinPhoto' .next/server --include='*.js'"
+chk "plans tab group UI chunks"      "grep -rq 'برنامه‌ریزی گروهی' --include='*.js' ."
+chk "photos in backup catalog"      "grep -rq 'files/photo/' .next/server --include='*.js' || grep -rq 'CheckinPhoto' .next/server --include='*.js'"
+chk "mirror search fields shipped"   "grep -rq 'normTel' .next/server --include='*.js'"
+
 say "8/9 comparison with committed bundle (app/panel/.next)"
 cmp_rc=0
 python3 - "$WORK" "$REPO_ROOT" << 'PYEOF' || cmp_rc=$?
