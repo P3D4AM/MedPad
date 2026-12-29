@@ -11,6 +11,7 @@
  *   data/<dataset>/<Model>.jsonl   one JSON row per line (ids preserved)
  *   files/voice/<name>             the referenced voice files
  *   files/images/<name>            the referenced gallery images
+ *   files/photo/<name>             the check-in/out photos (Phase 19)
  *   meta/holoo.key                (settings dataset) the AES master key
  *                                  the encrypted Holoo credentials need
  */
@@ -26,6 +27,7 @@ export const BACKUP_FORMAT_VERSION = 1
 
 const VOICE_DIR = path.join(process.cwd(), 'uploads', 'voice')
 const IMG_DIR = path.join(process.cwd(), 'uploads', 'images')
+const PHOTO_DIR = path.join(process.cwd(), 'uploads', 'photo')
 
 type Tx = Record<string, { findMany: () => Promise<Record<string, unknown>[]> }>
 
@@ -92,7 +94,7 @@ export async function createBackup(input: CreateBackupInput): Promise<CreateBack
           for (const r of rows) {
             const fname = String(r.filename ?? r.path ?? '').split('/').pop() || ''
             if (!/^[a-zA-Z0-9._-]+$/.test(fname) || fname.includes('..')) continue
-            const dir = f.dir === 'voice' ? VOICE_DIR : IMG_DIR
+            const dir = f.dir === 'voice' ? VOICE_DIR : f.dir === 'photo' ? PHOTO_DIR : IMG_DIR
             let bytes: Buffer
             try {
               bytes = await readFile(path.join(dir, fname))

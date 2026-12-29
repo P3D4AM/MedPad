@@ -31,6 +31,7 @@ import { BACKUP_FORMAT_VERSION } from './create'
 
 const VOICE_DIR = path.join(process.cwd(), 'uploads', 'voice')
 const IMG_DIR = path.join(process.cwd(), 'uploads', 'images')
+const PHOTO_DIR = path.join(process.cwd(), 'uploads', 'photo')
 
 export interface BackupManifest {
   formatVersion: number
@@ -248,7 +249,7 @@ export async function restoreBackup(input: RestoreInput): Promise<RestoreResult>
   const chosenFileDirs = new Set<string>()
   for (const key of selected) {
     for (const f of findDataset(key)?.files ?? []) chosenFileDirs.add(f.dir)
-    if (key === 'media') { chosenFileDirs.add('voice'); chosenFileDirs.add('images') }
+    if (key === 'media') { chosenFileDirs.add('voice'); chosenFileDirs.add('images'); chosenFileDirs.add('photo') }
   }
 
   for (const key of ordered) {
@@ -287,11 +288,11 @@ export async function restoreBackup(input: RestoreInput): Promise<RestoreResult>
   let skipped = 0
   for (const [name, e] of byName) {
     if (!name.startsWith('files/')) continue
-    const dir = name.startsWith('files/voice/') ? 'voice' : 'images'
+    const dir = name.startsWith('files/voice/') ? 'voice' : name.startsWith('files/photo/') ? 'photo' : 'images'
     if (!chosenFileDirs.has(dir)) { skipped++; continue }
     const fname = name.split('/').pop() || ''
     if (!/^[a-zA-Z0-9._-]+$/.test(fname) || fname.includes('..')) { skipped++; continue }
-    const dest = path.join(dir === 'voice' ? VOICE_DIR : IMG_DIR, fname)
+    const dest = path.join(dir === 'voice' ? VOICE_DIR : dir === 'photo' ? PHOTO_DIR : IMG_DIR, fname)
     try {
       await mkdir(path.dirname(dest), { recursive: true })
       await writeFile(dest, e.data)

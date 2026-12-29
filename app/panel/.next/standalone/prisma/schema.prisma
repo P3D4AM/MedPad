@@ -40,6 +40,7 @@ model Employee {
   assignments  Assignment[]
   notifications AppNotification[]
   plannedVisits PlannedVisit[]
+  planGroups  PlannedVisitGroup[]
   noteEdits    CheckinNoteVersion[] @relation("NoteEdits")
   locationPings LocationPing[]
   trackStatus  TrackStatus?
@@ -141,6 +142,7 @@ model Customer {
   visits      Visit[]
   assignments Assignment[]
   plannedVisits PlannedVisit[]
+  planGroupItems PlannedVisitGroupItem[]
   // Customer 360 — physician↔clinic links (typed many-to-many; see
   // CustomerLink) and purchase history (see Purchase)
   clinicLinks     CustomerLink[]     @relation("LinkClinic")
@@ -323,6 +325,10 @@ model Checkin {
   // keeps working) and new multi-file uploads also create VoiceFile rows.
   voiceFiles VoiceFile[]
 
+  // Phase 19 (v1.9.16-dev.14) — check-in / check-out PHOTOS (mission item
+  // 3): zero or more images per event, one row per file (see CheckinPhoto).
+  photos CheckinPhoto[]
+
   // phase 2 / §2 — append-only edit history of the report text
   noteVersions CheckinNoteVersion[]
 }
@@ -339,6 +345,25 @@ model VoiceFile {
   path      String   @unique
   seq       Int      @default(0) // order within the event (0 = first/legacy)
   createdAt DateTime @default(now())
+}
+
+/// Phase 19 (v1.9.16-dev.14, mission item 3) — check-in / check-out PHOTOS.
+/// One row per uploaded image, same standing pattern as VoiceFile: the
+/// row owns the file's identity (path under uploads/photo/, order seq,
+/// mime, size); the media route authorizes every download against THIS
+/// row (never against the bare URL). Additive & reversible — the documented
+/// DOWN path (CHECKIN_PHOTO_DOWN_DDL) drops the table alone.
+model CheckinPhoto {
+  id        String   @id @default(cuid())
+  checkinId String
+  checkin   Checkin  @relation(fields: [checkinId], references: [id], onDelete: Cascade)
+  path      String   @unique
+  seq       Int      @default(0) // order within the event
+  mime      String
+  sizeBytes Int
+  createdAt DateTime @default(now())
+
+  @@index([checkinId])
 }
 
 // phase 2 / §2 (daily app capabilities): report text version history.
@@ -414,6 +439,46 @@ model Visit {
 //  * Employee/Customer FKs are RESTRICT (default for required): history and
 //    plans are never silently destroyed — the delete endpoints guard with a
 //    409 instead (see employees/customers routes).
+// ── Phase 19 (v1.9.16-dev.14) — GROUP planning: the admin plans the SAME
+// visit for MANY customers in one operation. Additive & REVERSIBLE:
+// dropping the two tables (and the group's still-open plans) restores the
+// exact pre-19 state — the documented DOWN path lives in
+// src/lib/planned-visit-group.ts (PLAN_GROUP_DOWN_DDL).
+model PlannedVisitGroup {
+  id          String   @id @default(cuid())
+  title       String
+  employeeId  String
+  employee    Employee @relation(fields: [employeeId], references: [id])
+  scheduledAt DateTime
+  durationMin Int      @default(30)
+  priority    String   @default("normal") // low | normal | high
+  note        String?
+  createdById String?
+  createdAt   DateTime @default(now())
+  items       PlannedVisitGroupItem[]
+
+  @@index([employeeId])
+}
+
+/// The group↔customer RELATION TABLE: one row per (group, customer) — the
+/// item remembers WHICH plan the group materialized for that customer (and
+/// why, when it could not). Deleting the group cascades the items only;
+/// the materialized plans keep living as ordinary single plans.
+model PlannedVisitGroupItem {
+  id             String   @id @default(cuid())
+  groupId        String
+  group          PlannedVisitGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  customerId     String
+  customer       Customer @relation(fields: [customerId], references: [id])
+  plannedVisitId String?  @unique
+  status         String   @default("created") // created | skipped_duplicate
+  errorReason    String?
+  createdAt      DateTime @default(now())
+
+  @@index([groupId])
+  @@index([customerId])
+}
+
 model PlannedVisit {
   id          String   @id @default(cuid())
   employeeId  String

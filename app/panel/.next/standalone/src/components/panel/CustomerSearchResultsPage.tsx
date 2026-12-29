@@ -27,7 +27,7 @@ import CustomerProfile from './CustomerProfile'
 import type { Customer, Employee } from '@/lib/types'
 import { faDate } from '@/lib/realtime'
 import { IRAN_CITIES } from '@/lib/iran-cities'
-import { CUSTOMER_SEARCH_FIELDS, CUSTOMER_SEARCH_FIELD_KEYS, CUSTOMER_SEARCH_PAGE_SIZES } from '@/lib/customer-search-fields'
+import { CUSTOMER_SEARCH_FIELDS, CUSTOMER_SEARCH_FIELD_KEYS, CUSTOMER_SEARCH_PAGE_SIZES, DEFAULT_SEARCH_FIELDS } from '@/lib/customer-search-fields'
 import { loadSearchState, saveSearchState } from '@/lib/search-state'
 
 /** Customer row as served by GET /api/customers/search (same shape as the
@@ -270,9 +270,20 @@ export default function CustomerSearchResultsPage() {
                 <div className="absolute right-0 z-30 mt-1 max-h-72 w-64 overflow-auto rounded-lg border bg-popover p-2 shadow-lg">
                   <div className="flex items-center justify-between border-b pb-1.5">
                     <span className="text-xs font-medium">جستجو در کدام فیلدها؟</span>
-                    <button className="text-[10px] text-muted-foreground underline" onClick={() => setSearchFields([...CUSTOMER_SEARCH_FIELD_KEYS])}>
-                      همهٔ فیلدها
-                    </button>
+                    <span className="flex items-center gap-2">
+                      <button
+                        className="text-[10px] text-muted-foreground underline"
+                        onClick={() => setSearchFields([...DEFAULT_SEARCH_FIELDS])}
+                      >
+                        پیش‌فرض
+                      </button>
+                      <button
+                        className="text-[10px] text-muted-foreground underline"
+                        onClick={() => setSearchFields([...CUSTOMER_SEARCH_FIELD_KEYS])}
+                      >
+                        همهٔ فیلدها
+                      </button>
+                    </span>
                   </div>
                   {CUSTOMER_SEARCH_FIELDS.map((f) => (
                     <label key={f.key} className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 hover:bg-muted/50" data-testid={`search-results-field-${f.key}`}>
@@ -286,7 +297,7 @@ export default function CustomerSearchResultsPage() {
                     </label>
                   ))}
                   <p className="mt-1 border-t pt-1.5 text-[10px] leading-4 text-muted-foreground">
-                    حالت پیش‌فرض: همهٔ فیلدها. انتخاب فیلدها روی همین صفحه و بعد از بازگشت به تب مشتریان هم حفظ می‌شود.
+                    پیش‌فرض: نام + نام خانوادگی (قابل تغییر). انتخاب فیلدها روی همین صفحه و بعد از بازگشت به تب مشتریان هم حفظ می‌شود. اطلاعات تماسی که فقط از سمت هلو آمده هم جستجو می‌شود.
                   </p>
                 </div>
               )}

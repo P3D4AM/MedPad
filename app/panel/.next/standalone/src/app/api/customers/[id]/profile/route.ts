@@ -70,6 +70,8 @@ export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> 
             lat: true, lng: true, distanceM: true, outOfRadius: true, locationMissing: true,
             _count: { select: { noteVersions: true } },
             voiceFiles: { select: { id: true, path: true }, orderBy: { seq: 'asc' } },
+            // Phase 19 (mission item 3) — the check-in's photos
+            photos: { select: { id: true, path: true, mime: true }, orderBy: { seq: 'asc' } },
           },
         },
         checkout: {
@@ -77,6 +79,8 @@ export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> 
             id: true, note: true, createdAt: true,
             _count: { select: { noteVersions: true } },
             voiceFiles: { select: { id: true, path: true }, orderBy: { seq: 'asc' } },
+            // Phase 19 (mission item 3) — the check-out's photos
+            photos: { select: { id: true, path: true, mime: true }, orderBy: { seq: 'asc' } },
           },
         },
         plannedVisit: { select: { id: true, scheduledAt: true, priority: true, status: true } },

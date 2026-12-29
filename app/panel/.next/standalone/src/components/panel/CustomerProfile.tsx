@@ -54,11 +54,13 @@ interface VisitRow {
     id: string; note?: string | null; createdAt: string
     _count?: { noteVersions: number }
     voiceFiles?: { id: string; path: string }[]
+    photos?: { id: string; path: string; mime: string }[]
   } | null
   checkout?: {
     id: string; note?: string | null; createdAt: string
     _count?: { noteVersions: number }
     voiceFiles?: { id: string; path: string }[]
+    photos?: { id: string; path: string; mime: string }[]
   } | null
   plannedVisit?: { id: string; scheduledAt: string; priority: string; status: string } | null
 }
@@ -560,6 +562,10 @@ export default function CustomerProfile({
                       ...(v.checkin?.voiceFiles ?? []).map((f) => ({ f, when: v.checkin!.createdAt })),
                       ...(v.checkout?.voiceFiles ?? []).map((f) => ({ f, when: v.checkout!.createdAt })),
                     ]
+                    const photos = [
+                      ...(v.checkin?.photos ?? []).map((f) => ({ f, when: v.checkin!.createdAt })),
+                      ...(v.checkout?.photos ?? []).map((f) => ({ f, when: v.checkout!.createdAt })),
+                    ]
                     const edited = (v.checkin?._count?.noteVersions ?? 0) + (v.checkout?._count?.noteVersions ?? 0) > 0
                     return (
                       <div key={v.id} className="p-4">
@@ -596,6 +602,27 @@ export default function CustomerProfile({
                           <div className="mt-2 space-y-1.5">
                             {voices.map(({ f }) => (
                               <AudioPlayer key={f.id} src={`/api/media/${f.path}`} tid={`cp-${f.id}`} />
+                            ))}
+                          </div>
+                        )}
+                        {photos.length > 0 && (
+                          <div className="mt-2 flex flex-wrap gap-1.5">
+                            {photos.map(({ f }) => (
+                              <a
+                                key={f.id}
+                                href={`/api/media/${f.path}`}
+                                target="_blank"
+                                rel="noreferrer"
+                                title="تصویر چک‌این/چک‌اوت — کلیک برای اندازهٔ کامل"
+                              >
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
+                                <img
+                                  src={`/api/media/${f.path}`}
+                                  alt="تصویر رویداد"
+                                  className="h-20 w-20 rounded-lg border object-cover"
+                                  data-testid={`visit-photo-${f.id}`}
+                                />
+                              </a>
                             ))}
                           </div>
                         )}

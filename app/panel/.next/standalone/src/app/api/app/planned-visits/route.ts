@@ -93,7 +93,7 @@ export async function GET(req: Request) {
       status: true,
       note: true,
       visitId: true,
-      customer: { select: { id: true, name: true, type: true, address: true, phone: true } },
+      customer: { select: { id: true, name: true, lastName: true, type: true, address: true, phone: true } },
       visit: { select: { id: true, startAt: true, open: true } },
     },
     orderBy: [{ scheduledAt: 'asc' }, { createdAt: 'asc' }],
@@ -135,6 +135,9 @@ export async function GET(req: Request) {
         ? {
             id: r.customer.id,
             name: r.customer.name,
+            // Phase 19 (mission item 5): the app renders the FULL name —
+            // lastName travels alongside name (masked rows stay null).
+            lastName: r.customer.lastName,
             type: r.customer.type,
             address: r.customer.address,
             phone: r.customer.phone,
@@ -143,6 +146,7 @@ export async function GET(req: Request) {
         : {
             id: r.customer.id,
             name: null,
+            lastName: null,
             type: null,
             address: null,
             phone: null,

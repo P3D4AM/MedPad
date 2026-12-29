@@ -1,0 +1,10 @@
+var R=require("../../../../chunks/[turbopack]_runtime.js")("server/app/api/planned-visits/groups/route.js")
+R.c("server/chunks/[externals]__1g9wzw46vksfj._.js")
+R.c("server/chunks/_0mzj---_p0ejm._.js")
+R.c("server/chunks/src_lib_planned-visit_ts_0l1sm3unsm4er._.js")
+R.c("server/chunks/_15zl4m481oxj8._.js")
+R.c("server/chunks/[root-of-the-server]__1v1-l-83czzsr._.js")
+R.c("server/chunks/src_lib_planned-visit-group_ts_1o0ppiejoji2l._.js")
+R.c("server/chunks/_next-internal_server_app_api_planned-visits_groups_route_actions_18qpb9s6m1bwz.js")
+R.m(40958)
+module.exports=R.m(40958).exports

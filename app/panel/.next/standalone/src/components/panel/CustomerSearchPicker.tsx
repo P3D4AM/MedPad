@@ -24,7 +24,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Search, X } from 'lucide-react'
-import { CUSTOMER_SEARCH_FIELDS, CUSTOMER_SEARCH_FIELD_KEYS } from '@/lib/customer-search-fields'
+import { CUSTOMER_SEARCH_FIELDS, CUSTOMER_SEARCH_FIELD_KEYS, DEFAULT_SEARCH_FIELDS } from '@/lib/customer-search-fields'
 
 export interface PickedCustomer {
   id: string
@@ -68,7 +68,7 @@ export default function CustomerSearchPicker({
 }) {
   const [open, setOpen] = useState(false)
   const [q, setQ] = useState('')
-  const [fields, setFields] = useState<string[]>([...CUSTOMER_SEARCH_FIELD_KEYS])
+  const [fields, setFields] = useState<string[]>([...DEFAULT_SEARCH_FIELDS])
   const [fieldsOpen, setFieldsOpen] = useState(false)
   const [rows, setRows] = useState<PickerResult[]>([])
   const [total, setTotal] = useState(0)

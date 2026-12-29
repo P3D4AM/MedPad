@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { appEmployee, isAdmin } from '@/lib/auth'
 import { VOICE_DIR, contentTypeFor, safeName } from '@/lib/media'
+import { PHOTO_DIR } from '@/lib/checkin-photo'
 import { readFile, stat } from 'fs/promises'
 import path from 'path'
 
@@ -37,7 +38,7 @@ const IMAGE_DIR = path.join(process.cwd(), 'uploads', 'images')
 export async function GET(req: Request, ctx: { params: Promise<{ path: string[] }> }) {
   const { path: parts } = await ctx.params
   const [dir, name] = parts
-  if (!name || (dir !== 'voice' && dir !== 'images')) {
+  if (!name || (dir !== 'voice' && dir !== 'images' && dir !== 'photo')) {
     return NextResponse.json({ ok: false, error: 'not found' }, { status: 404 })
   }
   const safe = safeName(name)
@@ -89,6 +90,56 @@ export async function GET(req: Request, ctx: { params: Promise<{ path: string[] 
       : ext === 'webp' ? 'image/webp'
       : ext === 'heic' || ext === 'heif' ? 'image/heic'
       : 'image/jpeg'
+    return new NextResponse(new Uint8Array(bytes), {
+      status: 200,
+      headers: {
+        'content-type': ct,
+        'content-length': String(bytes.length),
+        'cache-control': 'private, max-age=3600',
+      },
+    })
+  }
+
+  // ── Phase 19 (mission item 3): the CHECK-IN/CHECK-OUT PHOTO branch ──
+  // Same standing authorization matrix as voice: admin = every file; an
+  // app employee = only photos of a Checkin row that (a) belongs to them
+  // AND (b) is tied to a customer currently assigned to them (G-4 applied
+  // to images); a file with no CheckinPhoto row is employee-404 (no
+  // existence leak) and admin-404.
+  if (dir === 'photo') {
+    if (!admin) {
+      const emp = await appEmployee(req)
+      if (!emp) return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
+      const ph = await db.checkinPhoto.findFirst({
+        where: { path: `photo/${safe}` },
+        select: { checkin: { select: { employeeId: true, customerId: true } } },
+      })
+      if (!ph) return NextResponse.json({ ok: false, error: 'not found' }, { status: 404 })
+      if (ph.checkin.employeeId !== emp.id) {
+        return NextResponse.json({ ok: false, error: 'forbidden' }, { status: 403 })
+      }
+      if (ph.checkin.customerId) {
+        const assigned = await db.assignment.findFirst({
+          where: { employeeId: emp.id, customerId: ph.checkin.customerId },
+          select: { id: true },
+        })
+        if (!assigned) {
+          return NextResponse.json({ ok: false, error: 'forbidden' }, { status: 403 })
+        }
+      }
+    } else {
+      const exists = await db.checkinPhoto.findFirst({ where: { path: `photo/${safe}` }, select: { id: true } })
+      if (!exists) return NextResponse.json({ ok: false, error: 'not found' }, { status: 404 })
+    }
+    const phFile = path.join(PHOTO_DIR, safe)
+    let bytes: Buffer
+    try {
+      bytes = await readFile(phFile)
+    } catch {
+      return NextResponse.json({ ok: false, error: 'not found' }, { status: 404 })
+    }
+    const ext = safe.split('.').pop()?.toLowerCase() || ''
+    const ct = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg'
     return new NextResponse(new Uint8Array(bytes), {
       status: 200,
       headers: {

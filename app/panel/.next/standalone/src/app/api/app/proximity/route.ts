@@ -44,11 +44,14 @@ export async function POST(req: Request) {
       ? Math.round(distanceMeters(lat, lng, cus.lat, cus.lng))
       : null
 
+  // Phase 19 (mission item 5) — the FULL customer name (name + lastName)
+  const cusFullName = [cus.name, cus.lastName].filter(Boolean).join(' ').trim()
+
   const notif = await db.appNotification.create({
     data: {
       employeeId: emp.id,
       title: 'حضور در محدوده مشتری',
-      body: `${emp.name} در شعاع ${cus.radius} متری «${cus.name}» است${dist !== null ? ` (فاصله ${dist} متر)` : ''}.`,
+      body: `${emp.name} در شعاع ${cus.radius} متری «${cusFullName}» است${dist !== null ? ` (فاصله ${dist} متر)` : ''}.`,
       kind: 'proximity',
       customerId,
       entityType: 'customer',
@@ -58,7 +61,7 @@ export async function POST(req: Request) {
   await emitEvent('proximity', {
     id: notif.id,
     employeeName: emp.name,
-    customerName: cus.name,
+    customerName: cusFullName,
     distance: dist,
     at: notif.createdAt,
   })

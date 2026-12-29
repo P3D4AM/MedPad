@@ -1,0 +1,2242 @@
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -40,6 +40,7 @@
+   assignments  Assignment[]
+   notifications AppNotification[]
+   plannedVisits PlannedVisit[]
++  planGroups  PlannedVisitGroup[]
+   noteEdits    CheckinNoteVersion[] @relation("NoteEdits")
+   locationPings LocationPing[]
+   trackStatus  TrackStatus?
+@@ -141,6 +142,7 @@
+   visits      Visit[]
+   assignments Assignment[]
+   plannedVisits PlannedVisit[]
++  planGroupItems PlannedVisitGroupItem[]
+   // Customer 360 — physician↔clinic links (typed many-to-many; see
+   // CustomerLink) and purchase history (see Purchase)
+   clinicLinks     CustomerLink[]     @relation("LinkClinic")
+@@ -323,6 +325,10 @@
+   // keeps working) and new multi-file uploads also create VoiceFile rows.
+   voiceFiles VoiceFile[]
+ 
++  // Phase 19 (v1.9.16-dev.14) — check-in / check-out PHOTOS (mission item
++  // 3): zero or more images per event, one row per file (see CheckinPhoto).
++  photos CheckinPhoto[]
++
+   // phase 2 / §2 — append-only edit history of the report text
+   noteVersions CheckinNoteVersion[]
+ }
+@@ -341,6 +347,25 @@
+   createdAt DateTime @default(now())
+ }
+ 
++/// Phase 19 (v1.9.16-dev.14, mission item 3) — check-in / check-out PHOTOS.
++/// One row per uploaded image, same standing pattern as VoiceFile: the
++/// row owns the file's identity (path under uploads/photo/, order seq,
++/// mime, size); the media route authorizes every download against THIS
++/// row (never against the bare URL). Additive & reversible — the documented
++/// DOWN path (CHECKIN_PHOTO_DOWN_DDL) drops the table alone.
++model CheckinPhoto {
++  id        String   @id @default(cuid())
++  checkinId String
++  checkin   Checkin  @relation(fields: [checkinId], references: [id], onDelete: Cascade)
++  path      String   @unique
++  seq       Int      @default(0) // order within the event
++  mime      String
++  sizeBytes Int
++  createdAt DateTime @default(now())
++
++  @@index([checkinId])
++}
++
+ // phase 2 / §2 (daily app capabilities): report text version history.
+ // Every real edit of a report's note creates ONE new row with the previous
+ // text (oldNote), the new text (newNote), the acting employee (editorId)
+@@ -414,6 +439,46 @@
+ //  * Employee/Customer FKs are RESTRICT (default for required): history and
+ //    plans are never silently destroyed — the delete endpoints guard with a
+ //    409 instead (see employees/customers routes).
++// ── Phase 19 (v1.9.16-dev.14) — GROUP planning: the admin plans the SAME
++// visit for MANY customers in one operation. Additive & REVERSIBLE:
++// dropping the two tables (and the group's still-open plans) restores the
++// exact pre-19 state — the documented DOWN path lives in
++// src/lib/planned-visit-group.ts (PLAN_GROUP_DOWN_DDL).
++model PlannedVisitGroup {
++  id          String   @id @default(cuid())
++  title       String
++  employeeId  String
++  employee    Employee @relation(fields: [employeeId], references: [id])
++  scheduledAt DateTime
++  durationMin Int      @default(30)
++  priority    String   @default("normal") // low | normal | high
++  note        String?
++  createdById String?
++  createdAt   DateTime @default(now())
++  items       PlannedVisitGroupItem[]
++
++  @@index([employeeId])
++}
++
++/// The group↔customer RELATION TABLE: one row per (group, customer) — the
++/// item remembers WHICH plan the group materialized for that customer (and
++/// why, when it could not). Deleting the group cascades the items only;
++/// the materialized plans keep living as ordinary single plans.
++model PlannedVisitGroupItem {
++  id             String   @id @default(cuid())
++  groupId        String
++  group          PlannedVisitGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
++  customerId     String
++  customer       Customer @relation(fields: [customerId], references: [id])
++  plannedVisitId String?  @unique
++  status         String   @default("created") // created | skipped_duplicate
++  errorReason    String?
++  createdAt      DateTime @default(now())
++
++  @@index([groupId])
++  @@index([customerId])
++}
++
+ model PlannedVisit {
+   id          String   @id @default(cuid())
+   employeeId  String
+--- a/src/app/api/app/checkin/route.ts
++++ b/src/app/api/app/checkin/route.ts
+@@ -11,6 +11,7 @@
+ import { notifyAdmin } from '@/lib/notify'
+ import { resolveEventTime } from '@/lib/client-time'
+ import { writeOpEvent } from '@/lib/op-event'
++import { saveCheckinPhotos, unlinkPhotos } from '@/lib/checkin-photo'
+ import { localDayRange } from '@/lib/planned-visit'
+ 
+ const DEDUP_WINDOW_MS = 90_000 // same employee+customer within 90s = duplicate
+@@ -18,6 +19,7 @@
+ /**
+  * App check-in (multipart/form-data):
+  *   token, customerId, note, lat, lng, localId, voice? (audio file),
++ *   photo? (image files, 0..6 — Phase 19 mission item 3),
+  *   accuracy? (GPS accuracy in meters),
+  *   clientAt? (ISO 8601 event time from the app's offline queue — see
+  *   lib/client-time.ts; absent on old app versions → server clock)
+@@ -119,6 +121,22 @@
+   }
+   const voicePath = voicePaths[0] ?? null
+ 
++  // ── Phase 19 (mission item 3) — PHOTOS (0..6, validated) ─────────
++  // Runs after both idempotency layers for the same reason as voices: a
++  // replayed event never writes files twice. A validation failure rejects
++  // the WHOLE request (415) — the app shows the Persian reason.
++  const photoRes = await saveCheckinPhotos(form, emp.id)
++  if (photoRes.error) {
++    await unlinkPhotos(photoRes.photos)
++    await writeOpEvent({
++      employeeId: emp.id, type: 'checkin.rejected', status: 'failed',
++      errorCode: 'photo-invalid', relatedType: 'customer', relatedId: customerId,
++      message: photoRes.error,
++    })
++    return NextResponse.json({ ok: false, error: photoRes.error }, { status: 415 })
++  }
++  const photos = photoRes.photos
++
+   // ── G-6 + mission item 6: resolve the device location + the INDEPENDENT
+   // check-in geofence policy. The radius is the admin's check-in override
+   // (checkinGeoRadiusM) when set, else the customer's own radius. Required
+@@ -161,7 +179,7 @@
+   const existingOpen = await db.visit.findFirst({
+     where: { employeeId: emp.id, open: true },
+     orderBy: { startAt: 'desc' },
+-    include: { customer: { select: { name: true } } },
++    include: { customer: { select: { name: true, lastName: true } } },
+   })
+   if (existingOpen) {
+     await writeOpEvent({
+@@ -176,7 +194,7 @@
+         openVisit: {
+           id: existingOpen.id,
+           customerId: existingOpen.customerId,
+-          customerName: existingOpen.customer?.name ?? null,
++          customerName: existingOpen.customer ? [existingOpen.customer.name, existingOpen.customer.lastName].filter(Boolean).join(' ').trim() || null : null,
+           startAt: existingOpen.startAt,
+         },
+       },
+@@ -210,6 +228,10 @@
+           voicePath,
+           // mission 12 / item 9 — one row per uploaded file, in order
+           voiceFiles: { create: voicePaths.map((p, i) => ({ path: p, seq: i })) },
++          // Phase 19 (mission item 3) — one row per photo, same pattern
++          photos: {
++            create: photos.map((p) => ({ path: p.path, seq: p.seq, mime: p.mime, sizeBytes: p.sizeBytes })),
++          },
+           lat: loc.lat,
+           lng: loc.lng,
+           accuracy: loc.accuracy,
+@@ -245,13 +267,14 @@
+       for (const p of voicePaths) {
+         try { await unlink(path.join(VOICE_DIR, path.basename(p))) } catch { /* best effort */ }
+       }
++      await unlinkPhotos(photos)
+       // either the transaction's own re-check caught the race, or the
+       // partial unique index did — both are the same business answer, and
+       // the transaction rolled the orphan check-in row back with it
+       const v = await db.visit.findFirst({
+         where: { employeeId: emp.id, open: true },
+         orderBy: { startAt: 'desc' },
+-        include: { customer: { select: { name: true } } },
++        include: { customer: { select: { name: true, lastName: true } } },
+       })
+       await writeOpEvent({
+         employeeId: emp.id, type: 'checkin.rejected', status: 'failed',
+@@ -263,7 +286,7 @@
+           ok: false,
+           error: 'چک‌این بازی برای شما ثبت است؛ ابتدا آن را با چک‌اوت ببندید',
+           openVisit: v
+-            ? { id: v.id, customerId: v.customerId, customerName: v.customer?.name ?? null, startAt: v.startAt }
++            ? { id: v.id, customerId: v.customerId, customerName: v.customer ? [v.customer.name, v.customer.lastName].filter(Boolean).join(' ').trim() || null : null, startAt: v.startAt }
+             : null,
+         },
+         { status: 409 },
+@@ -352,6 +375,8 @@
+     notePreview: (note || '').slice(0, 120),
+     hasVoice: !!voicePath,
+     voiceUrl: voicePath ? `/api/media/${voicePath}` : null,
++    photoCount: photos.length,
++    photoUrls: photos.map((p) => `/api/media/${p.path}`),
+     at: ci.createdAt,
+     // G-6: explicit location status for the dashboard
+     locationMissing: ci.locationMissing,
+@@ -361,5 +386,5 @@
+     planLinked,
+   })
+ 
+-  return NextResponse.json({ ok: true, checkin: ci })
++  return NextResponse.json({ ok: true, checkin: ci, photoCount: photos.length })
+ }
+--- a/src/app/api/app/checkout/route.ts
++++ b/src/app/api/app/checkout/route.ts
+@@ -11,12 +11,14 @@
+ import { notifyAdmin } from '@/lib/notify'
+ import { resolveEventTime } from '@/lib/client-time'
+ import { writeOpEvent } from '@/lib/op-event'
++import { saveCheckinPhotos, unlinkPhotos } from '@/lib/checkin-photo'
+ 
+ const MIN_NOTE = 10 // chars — "متن چک‌اوت ستاره‌دار"
+ 
+ /**
+  * App check-out (multipart/form-data):
+  *   token, note (REQUIRED ≥10 chars), localId, voice (REQUIRED), lat?, lng?,
++ *   photo? (image files, 0..6 — Phase 19 mission item 3),
+  *   accuracy? (GPS accuracy in meters),
+  *   clientAt? (ISO 8601 event time from the app's offline queue)
+  * Closes ALL open visits of the employee (fixes duplicated-visit leak).
+@@ -85,6 +87,21 @@
+     )
+   }
+ 
++  // ── Phase 19 (mission item 3) — PHOTOS (0..6, validated). Same standing
++  // rules as the check-in path; a validation failure cleans any already
++  // written bytes and rejects the request with the Persian reason. ──
++  const photoRes = await saveCheckinPhotos(form, `${emp.id}_out`)
++  if (photoRes.error) {
++    await unlinkPhotos(photoRes.photos)
++    await writeOpEvent({
++      employeeId: emp.id, type: 'checkout.rejected', status: 'failed',
++      errorCode: 'photo-invalid',
++      message: photoRes.error,
++    })
++    return NextResponse.json({ ok: false, error: photoRes.error }, { status: 415 })
++  }
++  const photos = photoRes.photos
++
+   // ── G-6 + mission item 6: the INDEPENDENT check-out geofence policy ──
+   // Check-out previously had NO geo control at all. The radius is the
+   // admin's check-out override (checkoutGeoRadiusM) when set, else the
+@@ -131,6 +148,10 @@
+       voicePath,
+       // mission 12 / item 9 — one row per uploaded file, in order
+       voiceFiles: { create: voicePaths.map((p, i) => ({ path: p, seq: i })) },
++      // Phase 19 (mission item 3) — one row per photo, same pattern
++      photos: {
++        create: photos.map((p) => ({ path: p.path, seq: p.seq, mime: p.mime, sizeBytes: p.sizeBytes })),
++      },
+       lat: loc.lat,
+       lng: loc.lng,
+       accuracy: loc.accuracy,
+@@ -188,12 +209,14 @@
+     notePreview: note.slice(0, 120),
+     hasVoice: true,
+     voiceUrl: `/api/media/${voicePath}`,
++    photoCount: photos.length,
++    photoUrls: photos.map((p) => `/api/media/${p.path}`),
+     at: co.createdAt,
+     // G-6: explicit location status for the dashboard
+     locationMissing: co.locationMissing,
+   })
+ 
+-  return NextResponse.json({ ok: true, checkout: co, closedVisits: openVisits.length })
++  return NextResponse.json({ ok: true, checkout: co, closedVisits: openVisits.length, photoCount: photos.length })
+ }
+ 
+ /** GET — active visit info for the app (open visits count) */
+@@ -203,7 +226,7 @@
+   const open = await db.visit.findMany({
+     where: { employeeId: emp.id, open: true },
+     include: {
+-      customer: { select: { id: true, name: true } },
++      customer: { select: { id: true, name: true, lastName: true } },
+       // mission item 7 — the checkout dialog shows what is actually open:
+       // customer, start time, PLANNED vs PLAN-LESS, and the planned window
+       // (scheduledAt + durationMin) when the visit completed a plan.
+@@ -214,7 +237,7 @@
+   const openVisits = open.map((v) => ({
+     id: v.id,
+     customerId: v.customerId,
+-    customerName: v.customer?.name ?? null,
++    customerName: v.customer ? [v.customer.name, v.customer.lastName].filter(Boolean).join(' ').trim() || null : null,
+     checkinId: v.checkinId,
+     startAt: v.startAt,
+     planned: v.plannedVisit !== null,
+--- a/src/app/api/app/planned-visits/route.ts
++++ b/src/app/api/app/planned-visits/route.ts
+@@ -93,7 +93,7 @@
+       status: true,
+       note: true,
+       visitId: true,
+-      customer: { select: { id: true, name: true, type: true, address: true, phone: true } },
++      customer: { select: { id: true, name: true, lastName: true, type: true, address: true, phone: true } },
+       visit: { select: { id: true, startAt: true, open: true } },
+     },
+     orderBy: [{ scheduledAt: 'asc' }, { createdAt: 'asc' }],
+@@ -135,6 +135,9 @@
+         ? {
+             id: r.customer.id,
+             name: r.customer.name,
++            // Phase 19 (mission item 5): the app renders the FULL name —
++            // lastName travels alongside name (masked rows stay null).
++            lastName: r.customer.lastName,
+             type: r.customer.type,
+             address: r.customer.address,
+             phone: r.customer.phone,
+@@ -143,6 +146,7 @@
+         : {
+             id: r.customer.id,
+             name: null,
++            lastName: null,
+             type: null,
+             address: null,
+             phone: null,
+--- a/src/app/api/app/proximity/route.ts
++++ b/src/app/api/app/proximity/route.ts
+@@ -44,11 +44,14 @@
+       ? Math.round(distanceMeters(lat, lng, cus.lat, cus.lng))
+       : null
+ 
++  // Phase 19 (mission item 5) — the FULL customer name (name + lastName)
++  const cusFullName = [cus.name, cus.lastName].filter(Boolean).join(' ').trim()
++
+   const notif = await db.appNotification.create({
+     data: {
+       employeeId: emp.id,
+       title: 'حضور در محدوده مشتری',
+-      body: `${emp.name} در شعاع ${cus.radius} متری «${cus.name}» است${dist !== null ? ` (فاصله ${dist} متر)` : ''}.`,
++      body: `${emp.name} در شعاع ${cus.radius} متری «${cusFullName}» است${dist !== null ? ` (فاصله ${dist} متر)` : ''}.`,
+       kind: 'proximity',
+       customerId,
+       entityType: 'customer',
+@@ -58,7 +61,7 @@
+   await emitEvent('proximity', {
+     id: notif.id,
+     employeeName: emp.name,
+-    customerName: cus.name,
++    customerName: cusFullName,
+     distance: dist,
+     at: notif.createdAt,
+   })
+--- a/src/app/api/customers/[id]/profile/route.ts
++++ b/src/app/api/customers/[id]/profile/route.ts
+@@ -70,6 +70,8 @@
+             lat: true, lng: true, distanceM: true, outOfRadius: true, locationMissing: true,
+             _count: { select: { noteVersions: true } },
+             voiceFiles: { select: { id: true, path: true }, orderBy: { seq: 'asc' } },
++            // Phase 19 (mission item 3) — the check-in's photos
++            photos: { select: { id: true, path: true, mime: true }, orderBy: { seq: 'asc' } },
+           },
+         },
+         checkout: {
+@@ -77,6 +79,8 @@
+             id: true, note: true, createdAt: true,
+             _count: { select: { noteVersions: true } },
+             voiceFiles: { select: { id: true, path: true }, orderBy: { seq: 'asc' } },
++            // Phase 19 (mission item 3) — the check-out's photos
++            photos: { select: { id: true, path: true, mime: true }, orderBy: { seq: 'asc' } },
+           },
+         },
+         plannedVisit: { select: { id: true, scheduledAt: true, priority: true, status: true } },
+--- a/src/app/api/media/[...path]/route.ts
++++ b/src/app/api/media/[...path]/route.ts
+@@ -2,6 +2,7 @@
+ import { db } from '@/lib/db'
+ import { appEmployee, isAdmin } from '@/lib/auth'
+ import { VOICE_DIR, contentTypeFor, safeName } from '@/lib/media'
++import { PHOTO_DIR } from '@/lib/checkin-photo'
+ import { readFile, stat } from 'fs/promises'
+ import path from 'path'
+ 
+@@ -37,7 +38,7 @@
+ export async function GET(req: Request, ctx: { params: Promise<{ path: string[] }> }) {
+   const { path: parts } = await ctx.params
+   const [dir, name] = parts
+-  if (!name || (dir !== 'voice' && dir !== 'images')) {
++  if (!name || (dir !== 'voice' && dir !== 'images' && dir !== 'photo')) {
+     return NextResponse.json({ ok: false, error: 'not found' }, { status: 404 })
+   }
+   const safe = safeName(name)
+@@ -92,6 +93,56 @@
+     return new NextResponse(new Uint8Array(bytes), {
+       status: 200,
+       headers: {
++        'content-type': ct,
++        'content-length': String(bytes.length),
++        'cache-control': 'private, max-age=3600',
++      },
++    })
++  }
++
++  // ── Phase 19 (mission item 3): the CHECK-IN/CHECK-OUT PHOTO branch ──
++  // Same standing authorization matrix as voice: admin = every file; an
++  // app employee = only photos of a Checkin row that (a) belongs to them
++  // AND (b) is tied to a customer currently assigned to them (G-4 applied
++  // to images); a file with no CheckinPhoto row is employee-404 (no
++  // existence leak) and admin-404.
++  if (dir === 'photo') {
++    if (!admin) {
++      const emp = await appEmployee(req)
++      if (!emp) return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++      const ph = await db.checkinPhoto.findFirst({
++        where: { path: `photo/${safe}` },
++        select: { checkin: { select: { employeeId: true, customerId: true } } },
++      })
++      if (!ph) return NextResponse.json({ ok: false, error: 'not found' }, { status: 404 })
++      if (ph.checkin.employeeId !== emp.id) {
++        return NextResponse.json({ ok: false, error: 'forbidden' }, { status: 403 })
++      }
++      if (ph.checkin.customerId) {
++        const assigned = await db.assignment.findFirst({
++          where: { employeeId: emp.id, customerId: ph.checkin.customerId },
++          select: { id: true },
++        })
++        if (!assigned) {
++          return NextResponse.json({ ok: false, error: 'forbidden' }, { status: 403 })
++        }
++      }
++    } else {
++      const exists = await db.checkinPhoto.findFirst({ where: { path: `photo/${safe}` }, select: { id: true } })
++      if (!exists) return NextResponse.json({ ok: false, error: 'not found' }, { status: 404 })
++    }
++    const phFile = path.join(PHOTO_DIR, safe)
++    let bytes: Buffer
++    try {
++      bytes = await readFile(phFile)
++    } catch {
++      return NextResponse.json({ ok: false, error: 'not found' }, { status: 404 })
++    }
++    const ext = safe.split('.').pop()?.toLowerCase() || ''
++    const ct = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg'
++    return new NextResponse(new Uint8Array(bytes), {
++      status: 200,
++      headers: {
+         'content-type': ct,
+         'content-length': String(bytes.length),
+         'cache-control': 'private, max-age=3600',
+--- a/src/components/panel/CustomerProfile.tsx
++++ b/src/components/panel/CustomerProfile.tsx
+@@ -54,11 +54,13 @@
+     id: string; note?: string | null; createdAt: string
+     _count?: { noteVersions: number }
+     voiceFiles?: { id: string; path: string }[]
++    photos?: { id: string; path: string; mime: string }[]
+   } | null
+   checkout?: {
+     id: string; note?: string | null; createdAt: string
+     _count?: { noteVersions: number }
+     voiceFiles?: { id: string; path: string }[]
++    photos?: { id: string; path: string; mime: string }[]
+   } | null
+   plannedVisit?: { id: string; scheduledAt: string; priority: string; status: string } | null
+ }
+@@ -560,6 +562,10 @@
+                       ...(v.checkin?.voiceFiles ?? []).map((f) => ({ f, when: v.checkin!.createdAt })),
+                       ...(v.checkout?.voiceFiles ?? []).map((f) => ({ f, when: v.checkout!.createdAt })),
+                     ]
++                    const photos = [
++                      ...(v.checkin?.photos ?? []).map((f) => ({ f, when: v.checkin!.createdAt })),
++                      ...(v.checkout?.photos ?? []).map((f) => ({ f, when: v.checkout!.createdAt })),
++                    ]
+                     const edited = (v.checkin?._count?.noteVersions ?? 0) + (v.checkout?._count?.noteVersions ?? 0) > 0
+                     return (
+                       <div key={v.id} className="p-4">
+@@ -599,6 +605,27 @@
+                             ))}
+                           </div>
+                         )}
++                        {photos.length > 0 && (
++                          <div className="mt-2 flex flex-wrap gap-1.5">
++                            {photos.map(({ f }) => (
++                              <a
++                                key={f.id}
++                                href={`/api/media/${f.path}`}
++                                target="_blank"
++                                rel="noreferrer"
++                                title="تصویر چک‌این/چک‌اوت — کلیک برای اندازهٔ کامل"
++                              >
++                                {/* eslint-disable-next-line @next/next/no-img-element */}
++                                <img
++                                  src={`/api/media/${f.path}`}
++                                  alt="تصویر رویداد"
++                                  className="h-20 w-20 rounded-lg border object-cover"
++                                  data-testid={`visit-photo-${f.id}`}
++                                />
++                              </a>
++                            ))}
++                          </div>
++                        )}
+                       </div>
+                     )
+                   })}
+--- a/src/components/panel/CustomerSearchPicker.tsx
++++ b/src/components/panel/CustomerSearchPicker.tsx
+@@ -24,7 +24,7 @@
+ import { Input } from '@/components/ui/input'
+ import { Checkbox } from '@/components/ui/checkbox'
+ import { Search, X } from 'lucide-react'
+-import { CUSTOMER_SEARCH_FIELDS, CUSTOMER_SEARCH_FIELD_KEYS } from '@/lib/customer-search-fields'
++import { CUSTOMER_SEARCH_FIELDS, CUSTOMER_SEARCH_FIELD_KEYS, DEFAULT_SEARCH_FIELDS } from '@/lib/customer-search-fields'
+ 
+ export interface PickedCustomer {
+   id: string
+@@ -68,7 +68,7 @@
+ }) {
+   const [open, setOpen] = useState(false)
+   const [q, setQ] = useState('')
+-  const [fields, setFields] = useState<string[]>([...CUSTOMER_SEARCH_FIELD_KEYS])
++  const [fields, setFields] = useState<string[]>([...DEFAULT_SEARCH_FIELDS])
+   const [fieldsOpen, setFieldsOpen] = useState(false)
+   const [rows, setRows] = useState<PickerResult[]>([])
+   const [total, setTotal] = useState(0)
+--- a/src/components/panel/CustomerSearchResultsPage.tsx
++++ b/src/components/panel/CustomerSearchResultsPage.tsx
+@@ -27,7 +27,7 @@
+ import type { Customer, Employee } from '@/lib/types'
+ import { faDate } from '@/lib/realtime'
+ import { IRAN_CITIES } from '@/lib/iran-cities'
+-import { CUSTOMER_SEARCH_FIELDS, CUSTOMER_SEARCH_FIELD_KEYS, CUSTOMER_SEARCH_PAGE_SIZES } from '@/lib/customer-search-fields'
++import { CUSTOMER_SEARCH_FIELDS, CUSTOMER_SEARCH_FIELD_KEYS, CUSTOMER_SEARCH_PAGE_SIZES, DEFAULT_SEARCH_FIELDS } from '@/lib/customer-search-fields'
+ import { loadSearchState, saveSearchState } from '@/lib/search-state'
+ 
+ /** Customer row as served by GET /api/customers/search (same shape as the
+@@ -270,9 +270,20 @@
+                 <div className="absolute right-0 z-30 mt-1 max-h-72 w-64 overflow-auto rounded-lg border bg-popover p-2 shadow-lg">
+                   <div className="flex items-center justify-between border-b pb-1.5">
+                     <span className="text-xs font-medium">جستجو در کدام فیلدها؟</span>
+-                    <button className="text-[10px] text-muted-foreground underline" onClick={() => setSearchFields([...CUSTOMER_SEARCH_FIELD_KEYS])}>
+-                      همهٔ فیلدها
+-                    </button>
++                    <span className="flex items-center gap-2">
++                      <button
++                        className="text-[10px] text-muted-foreground underline"
++                        onClick={() => setSearchFields([...DEFAULT_SEARCH_FIELDS])}
++                      >
++                        پیش‌فرض
++                      </button>
++                      <button
++                        className="text-[10px] text-muted-foreground underline"
++                        onClick={() => setSearchFields([...CUSTOMER_SEARCH_FIELD_KEYS])}
++                      >
++                        همهٔ فیلدها
++                      </button>
++                    </span>
+                   </div>
+                   {CUSTOMER_SEARCH_FIELDS.map((f) => (
+                     <label key={f.key} className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 hover:bg-muted/50" data-testid={`search-results-field-${f.key}`}>
+@@ -286,7 +297,7 @@
+                     </label>
+                   ))}
+                   <p className="mt-1 border-t pt-1.5 text-[10px] leading-4 text-muted-foreground">
+-                    حالت پیش‌فرض: همهٔ فیلدها. انتخاب فیلدها روی همین صفحه و بعد از بازگشت به تب مشتریان هم حفظ می‌شود.
++                    پیش‌فرض: نام + نام خانوادگی (قابل تغییر). انتخاب فیلدها روی همین صفحه و بعد از بازگشت به تب مشتریان هم حفظ می‌شود. اطلاعات تماسی که فقط از سمت هلو آمده هم جستجو می‌شود.
+                   </p>
+                 </div>
+               )}
+--- a/src/components/panel/CustomersTab.tsx
++++ b/src/components/panel/CustomersTab.tsx
+@@ -25,7 +25,7 @@
+ import type { Customer, Employee } from '@/lib/types'
+ import { faDate, faDateTime } from '@/lib/realtime'
+ import { findIranCity, IRAN_CITIES } from '@/lib/iran-cities'
+-import { CUSTOMER_SEARCH_FIELDS, CUSTOMER_SEARCH_FIELD_KEYS } from '@/lib/customer-search-fields'
++import { CUSTOMER_SEARCH_FIELDS, CUSTOMER_SEARCH_FIELD_KEYS, DEFAULT_SEARCH_FIELDS } from '@/lib/customer-search-fields'
+ import { loadSearchState, saveSearchState } from '@/lib/search-state'
+ 
+ /** Customer row as served by GET /api/customers (Customer-360 extension). */
+@@ -665,7 +665,7 @@
+                   // results page; empty query → nothing (mission rule)
+                   if (e.key === 'Enter') openResultsPage()
+                 }}
+-                placeholder="جستجو در همهٔ فیلدها: نام / موبایل / آدرس / کد هلو… (سرور-سایت) — با Enter صفحهٔ نتایج"
++                placeholder="جستجو در نام و نام خانوادگی (پیش‌فرض) — برای موبایل/آدرس/کد هلو از دکمهٔ «فیلدها» انتخاب کنید — با Enter صفحهٔ نتایج"
+                 className="h-9 pr-8 pl-9"
+                 data-testid="cust-search-input"
+               />
+@@ -678,9 +678,12 @@
+                 </button>
+               )}
+             </div>
+-            {/* ── the FIELD PICKER: default = all fields; multi-select;
+-                one-click reset to all fields. The same field list the
+-                new-visit picker uses (single shared definition). */}
++            {/* ── the FIELD PICKER: Phase 19 — default = name + lastName
++                (mission: «فیلدهای جستجو… پیش‌فرض نام و نام خانوادگی»);
++                multi-select, each field an INDEPENDENT toggle — every
++                selected field is searched, none ignored; one-click resets
++                to the default pair or to all fields. The same field list
++                the new-visit picker uses (single shared definition). */}
+             <div className="relative">
+               <Button
+                 variant="outline"
+@@ -701,12 +704,20 @@
+                 <div className="absolute right-0 z-30 mt-1 max-h-72 w-64 overflow-auto rounded-lg border bg-popover p-2 shadow-lg">
+                   <div className="flex items-center justify-between border-b pb-1.5">
+                     <span className="text-xs font-medium">جستجو در کدام فیلدها؟</span>
+-                    <button
+-                      className="text-[10px] text-muted-foreground underline"
+-                      onClick={() => setSearchFields([...CUSTOMER_SEARCH_FIELD_KEYS])}
+-                    >
+-                      همهٔ فیلدها
+-                    </button>
++                    <span className="flex items-center gap-2">
++                      <button
++                        className="text-[10px] text-muted-foreground underline"
++                        onClick={() => setSearchFields([...DEFAULT_SEARCH_FIELDS])}
++                      >
++                        پیش‌فرض
++                      </button>
++                      <button
++                        className="text-[10px] text-muted-foreground underline"
++                        onClick={() => setSearchFields([...CUSTOMER_SEARCH_FIELD_KEYS])}
++                      >
++                        همهٔ فیلدها
++                      </button>
++                    </span>
+                   </div>
+                   {CUSTOMER_SEARCH_FIELDS.map((f) => (
+                     <label key={f.key} className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 hover:bg-muted/50" data-testid={`cust-field-${f.key}`}>
+@@ -722,7 +733,7 @@
+                     </label>
+                   ))}
+                   <p className="mt-1 border-t pt-1.5 text-[10px] leading-4 text-muted-foreground">
+-                    حالت پیش‌فرض: همهٔ فیلدها. اگر هیچ فیلدی انتخاب نباشد، جستجو دوباره در همهٔ فیلدها انجام می‌شود. مشتری‌های هم‌نام با اطلاعات تمایزدهنده (موبایل/شهر/کد) نمایش داده می‌شوند.
++                    پیش‌فرض: نام + نام خانوادگی. هر فیلد مستقل روشن/خاموش می‌شود و اگر چند فیلد انتخاب کنید، جستجو در همهٔ آن‌ها انجام می‌شود (هیچ‌کدام نادیده گرفته نمی‌شود). اطلاعات تماسی که فقط از سمت هلو آمده (تلفن/موبایل/آدرس/شهر/استان/کد پستی آینه‌ای) هم جستجو می‌شود. اگر هیچ فیلدی انتخاب نباشد، جستجو در همهٔ فیلدها انجام می‌شود.
+                   </p>
+                 </div>
+               )}
+--- a/src/components/panel/PlansTab.tsx
++++ b/src/components/panel/PlansTab.tsx
+@@ -29,9 +29,12 @@
+   ChevronLeft,
+   ChevronRight,
+   Clock,
++  Layers,
+   Pencil,
++  Plus,
+   RefreshCw,
+   Search,
++  Trash2,
+   X,
+ } from 'lucide-react'
+ import type { Employee, PlanPriority, PlanStatus, PlannedVisit } from '@/lib/types'
+@@ -128,6 +131,58 @@
+   note: '',
+ }
+ 
++/** Phase 19 — the group-planning form (customers accumulate as chips). */
++interface GroupFormState {
++  title: string
++  employeeId: string
++  scheduledAtLocal: string
++  durationMin: string
++  priority: PlanPriority
++  note: string
++  customers: PickedCustomer[]
++}
++
++const EMPTY_GROUP_FORM: GroupFormState = {
++  title: '',
++  employeeId: '',
++  scheduledAtLocal: '',
++  durationMin: '30',
++  priority: 'normal',
++  note: '',
++  customers: [],
++}
++
++/** Phase 19 — a group row from GET /api/planned-visits/groups. */
++interface PlanGroupStatsRow {
++  total: number
++  created: number
++  skipped: number
++  plansDone: number
++  plansCancelled: number
++  plansOpen: number
++}
++interface PlanGroupRow {
++  id: string
++  title: string
++  employeeId: string
++  scheduledAt: string
++  scheduledAtLocal: string
++  durationMin: number
++  priority: string
++  note: string | null
++  createdAt: string
++  employee: { id: string; name: string; username: string; active: boolean }
++  items: Array<{
++    id: string
++    customerId: string
++    plannedVisitId: string | null
++    status: string
++    errorReason: string | null
++    customer: { id: string; name: string; type: string }
++  }>
++  stats: PlanGroupStatsRow
++}
++
+ export default function PlansTab({ refreshKey }: { refreshKey: number }) {
+   const { toast } = useToast()
+   const [plans, setPlans] = useState<PlannedVisit[]>([])
+@@ -161,6 +216,16 @@
+   const [editing, setEditing] = useState<PlannedVisit | null>(null)
+   const [form, setForm] = useState<FormState>(EMPTY_FORM)
+   const [saving, setSaving] = useState(false)
++
++  // ── Phase 19 (dev.14) — GROUP planning state ─────────────────────
++  const [groupOpen, setGroupOpen] = useState(false)
++  const [groupSaving, setGroupSaving] = useState(false)
++  const [groupForm, setGroupForm] = useState<GroupFormState>(EMPTY_GROUP_FORM)
++  const [groupPickOpen, setGroupPickOpen] = useState(false)
++  const [groups, setGroups] = useState<PlanGroupRow[]>([])
++  const [groupsOpen, setGroupsOpen] = useState(false)
++  const [groupsLoading, setGroupsLoading] = useState(false)
++  const [groupDeleting, setGroupDeleting] = useState<string | null>(null)
+   const [reschedPlan, setReschedPlan] = useState<PlannedVisit | null>(null)
+   const [reschedAt, setReschedAt] = useState('')
+   const [cancelPlan, setCancelPlan] = useState<PlannedVisit | null>(null)
+@@ -234,6 +299,12 @@
+     })
+   }, [refreshKey])
+ 
++  // Phase 19 — the groups list load (badge visibility + the list dialog)
++  useEffect(() => {
++    loadGroups()
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [refreshKey])
++
+   // keep the displayed month anchored on the selected day
+   useEffect(() => {
+     if (viewMode !== 'day' || !dayKey) return
+@@ -390,6 +461,104 @@
+     }
+   }
+ 
++  // ── Phase 19 — GROUP planning (single dialog, batch creation) ──────
++  function openGroupCreate() {
++    setGroupForm({
++      ...EMPTY_GROUP_FORM,
++      // sensible defaults: the first active rep + tomorrow 09:00 server-local
++      employeeId: activeEmployees[0]?.id ?? '',
++      scheduledAtLocal: (() => {
++        const d = new Date(Date.now() + 24 * 3600 * 1000)
++        d.setHours(9, 0, 0, 0)
++        const p = (n: number) => String(n).padStart(2, '0')
++        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`
++      })(),
++      customers: [],
++    })
++    setGroupOpen(true)
++    loadGroups()
++  }
++
++  async function loadGroups() {
++    setGroupsLoading(true)
++    try {
++      const res = await fetch('/api/planned-visits/groups?limit=50')
++      const data = await res.json().catch(() => null)
++      if (data?.ok) setGroups(data.groups ?? [])
++    } finally {
++      setGroupsLoading(false)
++    }
++  }
++
++  async function saveGroup() {
++    if (!groupForm.title.trim()) {
++      toast({ title: 'خطا', description: 'عنوان برنامه‌ریزی گروهی الزامی است', variant: 'destructive' })
++      return
++    }
++    if (!groupForm.employeeId) {
++      toast({ title: 'خطا', description: 'کارمند را انتخاب کنید', variant: 'destructive' })
++      return
++    }
++    if (!groupForm.scheduledAtLocal) {
++      toast({ title: 'خطا', description: 'تاریخ و ساعت برنامه را مشخص کنید', variant: 'destructive' })
++      return
++    }
++    if (groupForm.customers.length === 0) {
++      toast({ title: 'خطا', description: 'حداقل یک مشتری اضافه کنید', variant: 'destructive' })
++      return
++    }
++    setGroupSaving(true)
++    try {
++      const res = await fetch('/api/planned-visits/bulk', {
++        method: 'POST',
++        headers: { 'content-type': 'application/json' },
++        body: JSON.stringify({
++          title: groupForm.title.trim(),
++          employeeId: groupForm.employeeId,
++          customerIds: groupForm.customers.map((c) => c.id),
++          scheduledAt: groupForm.scheduledAtLocal, // server-local naive — same contract as the single form
++          durationMin: Number(groupForm.durationMin) || 30,
++          priority: groupForm.priority,
++          note: groupForm.note.trim() || null,
++        }),
++      })
++      const data = await res.json().catch(() => null)
++      if (data?.ok) {
++        setGroupOpen(false)
++        toast({
++          title: 'برنامه‌ریزی گروهی ثبت شد',
++          description: `${data.created} برنامه ساخته شد${data.skippedDuplicates ? ` — ${data.skippedDuplicates} مورد تکراری رد شد` : ''}`,
++        })
++        if (data.group?.scheduledAtLocal) setDayKey(data.group.scheduledAtLocal.slice(0, 10))
++        await load()
++        await loadMonth()
++        await loadGroups()
++      } else {
++        toast({ title: 'خطا', description: data?.error || 'ثبت برنامه‌ریزی گروهی ممکن نشد', variant: 'destructive' })
++      }
++    } finally {
++      setGroupSaving(false)
++    }
++  }
++
++  async function deleteGroup(id: string) {
++    setGroupDeleting(id)
++    try {
++      const res = await fetch(`/api/planned-visits/groups/${id}`, { method: 'DELETE' })
++      const data = await res.json().catch(() => null)
++      if (data?.ok) {
++        toast({ title: 'برنامه‌ریزی گروهی حذف شد', description: `${data.cancelledPlans ?? 0} برنامهٔ باز لغو شد` })
++        await load()
++        await loadMonth()
++        await loadGroups()
++      } else {
++        toast({ title: 'خطا', description: data?.error || 'حذف ممکن نشد', variant: 'destructive' })
++      }
++    } finally {
++      setGroupDeleting(null)
++    }
++  }
++
+   async function saveReschedule() {
+     if (!reschedPlan || !reschedAt) return
+     setSaving(true)
+@@ -673,6 +842,15 @@
+               <CalendarPlus className="h-4 w-4" />
+               برنامهٔ جدید
+             </Button>
++            <Button variant="outline" size="sm" onClick={openGroupCreate} data-testid="plan-group-btn">
++              <Layers className="h-4 w-4" />
++              برنامه‌ریزی گروهی
++            </Button>
++            {groups.length > 0 && (
++              <Button variant="ghost" size="sm" onClick={() => { loadGroups(); setGroupsOpen(true) }} title="برنامه‌ریزی‌های گروهی قبلی" data-testid="plan-groups-list-btn">
++                گروه‌ها ({groups.length.toLocaleString('fa-IR')})
++              </Button>
++            )}
+           </div>
+         </div>
+         <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
+@@ -1068,6 +1246,194 @@
+           </p>
+         </DialogContent>
+       </Dialog>
++
++      {/* ── Phase 19 — GROUP planning dialog ── */}
++      <Dialog open={groupOpen} onOpenChange={setGroupOpen}>
++        <DialogContent dir="rtl" className="sm:max-w-lg">
++          <DialogHeader>
++            <DialogTitle>برنامه‌ریزی گروهی — یک برنامه برای چند مشتری</DialogTitle>
++          </DialogHeader>
++          <div className="grid gap-3">
++            <div className="grid gap-1.5">
++              <Label>عنوان برنامه‌ریزی</Label>
++              <Input
++                value={groupForm.title}
++                onChange={(e) => setGroupForm((f) => ({ ...f, title: e.target.value }))}
++                placeholder="مثلاً: ویزیت‌های هفتگی خیابان آزادی"
++                data-testid="plan-group-title"
++              />
++            </div>
++            <div className="grid gap-1.5">
++              <Label>کارمند</Label>
++              <Select value={groupForm.employeeId} onValueChange={(v) => setGroupForm((f) => ({ ...f, employeeId: v }))}>
++                <SelectTrigger>
++                  <SelectValue placeholder="انتخاب کارمند فعال" />
++                </SelectTrigger>
++                <SelectContent>
++                  {activeEmployees.map((e) => (
++                    <SelectItem key={e.id} value={e.id}>
++                      {e.name} ({e.username})
++                    </SelectItem>
++                  ))}
++                </SelectContent>
++              </Select>
++            </div>
++            <div className="grid gap-1.5">
++              <Label>مشتری‌ها ({groupForm.customers.length.toLocaleString('fa-IR')})</Label>
++              {groupForm.customers.length > 0 && (
++                <div className="flex max-h-28 flex-wrap gap-1 overflow-auto rounded border p-1.5" data-testid="plan-group-chips">
++                  {groupForm.customers.map((c) => (
++                    <span key={c.id} className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs">
++                      {c.name}
++                      <button
++                        type="button"
++                        className="text-muted-foreground hover:text-destructive"
++                        aria-label={`حذف ${c.name}`}
++                        onClick={() =>
++                          setGroupForm((f) => ({ ...f, customers: f.customers.filter((x) => x.id !== c.id) }))
++                        }
++                      >
++                        <X className="h-3 w-3" />
++                      </button>
++                    </span>
++                  ))}
++                </div>
++              )}
++              {groupPickOpen ? (
++                <div className="grid gap-1.5 rounded border p-1.5">
++                  <CustomerSearchPicker
++                    onPick={(c) => {
++                      if (!c) return
++                      setGroupForm((f) =>
++                        f.customers.some((x) => x.id === c.id)
++                          ? f
++                          : { ...f, customers: [...f.customers, c] },
++                      )
++                    }}
++                    placeholder="جستجو و افزودن مشتری… (نام / نام خانوادگی / موبایل / کد)"
++                  />
++                  <Button variant="ghost" size="sm" onClick={() => setGroupPickOpen(false)}>
++                    <Check className="h-4 w-4" /> پایان افزودن ({groupForm.customers.length.toLocaleString('fa-IR')} مشتری)
++                  </Button>
++                </div>
++              ) : (
++                <Button variant="outline" size="sm" onClick={() => setGroupPickOpen(true)} data-testid="plan-group-add-btn">
++                  <Plus className="h-4 w-4" /> افزودن مشتری
++                </Button>
++              )}
++              <p className="text-[10px] text-muted-foreground">
++                هر مشتری یک برنامهٔ بازدید مستقل می‌گیرد؛ برنامه‌های تکراری (همان کارمند + مشتری + زمان) به‌جای خطا رد می‌شوند.
++              </p>
++            </div>
++            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
++              <div className="grid gap-1.5">
++                <Label>تاریخ و ساعت</Label>
++                <Input
++                  dir="ltr"
++                  className="text-left"
++                  type="datetime-local"
++                  value={groupForm.scheduledAtLocal}
++                  onChange={(e) => setGroupForm((f) => ({ ...f, scheduledAtLocal: e.target.value }))}
++                  data-testid="plan-group-when"
++                />
++              </div>
++              <div className="grid gap-1.5">
++                <Label>مدت (دقیقه)</Label>
++                <Input
++                  dir="ltr"
++                  className="text-left"
++                  type="number"
++                  min={5}
++                  max={480}
++                  value={groupForm.durationMin}
++                  onChange={(e) => setGroupForm((f) => ({ ...f, durationMin: e.target.value }))}
++                />
++              </div>
++              <div className="grid gap-1.5">
++                <Label>اولویت</Label>
++                <Select value={groupForm.priority} onValueChange={(v) => setGroupForm((f) => ({ ...f, priority: v as PlanPriority }))}>
++                  <SelectTrigger>
++                    <SelectValue />
++                  </SelectTrigger>
++                  <SelectContent>
++                    <SelectItem value="low">کم</SelectItem>
++                    <SelectItem value="normal">معمولی</SelectItem>
++                    <SelectItem value="high">مهم</SelectItem>
++                  </SelectContent>
++                </Select>
++              </div>
++            </div>
++            <div className="grid gap-1.5">
++              <Label>توضیحات (برای همهٔ برنامه‌های این گروه)</Label>
++              <Textarea
++                rows={2}
++                value={groupForm.note}
++                onChange={(e) => setGroupForm((f) => ({ ...f, note: e.target.value }))}
++                placeholder="اختیاری — روی همهٔ برنامه‌ها یکسان ثبت می‌شود"
++              />
++            </div>
++          </div>
++          <DialogFooter>
++            <Button variant="outline" onClick={() => setGroupOpen(false)} disabled={groupSaving}>
++              انصراف
++            </Button>
++            <Button onClick={saveGroup} disabled={groupSaving} data-testid="plan-group-save">
++              {groupSaving ? 'در حال ثبت…' : `ثبت برای ${groupForm.customers.length.toLocaleString('fa-IR')} مشتری`}
++            </Button>
++          </DialogFooter>
++        </DialogContent>
++      </Dialog>
++
++      {/* ── Phase 19 — the groups list (progress + the cancel lever) ── */}
++      <Dialog open={groupsOpen} onOpenChange={setGroupsOpen}>
++        <DialogContent dir="rtl" className="sm:max-w-xl">
++          <DialogHeader>
++            <DialogTitle>برنامه‌ریزی‌های گروهی قبلی</DialogTitle>
++          </DialogHeader>
++          {groupsLoading ? (
++            <p className="py-6 text-center text-sm text-muted-foreground">در حال بارگذاری…</p>
++          ) : groups.length === 0 ? (
++            <p className="py-6 text-center text-sm text-muted-foreground">هنوز برنامه‌ریزی گروهی ثبت نشده است.</p>
++          ) : (
++            <ScrollArea className="max-h-[60vh]">
++              <div className="grid gap-2">
++                {groups.map((g) => (
++                  <div key={g.id} className="rounded-lg border p-3" data-testid={`plan-group-row-${g.id.slice(0, 6)}`}>
++                    <div className="flex flex-wrap items-center gap-2">
++                      <Layers className="h-4 w-4 text-primary" />
++                      <span className="text-sm font-bold">{g.title}</span>
++                      <Badge variant="secondary">{g.employee.name}</Badge>
++                      <span className="text-xs text-muted-foreground">{faDate(g.scheduledAt)} — {faTime(g.scheduledAt)}</span>
++                    </div>
++                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs">
++                      <Badge variant="secondary">{g.stats.total} مشتری</Badge>
++                      <Badge variant="secondary" className="bg-emerald-100 text-emerald-700">{g.stats.plansDone} انجام‌شده</Badge>
++                      {g.stats.plansOpen > 0 && <Badge variant="outline" className="border-sky-300 text-sky-700">{g.stats.plansOpen} باز</Badge>}
++                      {g.stats.plansCancelled > 0 && <Badge variant="secondary">{g.stats.plansCancelled} لغوشده</Badge>}
++                      {g.stats.skipped > 0 && <Badge variant="outline" className="border-amber-300 text-amber-700">{g.stats.skipped} تکراری رد‌شده</Badge>}
++                    </div>
++                    <div className="mt-2 flex justify-end">
++                      <Button
++                        variant="outline"
++                        size="sm"
++                        className="text-destructive hover:bg-destructive/10"
++                        disabled={groupDeleting === g.id}
++                        onClick={() => deleteGroup(g.id)}
++                      >
++                        <Trash2 className="h-4 w-4" />
++                        {groupDeleting === g.id ? 'در حال حذف…' : 'حذف گروه (لغو برنامه‌های باز)'}
++                      </Button>
++                    </div>
++                  </div>
++                ))}
++              </div>
++            </ScrollArea>
++          )}
++          <DialogFooter>
++            <Button variant="outline" onClick={() => setGroupsOpen(false)}>بستن</Button>
++          </DialogFooter>
++        </DialogContent>
++      </Dialog>
+     </div>
+   )
+ }
+--- a/src/instrumentation.ts
++++ b/src/instrumentation.ts
+@@ -634,11 +634,31 @@
+   // earlier ALTERs; idempotent (duplicate-column / trigger-exists errors
+   // are skipped by the loop's try/catch, the established pattern).
+   const { CUSTOMER_SEARCH_FAST_DDL } = await import('./lib/customer-search-store')
++  // ── Phase 19 (v1.9.16-dev.14, mission item 2) — the GROUP-planning
++  // layer: PlannedVisitGroup + the PlannedVisitGroupItem relation table
++  // (group↔customer↔materialized plan). Purely additive (IF NOT EXISTS,
++  // no existing table/column/row is touched); the documented reversible
++  // DOWN path is PLAN_GROUP_DOWN_DDL (never auto-run — see
++  // lib/planned-visit-group.ts). Runs BEFORE the search layer so the
++  // norm-trigger re-creation stays the layer's final step.
++  const {
++    PLANNED_VISIT_GROUP_DDL,
++    PLANNED_VISIT_GROUP_INDEX_DDL,
++    PLANNED_VISIT_GROUP_ITEM_DDL,
++    PLANNED_VISIT_GROUP_ITEM_INDEX_DDL,
++    PLANNED_VISIT_GROUP_ITEM_CUSTOMER_INDEX_DDL,
++    PLANNED_VISIT_GROUP_ITEM_UNIQUE_DDL,
++  } = await import('./lib/planned-visit-group')
++  // ── Phase 19 (mission item 3) — the CHECK-IN/CHECK-OUT PHOTO layer:
++  // the CheckinPhoto table (one row per image, the VoiceFile pattern).
++  // Additive + reversible (CHECKIN_PHOTO_DOWN_DDL documents the drop).
++  const { CHECKIN_PHOTO_DDL, CHECKIN_PHOTO_PATH_INDEX_DDL, CHECKIN_PHOTO_CHECKIN_INDEX_DDL } =
++    await import('./lib/checkin-photo')
+   // mission item 7 — the reconcile MUST run BEFORE the partial unique
+   // index is created (a violating legacy row would otherwise fail the
+   // index creation loudly); both are idempotent, so every boot just
+   // re-applies them as no-ops.
+-  for (const sql of [...MIGRATIONS, AUDIT_TABLE_DDL, PLANNED_VISIT_DDL, PLANNED_VISIT_INDEX_DDL, NOTIF_EVENTKEY_DDL, NOTIF_EVENTKEY_INDEX_DDL, PANEL_NOTIFICATION_DDL, PANEL_NOTIFICATION_INDEX_DDL, ASSIGNMENT_REQUEST_DDL, ASSIGNMENT_REQUEST_PENDING_INDEX_DDL, ...CUSTOMER_CITY_DDL, CHECKIN_NOTE_VERSION_DDL, CHECKIN_NOTE_VERSION_INDEX_DDL, LOCATION_PING_DDL, LOCATION_PING_LOCALID_INDEX_DDL, LOCATION_PING_ROUTE_INDEX_DDL, TRACK_STATUS_DDL, VISIT_ONE_OPEN_RECONCILE_DDL, VISIT_ONE_OPEN_INDEX_DDL, OP_EVENT_DDL, OP_EVENT_EMP_IDX_DDL, OP_EVENT_TYPE_IDX_DDL, OP_EVENT_TIME_IDX_DDL, OP_EVENT_REQUEST_ID_INDEX_DDL, VOICE_FILE_DDL, VOICE_FILE_PATH_INDEX_DDL, VOICE_FILE_CHECKIN_INDEX_DDL, VOICE_FILE_BACKFILL_SQL, ...CUSTOMER_360_DDL, CUSTOMER_APPLOCALID_INDEX_DDL, CUSTOMER_LINK_DDL, CUSTOMER_LINK_UNIQUE_DDL, CUSTOMER_LINK_PHYSICIAN_INDEX_DDL, PURCHASE_DDL, PURCHASE_CUSTOMER_DATE_INDEX_DDL, PURCHASE_EXTERNALID_INDEX_DDL, PURCHASE_EXTERNALID_UNIQUE_DDL, PURCHASE_ITEM_DDL, PURCHASE_ITEM_INDEX_DDL, ...TRACK_STATUS_ACK_DDL, PUSH_SUBSCRIPTION_DDL, ...HOLOO_CUSTOMER_DDL, HOLOO_CUSTOMER_ERPCODE_INDEX_DDL, ERP_CUSTOMER_DDL, ...ERP_CUSTOMER_PHASE152_DDL, ...ERP_CUSTOMER_PHASE155_DDL, ERP_CUSTOMER_UNIQUE_DDL, ERP_CUSTOMER_ACTIVE_INDEX_DDL, ERP_PRODUCT_DDL, ERP_PRODUCT_UNIQUE_DDL, ERP_PAYMENT_DDL, ERP_PAYMENT_UNIQUE_DDL, ERP_PAYMENT_CUSTOMER_INDEX_DDL, HOLOO_SYNC_LOG_DDL, HOLOO_SYNC_LOG_TIME_INDEX_DDL, ...HOLOO_SYNC_LOG_PHASE14_DDL, HOLOO_SYNC_STATE_DDL, HOLOO_SYNC_LOG_STALE_DDL, ...GEO_CUSTOMER_DDL, GEO_CUSTOMER_NH_INDEX_DDL, GEO_CUSTOMER_ST_INDEX_DDL, GEO_AREA_DDL, GEO_AREA_UNIQUE_DDL, GEO_AREA_CODE_UNIQUE_DDL, GEO_AREA_TYPE_INDEX_DDL, GEO_AREA_PARENT_INDEX_DDL, ...CUSTOMER_SEARCH_PHASE157_DDL, ...CUSTOMER_ACTIVITY_DEV11_DDL, ...CUSTOMER_SEARCH_FAST_DDL]) {
++  for (const sql of [...MIGRATIONS, AUDIT_TABLE_DDL, PLANNED_VISIT_DDL, PLANNED_VISIT_INDEX_DDL, NOTIF_EVENTKEY_DDL, NOTIF_EVENTKEY_INDEX_DDL, PANEL_NOTIFICATION_DDL, PANEL_NOTIFICATION_INDEX_DDL, ASSIGNMENT_REQUEST_DDL, ASSIGNMENT_REQUEST_PENDING_INDEX_DDL, ...CUSTOMER_CITY_DDL, CHECKIN_NOTE_VERSION_DDL, CHECKIN_NOTE_VERSION_INDEX_DDL, LOCATION_PING_DDL, LOCATION_PING_LOCALID_INDEX_DDL, LOCATION_PING_ROUTE_INDEX_DDL, TRACK_STATUS_DDL, VISIT_ONE_OPEN_RECONCILE_DDL, VISIT_ONE_OPEN_INDEX_DDL, OP_EVENT_DDL, OP_EVENT_EMP_IDX_DDL, OP_EVENT_TYPE_IDX_DDL, OP_EVENT_TIME_IDX_DDL, OP_EVENT_REQUEST_ID_INDEX_DDL, VOICE_FILE_DDL, VOICE_FILE_PATH_INDEX_DDL, VOICE_FILE_CHECKIN_INDEX_DDL, VOICE_FILE_BACKFILL_SQL, ...CUSTOMER_360_DDL, CUSTOMER_APPLOCALID_INDEX_DDL, CUSTOMER_LINK_DDL, CUSTOMER_LINK_UNIQUE_DDL, CUSTOMER_LINK_PHYSICIAN_INDEX_DDL, PURCHASE_DDL, PURCHASE_CUSTOMER_DATE_INDEX_DDL, PURCHASE_EXTERNALID_INDEX_DDL, PURCHASE_EXTERNALID_UNIQUE_DDL, PURCHASE_ITEM_DDL, PURCHASE_ITEM_INDEX_DDL, ...TRACK_STATUS_ACK_DDL, PUSH_SUBSCRIPTION_DDL, ...HOLOO_CUSTOMER_DDL, HOLOO_CUSTOMER_ERPCODE_INDEX_DDL, ERP_CUSTOMER_DDL, ...ERP_CUSTOMER_PHASE152_DDL, ...ERP_CUSTOMER_PHASE155_DDL, ERP_CUSTOMER_UNIQUE_DDL, ERP_CUSTOMER_ACTIVE_INDEX_DDL, ERP_PRODUCT_DDL, ERP_PRODUCT_UNIQUE_DDL, ERP_PAYMENT_DDL, ERP_PAYMENT_UNIQUE_DDL, ERP_PAYMENT_CUSTOMER_INDEX_DDL, HOLOO_SYNC_LOG_DDL, HOLOO_SYNC_LOG_TIME_INDEX_DDL, ...HOLOO_SYNC_LOG_PHASE14_DDL, HOLOO_SYNC_STATE_DDL, HOLOO_SYNC_LOG_STALE_DDL, ...GEO_CUSTOMER_DDL, GEO_CUSTOMER_NH_INDEX_DDL, GEO_CUSTOMER_ST_INDEX_DDL, GEO_AREA_DDL, GEO_AREA_UNIQUE_DDL, GEO_AREA_CODE_UNIQUE_DDL, GEO_AREA_TYPE_INDEX_DDL, GEO_AREA_PARENT_INDEX_DDL, ...CUSTOMER_SEARCH_PHASE157_DDL, ...CUSTOMER_ACTIVITY_DEV11_DDL, PLANNED_VISIT_GROUP_DDL, PLANNED_VISIT_GROUP_INDEX_DDL, PLANNED_VISIT_GROUP_ITEM_DDL, PLANNED_VISIT_GROUP_ITEM_INDEX_DDL, PLANNED_VISIT_GROUP_ITEM_CUSTOMER_INDEX_DDL, PLANNED_VISIT_GROUP_ITEM_UNIQUE_DDL, CHECKIN_PHOTO_DDL, CHECKIN_PHOTO_PATH_INDEX_DDL, CHECKIN_PHOTO_CHECKIN_INDEX_DDL, ...CUSTOMER_SEARCH_FAST_DDL]) {
+     try {
+       await db.$executeRawUnsafe(sql)
+       applied++
+--- a/src/lib/backup/catalog.ts
++++ b/src/lib/backup/catalog.ts
+@@ -23,7 +23,7 @@
+   /** datasets that must be selected (or already present) for a valid restore */
+   depends?: string[]
+   /** files (relative to process.cwd()) this dataset carries */
+-  files?: { dir: 'voice' | 'images'; via: 'VoiceFile' | 'CustomerImage' }[]
++  files?: { dir: 'voice' | 'images' | 'photo'; via: 'VoiceFile' | 'CustomerImage' | 'CheckinPhoto' }[]
+   desc: string
+ }
+ 
+@@ -61,9 +61,9 @@
+     desc: 'سوابق خرید مشتری و اقلام آن',
+   },
+   {
+-    key: 'visits', label: 'بازدیدها و سوابق', tables: ['Visit', 'Checkin', 'CheckinNoteVersion', 'PlannedVisit'],
++    key: 'visits', label: 'بازدیدها و سوابق', tables: ['Visit', 'Checkin', 'CheckinNoteVersion', 'PlannedVisit', 'PlannedVisitGroup', 'PlannedVisitGroupItem'],
+     depends: ['customers', 'users'],
+-    desc: 'چک‌این/چک‌اوت، ویزیت‌ها، تاریخچهٔ یادداشت گزارش و برنامه‌های بازدید',
++    desc: 'چک‌این/چک‌اوت، ویزیت‌ها، تاریخچهٔ یادداشت گزارش، برنامه‌های بازدید و برنامه‌ریزی‌های گروهی',
+   },
+   {
+     key: 'notes', label: 'یادداشت‌های مشتری', tables: ['CustomerNote'],
+@@ -73,13 +73,14 @@
+   {
+     // media carries BOTH the file bytes AND their DB link rows (VoiceFile
+     // + CustomerImage) — without the rows a restored file is an orphan.
+-    key: 'media', label: 'تصاویر و فایل‌های صوتی', tables: ['VoiceFile', 'CustomerImage'],
++    key: 'media', label: 'تصاویر و فایل‌های صوتی', tables: ['VoiceFile', 'CustomerImage', 'CheckinPhoto'],
+     files: [
+       { dir: 'voice', via: 'VoiceFile' },
+       { dir: 'images', via: 'CustomerImage' },
++      { dir: 'photo', via: 'CheckinPhoto' },
+     ],
+     depends: ['visits', 'notes', 'customers'],
+-    desc: 'فایل‌های صوتی گزارش‌ها + تصاویر پروندهٔ مشتری (بایت‌ها + ردیف‌های ارتباط DB)',
++    desc: 'فایل‌های صوتی گزارش‌ها + تصاویر پروندهٔ مشتری + تصاویر چک‌این/چک‌اوت (بایت‌ها + ردیف‌های ارتباط DB)',
+   },
+   {
+     key: 'settings', label: 'تنظیمات سیستم و اتصال هلو', tables: ['Config'],
+@@ -116,7 +117,7 @@
+   if (wanted.has('purchases')) out.purchases = await db.purchase.count()
+   if (wanted.has('visits')) out.visits = await db.visit.count() + await db.checkin.count() + await db.plannedVisit.count()
+   if (wanted.has('notes')) out.notes = await db.customerNote.count()
+-  if (wanted.has('media')) out.media = await db.voiceFile.count() + await db.customerImage.count()
++  if (wanted.has('media')) out.media = await db.voiceFile.count() + await db.customerImage.count() + await db.checkinPhoto.count()
+   if (wanted.has('settings')) out.settings = await db.config.count()
+   if (wanted.has('holoo-sync')) out['holoo-sync'] = await db.holooSyncState.count() + await db.holooSyncLog.count()
+   if (wanted.has('geo')) out.geo = await db.geoArea.count()
+--- a/src/lib/backup/create.ts
++++ b/src/lib/backup/create.ts
+@@ -11,6 +11,7 @@
+  *   data/<dataset>/<Model>.jsonl   one JSON row per line (ids preserved)
+  *   files/voice/<name>             the referenced voice files
+  *   files/images/<name>            the referenced gallery images
++ *   files/photo/<name>             the check-in/out photos (Phase 19)
+  *   meta/holoo.key                (settings dataset) the AES master key
+  *                                  the encrypted Holoo credentials need
+  */
+@@ -26,6 +27,7 @@
+ 
+ const VOICE_DIR = path.join(process.cwd(), 'uploads', 'voice')
+ const IMG_DIR = path.join(process.cwd(), 'uploads', 'images')
++const PHOTO_DIR = path.join(process.cwd(), 'uploads', 'photo')
+ 
+ type Tx = Record<string, { findMany: () => Promise<Record<string, unknown>[]> }>
+ 
+@@ -92,7 +94,7 @@
+           for (const r of rows) {
+             const fname = String(r.filename ?? r.path ?? '').split('/').pop() || ''
+             if (!/^[a-zA-Z0-9._-]+$/.test(fname) || fname.includes('..')) continue
+-            const dir = f.dir === 'voice' ? VOICE_DIR : IMG_DIR
++            const dir = f.dir === 'voice' ? VOICE_DIR : f.dir === 'photo' ? PHOTO_DIR : IMG_DIR
+             let bytes: Buffer
+             try {
+               bytes = await readFile(path.join(dir, fname))
+--- a/src/lib/backup/restore.ts
++++ b/src/lib/backup/restore.ts
+@@ -31,6 +31,7 @@
+ 
+ const VOICE_DIR = path.join(process.cwd(), 'uploads', 'voice')
+ const IMG_DIR = path.join(process.cwd(), 'uploads', 'images')
++const PHOTO_DIR = path.join(process.cwd(), 'uploads', 'photo')
+ 
+ export interface BackupManifest {
+   formatVersion: number
+@@ -248,7 +249,7 @@
+   const chosenFileDirs = new Set<string>()
+   for (const key of selected) {
+     for (const f of findDataset(key)?.files ?? []) chosenFileDirs.add(f.dir)
+-    if (key === 'media') { chosenFileDirs.add('voice'); chosenFileDirs.add('images') }
++    if (key === 'media') { chosenFileDirs.add('voice'); chosenFileDirs.add('images'); chosenFileDirs.add('photo') }
+   }
+ 
+   for (const key of ordered) {
+@@ -287,11 +288,11 @@
+   let skipped = 0
+   for (const [name, e] of byName) {
+     if (!name.startsWith('files/')) continue
+-    const dir = name.startsWith('files/voice/') ? 'voice' : 'images'
++    const dir = name.startsWith('files/voice/') ? 'voice' : name.startsWith('files/photo/') ? 'photo' : 'images'
+     if (!chosenFileDirs.has(dir)) { skipped++; continue }
+     const fname = name.split('/').pop() || ''
+     if (!/^[a-zA-Z0-9._-]+$/.test(fname) || fname.includes('..')) { skipped++; continue }
+-    const dest = path.join(dir === 'voice' ? VOICE_DIR : IMG_DIR, fname)
++    const dest = path.join(dir === 'voice' ? VOICE_DIR : dir === 'photo' ? PHOTO_DIR : IMG_DIR, fname)
+     try {
+       await mkdir(path.dirname(dest), { recursive: true })
+       await writeFile(dest, e.data)
+--- a/src/lib/customer-search-fields.ts
++++ b/src/lib/customer-search-fields.ts
+@@ -8,6 +8,16 @@
+  * Every field maps to REAL columns of the data model (Customer + the
+  * linked Holoo mirror ErpCustomer via LEFT JOIN) — nothing synthetic:
+  * fields that do not exist in the model are not listed.
++ *
++ * Phase 19 (v1.9.16-dev.14): the contact fields now ALSO search the
++ * Holoo mirror columns — the ErpCustomer row a real Holoo sync
++ * maintains carries the authoritative tel/mobile/address/mantagheh/
++ * city/ostan/zipCode while the MedPad Customer row may hold only what the
++ * rep typed (or nothing). Root cause proven on the dev.13 bundle: a
++ * customer whose phone/address exists ONLY in the mirror was invisible
++ * to search (10/10 mirror-only probes total=0). The exprs below close
++ * that gap; the stored-norm layer (customer-search-store.ts) grew the
++ * matching shadow columns so the fast engine covers them too.
+  */
+ export interface CustomerSearchFieldDef {
+   /** stable key used on the wire (fields=a,b) */
+@@ -27,12 +37,12 @@
+   { key: 'lastName', label: 'نام خانوادگی', exprs: ['c."lastName"'] },
+   { key: 'title', label: 'عنوان / نام شرکت', exprs: ['c."title"', 'c."specialty"'] },
+   { key: 'managerName', label: 'مدیر / مسئول', exprs: ['c."managerName"'] },
+-  { key: 'phone', label: 'موبایل / تلفن اصلی', exprs: ['c."phone"'], phone: true },
++  { key: 'phone', label: 'موبایل / تلفن اصلی', exprs: ['c."phone"', 'e."tel"', 'e."mobile"'], phone: true },
+   { key: 'phone2', label: 'تلفن ثابت', exprs: ['c."phone2"'], phone: true },
+-  { key: 'address', label: 'آدرس', exprs: ['c."address"', 'c."district"'] },
+-  { key: 'city', label: 'شهر', exprs: ['c."city"'] },
+-  { key: 'province', label: 'استان', exprs: ['c."province"'] },
+-  { key: 'postalCode', label: 'کد پستی', exprs: ['c."postalCode"'], phone: true },
++  { key: 'address', label: 'آدرس', exprs: ['c."address"', 'c."district"', 'e."address"', 'e."mantagheh"'] },
++  { key: 'city', label: 'شهر', exprs: ['c."city"', 'e."city"'] },
++  { key: 'province', label: 'استان', exprs: ['c."province"', 'e."ostan"'] },
++  { key: 'postalCode', label: 'کد پستی', exprs: ['c."postalCode"', 'e."zipCode"'], phone: true },
+   { key: 'code', label: 'کد مشتری (هلو)', exprs: ['c."erpCode"', 'e."code"'], phone: true },
+   { key: 'sarfasl', label: 'کد سرفصل هلو', exprs: ['e."bedSarfasl"', 'e."besSarfasl"'], phone: true },
+   { key: 'nationalId', label: 'کد ملی', exprs: ['e."nationalId"'], phone: true },
+@@ -41,6 +51,14 @@
+ 
+ export const CUSTOMER_SEARCH_FIELD_KEYS: string[] = CUSTOMER_SEARCH_FIELDS.map((f) => f.key)
+ 
++/** Phase 19 — the documented UI default: name + lastName. The tab, the
++ * results page and the visit picker all start from THIS list (the user
++ * opts into the wider fields explicitly — mission: «فیلدهای جستجو…
++ * پیش‌فرض نام و نام خانوادگی»). The SERVER keeps its own documented
++ * default (fields param absent → ALL fields) so API callers relying on
++ * the old behavior are untouched. */
++export const DEFAULT_SEARCH_FIELDS: string[] = ['name', 'lastName']
++
+ export const CUSTOMER_SEARCH_FIELD_LABELS: Record<string, string> = Object.fromEntries(
+   CUSTOMER_SEARCH_FIELDS.map((f) => [f.key, f.label]),
+ )
+--- a/src/lib/customer-search-store.ts
++++ b/src/lib/customer-search-store.ts
+@@ -12,7 +12,9 @@
+  * WHAT: the SAME fold policy, applied ONCE AT WRITE TIME into stored
+  * shadow columns:
+  *   Customer    : 13 norm text columns + 4 digits columns
+- *   ErpCustomer :  5 norm text columns + 5 digits columns
++ *   ErpCustomer : 12 norm text columns + 8 digits columns (Phase 19:
++ *                 tel/mobile/address/mantagheh/city/ostan/zipCode joined
++ *                 the 5 Holoo-account columns of Phase 18)
+  * maintained by AFTER INSERT / AFTER UPDATE OF <source columns> triggers
+  * (they fire for EVERY writer — Prisma, raw SQL, the app API, Holoo sync —
+  * because they live in the database, not in app code), plus an idempotent
+@@ -47,7 +49,7 @@
+ /** The stored-column layer version — surfaced by the search routes as
+  *  `engine` (additive evidence field; the search POLICY version stays
+  *  '15.7.1' — the wire contract is unchanged). */
+-export const SEARCH_STORE_VERSION = '18.1'
++export const SEARCH_STORE_VERSION = '19.1'
+ 
+ // ── the column maps (source column → stored norm/digits column) ──────────
+ // Customer text norms: the 13 searchable source columns of Customer.
+@@ -75,13 +77,22 @@
+   ['postalCode', 'digitsPostalCode'],
+   ['erpCode', 'digitsErpCode'],
+ ]
+-// ErpCustomer: every searched expr of the Holoo mirror is phone-style.
++// ErpCustomer: the 5 Holoo-account columns of Phase 18 …
+ const ERP_TEXT: ReadonlyArray<readonly [string, string]> = [
+   ['code', 'normCode'],
+   ['bedSarfasl', 'normBedSarfasl'],
+   ['besSarfasl', 'normBesSarfasl'],
+   ['nationalId', 'normNationalId'],
+   ['economicId', 'normEconomicId'],
++  // … plus the 7 Phase-19 contact-mirror columns (the root-cause fix:
++  // the values a real Holoo sync leaves ONLY on the mirror row).
++  ['tel', 'normTel'],
++  ['mobile', 'normMobile'],
++  ['address', 'normAddress'],
++  ['mantagheh', 'normMantagheh'],
++  ['city', 'normCity'],
++  ['ostan', 'normOstan'],
++  ['zipCode', 'normZipCode'],
+ ]
+ const ERP_DIGITS: ReadonlyArray<readonly [string, string]> = [
+   ['code', 'digitsCode'],
+@@ -89,6 +100,9 @@
+   ['besSarfasl', 'digitsBesSarfasl'],
+   ['nationalId', 'digitsNationalId'],
+   ['economicId', 'digitsEconomicId'],
++  ['tel', 'digitsTel'],
++  ['mobile', 'digitsMobile'],
++  ['zipCode', 'digitsZipCode'],
+ ]
+ 
+ /** the norm assignments of one table's trigger body, over NEW.<col> */
+@@ -103,7 +117,10 @@
+   return sets.join(', ')
+ }
+ 
+-/** one table's full DDL: ALTERs + INSERT trigger + UPDATE-OF trigger */
++/** one table's full DDL: ALTERs + INSERT trigger + UPDATE-OF trigger.
++ * Phase 19: each trigger is DROPped first then re-CREATEd — an upgraded
++ * database must pick up the NEW body (IF NOT EXISTS alone would keep
++ * the Phase-18 body forever and let the new shadow columns go stale). */
+ function tableDdl(
+   table: 'Customer' | 'ErpCustomer',
+   text: ReadonlyArray<readonly [string, string]>,
+@@ -115,8 +132,10 @@
+   const sets = triggerSets(table, text, digits)
+   return [
+     ...alters,
+-    `CREATE TRIGGER IF NOT EXISTS "${table}_norm_ins" AFTER INSERT ON "${table}" BEGIN UPDATE "${table}" SET ${sets} WHERE "id" = NEW."id"; END`,
+-    `CREATE TRIGGER IF NOT EXISTS "${table}_norm_upd" AFTER UPDATE OF ${sourceCols} ON "${table}" BEGIN UPDATE "${table}" SET ${sets} WHERE "id" = NEW."id"; END`,
++    `DROP TRIGGER IF EXISTS "${table}_norm_ins"`,
++    `CREATE TRIGGER "${table}_norm_ins" AFTER INSERT ON "${table}" BEGIN UPDATE "${table}" SET ${sets} WHERE "id" = NEW."id"; END`,
++    `DROP TRIGGER IF EXISTS "${table}_norm_upd"`,
++    `CREATE TRIGGER "${table}_norm_upd" AFTER UPDATE OF ${sourceCols} ON "${table}" BEGIN UPDATE "${table}" SET ${sets} WHERE "id" = NEW."id"; END`,
+   ]
+ }
+ 
+@@ -154,18 +173,20 @@
+ 
+ /** The stored norm columns per searchable expression — the engine's fast
+  *  WHERE is compiled from THIS map (keys = the wire field keys). NULL for
+- *  fields whose fast path is absent (none today — every expr is stored). */
++ *  fields whose fast path is absent (none today — every expr is stored).
++ * Phase 19: the contact fields include the ErpCustomer mirror columns
++ * (e.tel/e.mobile/e.address/e.mantagheh/e.city/e.ostan/e.zipCode). */
+ export const FAST_COLS: Record<string, { norm: string[]; digits: string[] }> = {
+   name: { norm: ['c."normName"'], digits: [] },
+   lastName: { norm: ['c."normLastName"'], digits: [] },
+   title: { norm: ['c."normTitle"', 'c."normSpecialty"'], digits: [] },
+   managerName: { norm: ['c."normManagerName"'], digits: [] },
+-  phone: { norm: ['c."normPhone"'], digits: ['c."digitsPhone"'] },
++  phone: { norm: ['c."normPhone"', 'e."normTel"', 'e."normMobile"'], digits: ['c."digitsPhone"', 'e."digitsTel"', 'e."digitsMobile"'] },
+   phone2: { norm: ['c."normPhone2"'], digits: ['c."digitsPhone2"'] },
+-  address: { norm: ['c."normAddress"', 'c."normDistrict"'], digits: [] },
+-  city: { norm: ['c."normCity"'], digits: [] },
+-  province: { norm: ['c."normProvince"'], digits: [] },
+-  postalCode: { norm: ['c."normPostalCode"'], digits: ['c."digitsPostalCode"'] },
++  address: { norm: ['c."normAddress"', 'c."normDistrict"', 'e."normAddress"', 'e."normMantagheh"'], digits: [] },
++  city: { norm: ['c."normCity"', 'e."normCity"'], digits: [] },
++  province: { norm: ['c."normProvince"', 'e."normOstan"'], digits: [] },
++  postalCode: { norm: ['c."normPostalCode"', 'e."normZipCode"'], digits: ['c."digitsPostalCode"', 'e."digitsZipCode"'] },
+   code: { norm: ['c."normErpCode"', 'e."normCode"'], digits: ['c."digitsErpCode"', 'e."digitsCode"'] },
+   sarfasl: { norm: ['e."normBedSarfasl"', 'e."normBesSarfasl"'], digits: ['e."digitsBedSarfasl"', 'e."digitsBesSarfasl"'] },
+   nationalId: { norm: ['e."normNationalId"'], digits: ['e."digitsNationalId"'] },
+@@ -185,15 +206,18 @@
+  *  the equivalence tests A/B-compare both paths). The probe is cached per
+  *  process — the boot migration installs the layer before the server
+  *  accepts its first search request, so the cache can never go stale in a
+- *  live process. */
++ *  live process. Phase 19: the probe ALSO requires the mirror shadow
++ *  columns (normTel on ErpCustomer) — a dev.13 database whose ALTERs
++ *  somehow failed must fall back to legacy, which still searches the
++ *  mirror exprs inline (identical results, slower). */
+ export async function fastLayerOk(db: RawDb): Promise<boolean> {
+   if (process.env.MEDPAD_SEARCH_LEGACY === '1') return false
+   if (layerCache !== null) return layerCache
+   try {
+-    const rows = await db.$queryRawUnsafe<Array<{ c: number; e: number }>>(
+-      `SELECT (SELECT COUNT(*) FROM pragma_table_info('Customer') WHERE name='normName') AS c, (SELECT COUNT(*) FROM pragma_table_info('ErpCustomer') WHERE name='normCode') AS e`,
++    const rows = await db.$queryRawUnsafe<Array<{ c: number; e: number; m: number }>>(
++      `SELECT (SELECT COUNT(*) FROM pragma_table_info('Customer') WHERE name='normName') AS c, (SELECT COUNT(*) FROM pragma_table_info('ErpCustomer') WHERE name='normCode') AS e, (SELECT COUNT(*) FROM pragma_table_info('ErpCustomer') WHERE name='normTel') AS m`,
+     )
+-    layerCache = (rows[0]?.c ?? 0) > 0 && (rows[0]?.e ?? 0) > 0
++    layerCache = (rows[0]?.c ?? 0) > 0 && (rows[0]?.e ?? 0) > 0 && (rows[0]?.m ?? 0) > 0
+   } catch {
+     layerCache = false // any probe failure → the legacy engine (same results)
+   }
+--- a/src/lib/search-state.ts
++++ b/src/lib/search-state.ts
+@@ -12,7 +12,7 @@
+  * not outlive the session. All reads/writes are guarded (SSR/private-mode
+  * safe). A tiny schema version invalidates stale shapes silently.
+  */
+-import { CUSTOMER_SEARCH_FIELD_KEYS } from './customer-search-fields'
++import { CUSTOMER_SEARCH_FIELD_KEYS, DEFAULT_SEARCH_FIELDS } from './customer-search-fields'
+ 
+ export const SEARCH_STATE_KEY = 'medpad.custSearchState.v1'
+ 
+@@ -38,7 +38,7 @@
+ 
+ export const DEFAULT_SEARCH_STATE: CustSearchState = {
+   query: '',
+-  fields: [...CUSTOMER_SEARCH_FIELD_KEYS],
++  fields: [...DEFAULT_SEARCH_FIELDS],
+   fType: 'all',
+   fActive: 'all',
+   fEmp: 'all',
+@@ -62,7 +62,7 @@
+       : []
+     return {
+       query: typeof s.query === 'string' ? s.query : '',
+-      fields: fields.length ? [...new Set(fields)] : [...CUSTOMER_SEARCH_FIELD_KEYS],
++      fields: fields.length ? [...new Set(fields)] : [...DEFAULT_SEARCH_FIELDS],
+       fType: typeof s.fType === 'string' ? s.fType : 'all',
+       fActive: typeof s.fActive === 'string' ? s.fActive : 'all',
+       fEmp: typeof s.fEmp === 'string' ? s.fEmp : 'all',
+--- a/src/lib/types.ts
++++ b/src/lib/types.ts
+@@ -52,6 +52,8 @@
+   // mission 12 / item 9 — every recording of the event (ordered); the panel
+   // renders one AudioPlayer per file. Legacy events fall back to voicePath.
+   voiceFiles?: { id: string; path: string }[]
++  /** Phase 19 — the event's check-in/out photos (panel display). */
++  photos?: { id: string; path: string; mime: string }[]
+ }
+ 
+ // phase 2 / §2 — one append-only entry of a report's edit history
+--- /dev/null
++++ b/src/app/api/app/plans/search/route.ts
+@@ -0,0 +1,183 @@
++import { NextRequest, NextResponse } from 'next/server'
++import { db } from '@/lib/db'
++import { appEmployee } from '@/lib/auth'
++import { normalizeSearchText, sqlNormExpr } from '@/lib/customer-search-fold'
++import { localDayKey } from '@/lib/planned-visit'
++
++/**
++ * Phase 19 (v1.9.16-dev.14, mission item 4) — the app's PLANS SEARCH.
++ *
++ * GET /api/app/plans/search
++ *   ?q=<phrase>          the search phrase (Persian-normalized server-side)
++ *   &page=1               1-based page
++ *   &pageSize=25          25/50/100
++ *   (&status=… optional plan-status filter — same vocabulary as the
++ *    plans list route)
++ *
++ * Why a DEDICATED endpoint: the plans list route answers a DAY WINDOW;
++ * searching would otherwise require the app to fetch every day's page
++ * and filter locally — exactly the "local full fetch" the mission
++ * forbids. This route answers the phrase against the employee's OWN
++ * plans in ONE paginated query.
++ *
++ * Authorization + privacy (the standing G-1/G-4 model):
++ *  * identity comes ONLY from the app token; the where-clause is pinned
++ *    to the authenticated employee — a client employeeId is not read;
++ *  * the phrase matches the plan's note OR the customer's name — but a
++ *    customer who is NOT currently assigned to this employee is NEVER
++ *    name-matched (their plans still belong to the schedule, but their
++ *    identity must not leak through a search probe); their rows are
++ *    returned with the masked customer object, exactly like the list
++ *    route (name/lastName/address/phone null, assigned:false).
++ *  * the customer-name match runs on the STORED normName shadow column
++ *    (the Phase-18 layer — the same fold policy as normalizeSearchText,
++ *    by construction); when the layer is absent on a not-yet-migrated
++ *    database the identical inline chain is compiled instead (same
++ *    results — the established equivalence).
++ *
++ * Ordering: scheduledAt DESC (newest/upcoming first), id as the
++ * deterministic tie-breaker. Times and mirrors are precomputed exactly
++ * like the plans list route — the app never does timezone math.
++ */
++const PAGE_SIZES = [25, 50, 100] as const
++
++interface PlanRow {
++  id: string
++  customerId: string
++  scheduledAt: Date
++  durationMin: number
++  priority: string
++  status: string
++  note: string | null
++  visitId: string | null
++  cnt: bigint | number
++}
++
++export async function GET(req: NextRequest) {
++  const emp = await appEmployee(req)
++  if (!emp) return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++
++  const sp = req.nextUrl.searchParams
++  const raw = sp.get('q') ?? ''
++  const normalizedQ = normalizeSearchText(raw)
++  if (!normalizedQ) {
++    return NextResponse.json({ ok: false, error: 'عبارت جستجو خالی است' }, { status: 400 })
++  }
++
++  let page = Math.trunc(Number(sp.get('page') ?? 1))
++  if (!Number.isFinite(page) || page < 1) page = 1
++  let pageSize = Math.trunc(Number(sp.get('pageSize') ?? 25))
++  if (!PAGE_SIZES.includes(pageSize as (typeof PAGE_SIZES)[number])) pageSize = 25
++
++  const status = sp.get('status')
++
++  // the employee's CURRENT assignments — the only matchable/visible names
++  const assigned = await db.assignment.findMany({
++    where: { employeeId: emp.id },
++    select: { customerId: true },
++  })
++  const assignedIds = assigned.map((a) => a.customerId)
++  const inMarks = assignedIds.length ? assignedIds.map(() => '?').join(',') : 'NULL'
++
++  // the name match expression: the STORED norm column when the layer is
++  // present, the identical inline chain otherwise (same fold module)
++  const [hasNorm] = await db.$queryRawUnsafe<Array<{ c: number }>>(
++    `SELECT COUNT(*) AS c FROM pragma_table_info('Customer') WHERE name='normName'`,
++  )
++  const nameExpr = (hasNorm?.c ?? 0) > 0 ? `c."normName"` : sqlNormExpr(`c."name"`)
++
++  const t0 = Date.now()
++  const like = `%${normalizedQ}%`
++  const whereSql =
++    `p."employeeId" = ?` +
++    (status ? ` AND p."status" = ?` : '') +
++    ` AND (( ${sqlNormExpr('p."note"')} LIKE ? )` +
++    ` OR (c."id" IS NOT NULL AND (CASE WHEN c."id" IN (${inMarks}) THEN ${nameExpr} ELSE NULL END) LIKE ?))`
++
++  const bind = (pg: number): Array<string | number> =>
++    status
++      ? [emp.id, status, like, ...assignedIds, like, pageSize, (pg - 1) * pageSize]
++      : [emp.id, like, ...assignedIds, like, pageSize, (pg - 1) * pageSize]
++
++  const runPage = async (pg: number): Promise<PlanRow[]> =>
++    (await db.$queryRawUnsafe<PlanRow[]>(
++      `SELECT p."id", p."customerId", p."scheduledAt", p."durationMin", p."priority", p."status", p."note", p."visitId", COUNT(*) OVER() AS "cnt"
++       FROM "PlannedVisit" p LEFT JOIN "Customer" c ON c."id" = p."customerId"
++       WHERE ${whereSql}
++       ORDER BY p."scheduledAt" DESC, p."id" DESC
++       LIMIT ? OFFSET ?`,
++      ...bind(pg),
++    )) as PlanRow[]
++
++  let rows = await runPage(page)
++  const total = rows.length ? Number(rows[0].cnt) : 0
++  const pages = Math.max(1, Math.ceil(total / pageSize))
++  if (!rows.length && page > 1) {
++    // the clamp contract: an over-large page returns the LAST valid page
++    page = pages
++    rows = await runPage(page)
++  }
++
++  // hydrate the customer objects (masked for unassigned — same model as
++  // the plans list route)
++  const custIds = [...new Set(rows.map((r) => r.customerId))]
++  const customers = custIds.length
++    ? await db.customer.findMany({
++        where: { id: { in: custIds } },
++        select: { id: true, name: true, lastName: true, type: true, address: true, phone: true },
++      })
++    : []
++  const custById = new Map(customers.map((c) => [c.id, c]))
++  const visitIds = rows.map((r) => r.visitId).filter((v): v is string => !!v)
++  const visits = visitIds.length
++    ? await db.visit.findMany({
++        where: { id: { in: visitIds } },
++        select: { id: true, startAt: true, open: true },
++      })
++    : []
++  const visitById = new Map(visits.map((v) => [v.id, v]))
++
++  const now = new Date()
++  const p2 = (n: number) => String(n).padStart(2, '0')
++  const timeLocal = (d: Date) => `${p2(d.getHours())}:${p2(d.getMinutes())}`
++
++  const plans = rows.map((r) => {
++    const c = custById.get(r.customerId)
++    const assignedNow = assignedIds.includes(r.customerId)
++    const v = r.visitId ? visitById.get(r.visitId) : null
++    return {
++      id: r.id,
++      customerId: r.customerId,
++      scheduledAt: r.scheduledAt.toISOString(),
++      dayKey: localDayKey(r.scheduledAt),
++      timeLocal: timeLocal(r.scheduledAt),
++      durationMin: r.durationMin,
++      priority: r.priority,
++      status: r.status,
++      note: r.note,
++      visitId: r.visitId,
++      visitStartLocal: v ? timeLocal(v.startAt) : null,
++      visitOpen: v ? v.open : false,
++      overdue: r.status === 'scheduled' && r.scheduledAt.getTime() < now.getTime(),
++      customer: assignedNow && c
++        ? {
++            id: c.id, name: c.name, lastName: c.lastName, type: c.type,
++            address: c.address, phone: c.phone, assigned: true,
++          }
++        : { id: r.customerId, name: null, lastName: null, type: null, address: null, phone: null, assigned: false },
++    }
++  })
++
++  return NextResponse.json({
++    ok: true,
++    plans,
++    total,
++    page,
++    pages,
++    pageSize,
++    truncated: page * pageSize < total,
++    normalizedQ,
++    dbMs: Date.now() - t0,
++    serverTime: now.toISOString(),
++  })
++}
+--- /dev/null
++++ b/src/app/api/planned-visits/bulk/route.ts
+@@ -0,0 +1,138 @@
++import { NextResponse } from 'next/server'
++import { db } from '@/lib/db'
++import { isAdmin, getConfig } from '@/lib/auth'
++import { writeAudit } from '@/lib/audit'
++import { notifyEmployee } from '@/lib/notify'
++import { isDuplicatePlan, withScheduledAtLocal } from '@/lib/planned-visit'
++import { validatePlanGroupInput } from '@/lib/planned-visit-group'
++
++/**
++ * Phase 19 (v1.9.16-dev.14, mission item 2) — GROUP planning: create the
++ * SAME plan for MANY customers in one atomic operation.
++ *
++ * POST /api/planned-visits/bulk
++ *   { title, employeeId, customerIds: string[], scheduledAt,
++ *     durationMin?, priority?, note? }
++ *
++ * Semantics (deliberate, mirrors the single-create contract):
++ *  * one PlannedVisitGroup row + one PlannedVisitGroupItem RELATION row
++ *    per (group, customer);
++ *  * an item whose employee+customer+exact-timestamp plan already exists
++ *    (still scheduled) is materialized as status='skipped_duplicate' —
++ *    the SAME 409-equivalent guard the single path applies, but batch
++ *    mode skips instead of failing the whole request;
++ *  * every OTHER customer gets a real 'scheduled' PlannedVisit
++ *    (identical fields to a single plan: status starts scheduled,
++ *    createdById, note, priority, duration);
++ *  * every created plan notifies its rep (stable eventKey on the plan
++ *    id — the single-create contract, per plan, never per group);
++ *  * the whole operation runs in ONE Prisma transaction — a mid-batch
++ *    failure leaves NO half group behind.
++ *
++ * ADMIN-ONLY, like every planned-visits write.
++ */
++export async function POST(req: Request) {
++  if (!(await isAdmin())) {
++    return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  }
++  const body = await req.json().catch(() => null)
++  const { error, fields } = await validatePlanGroupInput(body)
++  if (error || !fields) {
++    return NextResponse.json({ ok: false, error: error || 'اطلاعات ناقص است' }, { status: 400 })
++  }
++
++  const createdById = await getConfig('adminUser', 'admin')
++
++  // pre-compute the duplicate set (outside the transaction — read-only)
++  const dupSet = new Set<string>()
++  for (const customerId of fields.customerIds) {
++    if (await isDuplicatePlan(fields.employeeId, customerId, fields.scheduledAt)) {
++      dupSet.add(customerId)
++    }
++  }
++
++  const result = await db.$transaction(async (tx) => {
++    const group = await tx.plannedVisitGroup.create({
++      data: {
++        title: fields.title,
++        employeeId: fields.employeeId,
++        scheduledAt: fields.scheduledAt,
++        durationMin: fields.durationMin,
++        priority: fields.priority,
++        note: fields.note,
++        createdById,
++      },
++    })
++    const items: Array<{ customerId: string; status: string; plannedVisitId: string | null }> = []
++    for (const customerId of fields.customerIds) {
++      if (dupSet.has(customerId)) {
++        const item = await tx.plannedVisitGroupItem.create({
++          data: {
++            groupId: group.id,
++            customerId,
++            status: 'skipped_duplicate',
++            errorReason: 'برنامهٔ یکسان (کارمند، مشتری و زمان) از قبل ثبت شده است',
++          },
++        })
++        items.push({ customerId, status: item.status, plannedVisitId: null })
++        continue
++      }
++      const plan = await tx.plannedVisit.create({
++        data: {
++          employeeId: fields.employeeId,
++          customerId,
++          scheduledAt: fields.scheduledAt,
++          durationMin: fields.durationMin,
++          priority: fields.priority,
++          note: fields.note,
++          status: 'scheduled',
++          createdById,
++        },
++      })
++      const item = await tx.plannedVisitGroupItem.create({
++        data: { groupId: group.id, customerId, plannedVisitId: plan.id, status: 'created' },
++      })
++      items.push({ customerId, status: item.status, plannedVisitId: plan.id })
++    }
++    return { group, items }
++  })
++
++  // audit + notifications (outside the transaction — best-effort, never
++  // rolls the plans back; the same order the single-create path uses)
++  await writeAudit({
++    action: 'plannedvisitgroup.create',
++    targetType: 'PlannedVisitGroup',
++    targetId: result.group.id,
++    detail: `برنامه‌ریزی گروهی «${fields.title}» برای ${fields.customerIds.length} مشتری — ${fields.scheduledAt.toISOString()}`,
++  })
++  const customerNameById = new Map(
++    (await db.customer.findMany({
++      where: { id: { in: fields.customerIds } },
++      select: { id: true, name: true },
++    })).map((c) => [c.id, c.name]),
++  )
++  for (const item of result.items) {
++    if (!item.plannedVisitId) continue
++    await notifyEmployee({
++      employeeId: fields.employeeId,
++      kind: 'plan',
++      title: 'برنامهٔ بازدید جدید',
++      body: `بازدید «${customerNameById.get(item.customerId) ?? 'مشتری'}» (برنامهٔ گروهی «${fields.title}») ثبت شد.`,
++      customerId: item.customerId,
++      eventKey: `plan-create:${item.plannedVisitId}`,
++      entityType: 'plan',
++      entityId: item.plannedVisitId,
++    })
++  }
++
++  return NextResponse.json(
++    {
++      ok: true,
++      group: { ...result.group, scheduledAtLocal: withScheduledAtLocal(result.group).scheduledAtLocal },
++      created: result.items.filter((i) => i.status === 'created').length,
++      skippedDuplicates: result.items.filter((i) => i.status === 'skipped_duplicate').length,
++      total: result.items.length,
++    },
++    { status: 201 },
++  )
++}
+--- /dev/null
++++ b/src/app/api/planned-visits/groups/[id]/route.ts
+@@ -0,0 +1,91 @@
++import { NextResponse } from 'next/server'
++import { db } from '@/lib/db'
++import { isAdmin } from '@/lib/auth'
++import { writeAudit } from '@/lib/audit'
++import { notifyEmployee } from '@/lib/notify'
++import { PLAN_GROUP_SELECT } from '@/lib/planned-visit-group'
++import { withScheduledAtLocal } from '@/lib/planned-visit'
++
++/**
++ * Phase 19 (v1.9.16-dev.14, mission item 2) — DELETE a group plan
++ * (the admin's "reversible planning" lever).
++ *
++ * DELETE /api/planned-visits/groups/[id]
++ *
++ * Semantics (conservative, the planned-visit status model preserved):
++ *  * every materialized plan that is STILL OPEN (scheduled or
++ *    needs_reschedule — never done, never already-cancelled) is set to
++ *    'cancelled' — the SAME terminal state the single-cancel endpoint
++ *    uses, with its audit line + rep notification;
++ *  * the group + its relation items are then deleted (cascade);
++ *  * done/cancelled plans keep their row (history is never rewritten) —
++ *    they simply lose their group anchor, exactly as before Phase 19.
++ * ADMIN-ONLY.
++ */
++export async function DELETE(req: Request, { params }: { params: Promise<{ id: string }> }) {
++  if (!(await isAdmin())) {
++    return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  }
++  const { id } = await params
++  const group = await db.plannedVisitGroup.findUnique({ where: { id }, select: PLAN_GROUP_SELECT })
++  if (!group) {
++    return NextResponse.json({ ok: false, error: 'برنامه‌ریزی گروهی پیدا نشد' }, { status: 404 })
++  }
++
++  const planIds = group.items.map((i) => i.plannedVisitId).filter((v): v is string => !!v)
++  const plans = planIds.length
++    ? await db.plannedVisit.findMany({ where: { id: { in: planIds } }, select: { id: true, status: true } })
++    : []
++  const openPlanIds = plans.filter((p) => p.status === 'scheduled' || p.status === 'needs_reschedule').map((p) => p.id)
++
++  let cancelled = 0
++  await db.$transaction(async (tx) => {
++    for (const planId of openPlanIds) {
++      await tx.plannedVisit.update({ where: { id: planId }, data: { status: 'cancelled' } })
++      cancelled += 1
++    }
++    // detach the relation rows' plan links first (FK safety), then drop the group
++    await tx.plannedVisitGroupItem.updateMany({
++      where: { groupId: id, plannedVisitId: { not: null } },
++      data: { plannedVisitId: null },
++    })
++    await tx.plannedVisitGroup.delete({ where: { id } })
++  })
++
++  await writeAudit({
++    action: 'plannedvisitgroup.delete',
++    targetType: 'PlannedVisitGroup',
++    targetId: id,
++    detail: `حذف برنامه‌ریزی گروهی «${group.title}» — ${cancelled} برنامهٔ باز لغو شد`,
++  })
++  for (const planId of openPlanIds) {
++    await notifyEmployee({
++      employeeId: group.employeeId,
++      kind: 'plan',
++      title: 'لغو برنامهٔ بازدید گروهی',
++      body: `برنامهٔ بازدید گروهی «${group.title}» لغو شد.`,
++      eventKey: `plan-cancel:${planId}`,
++      entityType: 'plan',
++      entityId: planId,
++    })
++  }
++
++  return NextResponse.json({
++    ok: true,
++    deleted: true,
++    cancelledPlans: cancelled,
++    group: withScheduledAtLocal(group),
++  })
++}
++
++export async function GET(req: Request, { params }: { params: Promise<{ id: string }> }) {
++  if (!(await isAdmin())) {
++    return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  }
++  const { id } = await params
++  const group = await db.plannedVisitGroup.findUnique({ where: { id }, select: PLAN_GROUP_SELECT })
++  if (!group) {
++    return NextResponse.json({ ok: false, error: 'برنامه‌ریزی گروهی پیدا نشد' }, { status: 404 })
++  }
++  return NextResponse.json({ ok: true, group: withScheduledAtLocal(group) })
++}
+--- /dev/null
++++ b/src/app/api/planned-visits/groups/route.ts
+@@ -0,0 +1,78 @@
++import { NextResponse } from 'next/server'
++import { db } from '@/lib/db'
++import { isAdmin } from '@/lib/auth'
++import {
++  PLAN_GROUP_LIST_LIMIT,
++  PLAN_GROUP_SELECT,
++  type PlanGroupStats,
++} from '@/lib/planned-visit-group'
++import { withScheduledAtLocal } from '@/lib/planned-visit'
++
++/**
++ * Phase 19 (v1.9.16-dev.14, mission item 2) — the group-planning LIST.
++ *
++ * GET /api/planned-visits/groups
++ *   ?limit=50          (1..100, default 50 — newest first)
++ *   ?employeeId=<id>   only this rep's groups
++ *
++ * Every group row carries its items (customer summary + which plan was
++ * materialized) and the aggregated progress stats:
++ *   total              items in the group
++ *   created            plans actually materialized
++ *   skipped            exact-duplicate guards skipped
++ *   plansDone          of the materialized plans: linked to a real visit
++ *   plansCancelled     … cancelled
++ *   plansOpen          … still scheduled / needs_reschedule
++ * ADMIN-ONLY.
++ */
++export async function GET(req: Request) {
++  if (!(await isAdmin())) {
++    return NextResponse.json({ ok: false, error: 'unauthorized' }, { status: 401 })
++  }
++  const url = new URL(req.url)
++  const employeeId = url.searchParams.get('employeeId')
++  let limit = Number(url.searchParams.get('limit') ?? 50)
++  if (!Number.isFinite(limit) || limit < 1) limit = 50
++  limit = Math.min(PLAN_GROUP_LIST_LIMIT, Math.trunc(limit))
++
++  const groups = await db.plannedVisitGroup.findMany({
++    where: employeeId ? { employeeId } : undefined,
++    select: PLAN_GROUP_SELECT,
++    orderBy: { createdAt: 'desc' },
++    take: limit,
++  })
++
++  // the plans of these groups — ONE query, grouped in memory (no N+1)
++  const planIds = groups.flatMap((g) => g.items.map((i) => i.plannedVisitId).filter((v): v is string => !!v))
++  const plans = planIds.length
++    ? await db.plannedVisit.findMany({
++        where: { id: { in: planIds } },
++        select: { id: true, status: true },
++      })
++    : []
++  const planStatusById = new Map(plans.map((p) => [p.id, p.status]))
++
++  const out = groups.map((g) => {
++    const stats: PlanGroupStats = {
++      total: g.items.length,
++      created: 0,
++      skipped: 0,
++      plansDone: 0,
++      plansCancelled: 0,
++      plansOpen: 0,
++    }
++    for (const item of g.items) {
++      if (item.status === 'created') stats.created += 1
++      else stats.skipped += 1
++      if (item.plannedVisitId) {
++        const st = planStatusById.get(item.plannedVisitId)
++        if (st === 'done') stats.plansDone += 1
++        else if (st === 'cancelled') stats.plansCancelled += 1
++        else if (st === 'scheduled' || st === 'needs_reschedule') stats.plansOpen += 1
++      }
++    }
++    return { ...withScheduledAtLocal(g), stats }
++  })
++
++  return NextResponse.json({ ok: true, groups: out, total: out.length, limit })
++}
+--- /dev/null
++++ b/src/lib/checkin-photo.ts
+@@ -0,0 +1,104 @@
++import { writeFile, unlink, mkdir } from 'fs/promises'
++import path from 'path'
++
++/**
++ * Phase 19 (v1.9.16-dev.14, mission item 3) — CHECK-IN / CHECK-OUT PHOTOS.
++ *
++ * The app may attach ZERO OR MORE images to a check-in or check-out event
++ * (multipart parts named `photo`, alongside the existing `voice` parts).
++ * The server validates every part, stores the bytes under
++ * uploads/photo/ and creates one CheckinPhoto row per accepted file —
++ * the SAME relation pattern VoiceFile uses (one row per file, in order).
++ *
++ * VALIDATION (server-side, never trusted from the client):
++ *  * content type: image/jpeg | image/png | image/webp (the app sends
++ *    exactly what it compressed; anything else is rejected 415 with the
++ *    Persian reason — the WHOLE request is rejected, not silently
++ *    trimmed: the rep must see what actually happened);
++ *  * per-file size: 1 byte … 10 MB (the app downscales before upload —
++ *    10 MB is the generous ceiling for full-resolution manual picks);
++ *  * count: 0 … 6 per event.
++ *
++ * MIGRATION SAFETY (the mission's reversible constraint):
++ *  * the UP DDL is purely ADDITIVE (one new table + its indexes,
++ *    IF NOT EXISTS) — nothing existing is touched;
++ *  * the documented DOWN path (CHECKIN_PHOTO_DOWN_DDL) drops the table;
++ *    the files under uploads/photo/ are ordinary files, removed the same
++ *    way voice files would be (an admin deleting the dataset's media);
++ *  * the Checkin FK is CASCADE — deleting a check-in row removes its
++ *    photo rows; the FILES are cleaned by the existing orphan-sweep
++ *    pattern (never auto-deleted, same standing policy as voice).
++ */
++
++export const CHECKIN_PHOTO_MAX_COUNT = 6
++export const CHECKIN_PHOTO_MAX_BYTES = 10 * 1024 * 1024
++export const CHECKIN_PHOTO_MIME = new Set(['image/jpeg', 'image/png', 'image/webp'])
++
++/** The UP path — boot-idempotent, byte-compatible with `prisma db push`. */
++export const CHECKIN_PHOTO_DDL = `CREATE TABLE IF NOT EXISTS "CheckinPhoto" (
++  "id" TEXT NOT NULL PRIMARY KEY,
++  "checkinId" TEXT NOT NULL,
++  "path" TEXT NOT NULL,
++  "seq" INTEGER NOT NULL DEFAULT 0,
++  "mime" TEXT NOT NULL,
++  "sizeBytes" INTEGER NOT NULL,
++  "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
++  CONSTRAINT "CheckinPhoto_checkinId_fkey" FOREIGN KEY ("checkinId") REFERENCES "Checkin" ("id") ON DELETE CASCADE ON UPDATE CASCADE
++)`
++export const CHECKIN_PHOTO_PATH_INDEX_DDL =
++  'CREATE UNIQUE INDEX IF NOT EXISTS "CheckinPhoto_path_key" ON "CheckinPhoto"("path")'
++export const CHECKIN_PHOTO_CHECKIN_INDEX_DDL =
++  'CREATE INDEX IF NOT EXISTS "CheckinPhoto_checkinId_idx" ON "CheckinPhoto"("checkinId")'
++
++/** The REVERSIBLE path (documented, never auto-run). */
++export const CHECKIN_PHOTO_DOWN_DDL = ['DROP TABLE IF EXISTS "CheckinPhoto"'] as const
++
++export const PHOTO_DIR = path.join(process.cwd(), 'uploads', 'photo')
++
++export interface SavedPhoto {
++  path: string
++  seq: number
++  mime: string
++  sizeBytes: number
++}
++
++/** Parse + validate + store the `photo` parts of an event form. Returns
++ * { photos } or { error } (Persian, API-ready). Files already written
++ * before a later failure are returned too (the caller unlinks them). */
++export async function saveCheckinPhotos(
++  form: FormData,
++  ownerPrefix: string,
++): Promise<{ photos: SavedPhoto[]; error?: undefined } | { photos: SavedPhoto[]; error: string }> {
++  const parts = form.getAll('photo').filter((p): p is File => p instanceof File && p.size > 0)
++  if (parts.length > CHECKIN_PHOTO_MAX_COUNT) {
++    return { photos: [], error: `حداکثر ${CHECKIN_PHOTO_MAX_COUNT} تصویر برای هر رویداد مجاز است` }
++  }
++  const photos: SavedPhoto[] = []
++  for (const p of parts) {
++    const mime = (p.type || '').toLowerCase()
++    if (!CHECKIN_PHOTO_MIME.has(mime)) {
++      return {
++        photos,
++        error: 'قالب تصویر پشتیبانی نمی‌شود — فقط JPG / PNG / WebP',
++      }
++    }
++    if (p.size > CHECKIN_PHOTO_MAX_BYTES) {
++      return { photos, error: `حجم هر تصویر حداکثر ${Math.round(CHECKIN_PHOTO_MAX_BYTES / 1024 / 1024)} مگابایت است` }
++    }
++    await mkdir(PHOTO_DIR, { recursive: true })
++    const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg'
++    const fname = `${ownerPrefix}_${Date.now()}_${photos.length}_${Math.random().toString(36).slice(2, 8)}.${ext}`
++    const buf = Buffer.from(await p.arrayBuffer())
++    await writeFile(path.join(PHOTO_DIR, fname), buf)
++    photos.push({ path: `photo/${fname}`, seq: photos.length, mime, sizeBytes: buf.length })
++  }
++  return { photos }
++}
++
++/** best-effort cleanup of already-written photo files (a rejected or
++ * rolled-back event must never leave orphan bytes behind). */
++export async function unlinkPhotos(photos: SavedPhoto[]): Promise<void> {
++  for (const p of photos) {
++    try { await unlink(path.join(PHOTO_DIR, path.basename(p.path))) } catch { /* best effort */ }
++  }
++}
+--- /dev/null
++++ b/src/lib/planned-visit-group.ts
+@@ -0,0 +1,203 @@
++import { db } from '@/lib/db'
++import { PLAN_PRIORITIES, PLAN_DEFAULT_DURATION_MIN, PLAN_MIN_DURATION_MIN, PLAN_MAX_DURATION_MIN, PLAN_NOTE_MAX, PLAN_PAST_MS, PLAN_FUTURE_MS, parsePlanDate, type PlanPriority } from './planned-visit'
++
++/**
++ * Phase 19 (v1.9.16-dev.14) — GROUP planning: the shared server-side
++ * rules + DDL of the group layer. Lives in ONE module (the same pattern
++ * as planned-visit.ts) so the bulk API, the groups API and the boot
++ * migration cannot drift apart.
++ *
++ * MODEL:
++ *   PlannedVisitGroup       one row per bulk operation (title, employee,
++ *                           scheduledAt, durationMin, priority, note)
++ *   PlannedVisitGroupItem   the RELATION TABLE — one row per (group,
++ *                           customer): which plan was materialized for
++ *                           that customer (plannedVisitId) and why, when
++ *                           nothing was (status/errorReason).
++ *
++ * MIGRATION SAFETY (mission: reversible):
++ *  * the UP DDL is purely ADDITIVE (two new tables + indexes, IF NOT
++ *    EXISTS) — no existing table, column or row is touched;
++ *  * the documented DOWN path (PLAN_GROUP_DOWN_DDL) drops the two tables
++ *    — the materialized PlannedVisit rows are ordinary plans and survive
++ *    as exactly what single-customer planning would have produced;
++ *  * the FK to Customer is RESTRICT (a customer with group items is
++ *    never silently deleted — the delete endpoint already 409s), the FK
++ *    to the group CASCADEs (deleting a group removes only its items).
++ */
++
++export const PLAN_GROUP_TITLE_MAX = 120
++export const PLAN_GROUP_MAX_CUSTOMERS = 200
++export const PLAN_GROUP_LIST_LIMIT = 100
++
++export const PLAN_GROUP_ITEM_STATUSES = ['created', 'skipped_duplicate'] as const
++export type PlanGroupItemStatus = (typeof PLAN_GROUP_ITEM_STATUSES)[number]
++
++/** The UP path — boot-idempotent, byte-compatible with the Prisma schema
++ * (the same columns/constraints/indexes `prisma db push` generates).
++ * PLANNED_VISIT_GROUP_ITEM_UNIQUE_DDL is separate (the established
++ * single-statement-per-DDL pattern) — the UNIQUE index on the plan link. */
++export const PLANNED_VISIT_GROUP_DDL = `CREATE TABLE IF NOT EXISTS "PlannedVisitGroup" (
++  "id" TEXT NOT NULL PRIMARY KEY,
++  "title" TEXT NOT NULL,
++  "employeeId" TEXT NOT NULL,
++  "scheduledAt" DATETIME NOT NULL,
++  "durationMin" INTEGER NOT NULL DEFAULT 30,
++  "priority" TEXT NOT NULL DEFAULT 'normal',
++  "note" TEXT,
++  "createdById" TEXT,
++  "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
++  CONSTRAINT "PlannedVisitGroup_employeeId_fkey" FOREIGN KEY ("employeeId") REFERENCES "Employee" ("id") ON DELETE RESTRICT ON UPDATE CASCADE
++)`
++export const PLANNED_VISIT_GROUP_INDEX_DDL =
++  'CREATE INDEX IF NOT EXISTS "PlannedVisitGroup_employeeId_idx" ON "PlannedVisitGroup"("employeeId")'
++export const PLANNED_VISIT_GROUP_ITEM_DDL = `CREATE TABLE IF NOT EXISTS "PlannedVisitGroupItem" (
++  "id" TEXT NOT NULL PRIMARY KEY,
++  "groupId" TEXT NOT NULL,
++  "customerId" TEXT NOT NULL,
++  "plannedVisitId" TEXT,
++  "status" TEXT NOT NULL DEFAULT 'created',
++  "errorReason" TEXT,
++  "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
++  CONSTRAINT "PlannedVisitGroupItem_groupId_fkey" FOREIGN KEY ("groupId") REFERENCES "PlannedVisitGroup" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
++  CONSTRAINT "PlannedVisitGroupItem_customerId_fkey" FOREIGN KEY ("customerId") REFERENCES "Customer" ("id") ON DELETE RESTRICT ON UPDATE CASCADE
++)`
++export const PLANNED_VISIT_GROUP_ITEM_INDEX_DDL =
++  'CREATE INDEX IF NOT EXISTS "PlannedVisitGroupItem_groupId_idx" ON "PlannedVisitGroupItem"("groupId")'
++export const PLANNED_VISIT_GROUP_ITEM_CUSTOMER_INDEX_DDL =
++  'CREATE INDEX IF NOT EXISTS "PlannedVisitGroupItem_customerId_idx" ON "PlannedVisitGroupItem"("customerId")'
++export const PLANNED_VISIT_GROUP_ITEM_UNIQUE_DDL =
++  'CREATE UNIQUE INDEX IF NOT EXISTS "PlannedVisitGroupItem_plannedVisitId_key" ON "PlannedVisitGroupItem"("plannedVisitId")'
++
++/** The REVERSIBLE path (documented, never auto-run): dropping the two
++ * tables restores the exact pre-Phase-19 schema. The materialized
++ * PlannedVisit rows stay — they ARE ordinary plans. An admin who wants
++ * them gone cancels the group first (the DELETE endpoint cancels the
++ * group's still-open plans) or removes them one by one in the plans tab. */
++export const PLAN_GROUP_DOWN_DDL = [
++  'DROP TABLE IF EXISTS "PlannedVisitGroupItem"',
++  'DROP TABLE IF EXISTS "PlannedVisitGroup"',
++] as const
++
++export interface PlanGroupWriteInput {
++  title?: string
++  employeeId?: string
++  customerIds?: unknown
++  scheduledAt?: string
++  durationMin?: number
++  priority?: string
++  note?: string | null
++}
++
++export interface ValidatedPlanGroupFields {
++  title: string
++  employeeId: string
++  customerIds: string[]
++  scheduledAt: Date
++  durationMin: number
++  priority: PlanPriority
++  note: string | null
++}
++
++/** Validate the group payload (the same rules as a single plan + the
++ * group-specific ones). Returns { error } (Persian, API-ready) or
++ * { fields }. Duplicated customer ids are deduped server-side. */
++export async function validatePlanGroupInput(
++  body: PlanGroupWriteInput | null,
++): Promise<{ error?: string; fields?: ValidatedPlanGroupFields }> {
++  if (!body || typeof body !== 'object') return { error: 'درخواست نامعتبر است' }
++
++  const title = typeof body.title === 'string' ? body.title.trim() : ''
++  if (!title) return { error: 'عنوان برنامه‌ریزی گروهی الزامی است' }
++  if (title.length > PLAN_GROUP_TITLE_MAX) {
++    return { error: `عنوان حداکثر می‌تواند ${PLAN_GROUP_TITLE_MAX} نویسه باشد` }
++  }
++
++  if (!Array.isArray(body.customerIds) || body.customerIds.length === 0) {
++    return { error: 'حداقل یک مشتری انتخاب کنید' }
++  }
++  const rawIds = body.customerIds.map((v) => (typeof v === 'string' ? v.trim() : ''))
++  if (rawIds.some((id) => !id)) return { error: 'شناسهٔ مشتری نامعتبر است' }
++  const customerIds = [...new Set(rawIds)]
++  if (customerIds.length > PLAN_GROUP_MAX_CUSTOMERS) {
++    return { error: `هر برنامه‌ریزی گروهی حداکثر ${PLAN_GROUP_MAX_CUSTOMERS} مشتری می‌تواند داشته باشد` }
++  }
++
++  const n = await db.customer.count({ where: { id: { in: customerIds } } })
++  if (n !== customerIds.length) return { error: 'یک یا چند مشتری پیدا نشد' }
++
++  const id = String(body.employeeId ?? '')
++  if (!id) return { error: 'کارمند انتخاب نشده است' }
++  const emp = await db.employee.findUnique({ where: { id }, select: { id: true, active: true } })
++  if (!emp) return { error: 'کارمند پیدا نشد' }
++  if (!emp.active) return { error: 'این کارمند غیرفعال است — ابتدا او را فعال کنید' }
++
++  const d = parsePlanDate(body.scheduledAt)
++  if (!d) return { error: 'تاریخ و ساعت برنامه نامعتبر است (ISO 8601)' }
++  const now = Date.now()
++  if (d.getTime() < now - PLAN_PAST_MS) return { error: 'تاریخ برنامه بیش از یک سال در گذشته است' }
++  if (d.getTime() > now + PLAN_FUTURE_MS) return { error: 'تاریخ برنامه بیش از دو سال در آینده است' }
++
++  let durationMin = PLAN_DEFAULT_DURATION_MIN
++  if (body.durationMin !== undefined) {
++    const dv = Number(body.durationMin)
++    if (!Number.isFinite(dv) || Math.trunc(dv) !== dv || dv < PLAN_MIN_DURATION_MIN || dv > PLAN_MAX_DURATION_MIN) {
++      return { error: `مدت بازدید باید عددی صحیح بین ${PLAN_MIN_DURATION_MIN} و ${PLAN_MAX_DURATION_MIN} دقیقه باشد` }
++    }
++    durationMin = dv
++  }
++
++  let priority: PlanPriority = 'normal'
++  if (body.priority !== undefined) {
++    if (!PLAN_PRIORITIES.includes(body.priority as PlanPriority)) {
++      return { error: 'اولویت باید یکی از مقادیر کم / معمولی / مهم باشد' }
++    }
++    priority = body.priority as PlanPriority
++  }
++
++  let note: string | null = null
++  if (body.note !== undefined) {
++    const nv = typeof body.note === 'string' ? body.note.trim() : ''
++    if (nv.length > PLAN_NOTE_MAX) return { error: `توضیحات حداکثر می‌تواند ${PLAN_NOTE_MAX} نویسه باشد` }
++    note = nv || null
++  }
++
++  return {
++    fields: { title, employeeId: emp.id, customerIds, scheduledAt: d, durationMin, priority, note },
++  }
++}
++
++/** Prisma select shared by the group list/detail so responses stay uniform. */
++export const PLAN_GROUP_SELECT = {
++  id: true,
++  title: true,
++  employeeId: true,
++  scheduledAt: true,
++  durationMin: true,
++  priority: true,
++  note: true,
++  createdById: true,
++  createdAt: true,
++  employee: { select: { id: true, name: true, username: true, active: true } },
++  items: {
++    select: {
++      id: true,
++      customerId: true,
++      plannedVisitId: true,
++      status: true,
++      errorReason: true,
++      customer: { select: { id: true, name: true, type: true } },
++    },
++    orderBy: { createdAt: 'asc' as const },
++  },
++} as const
++
++/** The per-group progress stats (one grouped query — no N+1). */
++export interface PlanGroupStats {
++  total: number
++  created: number
++  skipped: number
++  plansDone: number
++  plansCancelled: number
++  plansOpen: number
++}

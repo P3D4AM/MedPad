@@ -12,7 +12,7 @@
  * not outlive the session. All reads/writes are guarded (SSR/private-mode
  * safe). A tiny schema version invalidates stale shapes silently.
  */
-import { CUSTOMER_SEARCH_FIELD_KEYS } from './customer-search-fields'
+import { CUSTOMER_SEARCH_FIELD_KEYS, DEFAULT_SEARCH_FIELDS } from './customer-search-fields'
 
 export const SEARCH_STATE_KEY = 'medpad.custSearchState.v1'
 
@@ -38,7 +38,7 @@ export interface CustSearchState {
 
 export const DEFAULT_SEARCH_STATE: CustSearchState = {
   query: '',
-  fields: [...CUSTOMER_SEARCH_FIELD_KEYS],
+  fields: [...DEFAULT_SEARCH_FIELDS],
   fType: 'all',
   fActive: 'all',
   fEmp: 'all',
@@ -62,7 +62,7 @@ export function loadSearchState(): CustSearchState {
       : []
     return {
       query: typeof s.query === 'string' ? s.query : '',
-      fields: fields.length ? [...new Set(fields)] : [...CUSTOMER_SEARCH_FIELD_KEYS],
+      fields: fields.length ? [...new Set(fields)] : [...DEFAULT_SEARCH_FIELDS],
       fType: typeof s.fType === 'string' ? s.fType : 'all',
       fActive: typeof s.fActive === 'string' ? s.fActive : 'all',
       fEmp: typeof s.fEmp === 'string' ? s.fEmp : 'all',

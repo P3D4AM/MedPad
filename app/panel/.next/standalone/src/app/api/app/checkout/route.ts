@@ -11,12 +11,14 @@ import { emitEvent } from '@/lib/emit'
 import { notifyAdmin } from '@/lib/notify'
 import { resolveEventTime } from '@/lib/client-time'
 import { writeOpEvent } from '@/lib/op-event'
+import { saveCheckinPhotos, unlinkPhotos } from '@/lib/checkin-photo'
 
 const MIN_NOTE = 10 // chars — "متن چک‌اوت ستاره‌دار"
 
 /**
  * App check-out (multipart/form-data):
  *   token, note (REQUIRED ≥10 chars), localId, voice (REQUIRED), lat?, lng?,
+ *   photo? (image files, 0..6 — Phase 19 mission item 3),
  *   accuracy? (GPS accuracy in meters),
  *   clientAt? (ISO 8601 event time from the app's offline queue)
  * Closes ALL open visits of the employee (fixes duplicated-visit leak).
@@ -85,6 +87,21 @@ export async function POST(req: Request) {
     )
   }
 
+  // ── Phase 19 (mission item 3) — PHOTOS (0..6, validated). Same standing
+  // rules as the check-in path; a validation failure cleans any already
+  // written bytes and rejects the request with the Persian reason. ──
+  const photoRes = await saveCheckinPhotos(form, `${emp.id}_out`)
+  if (photoRes.error) {
+    await unlinkPhotos(photoRes.photos)
+    await writeOpEvent({
+      employeeId: emp.id, type: 'checkout.rejected', status: 'failed',
+      errorCode: 'photo-invalid',
+      message: photoRes.error,
+    })
+    return NextResponse.json({ ok: false, error: photoRes.error }, { status: 415 })
+  }
+  const photos = photoRes.photos
+
   // ── G-6 + mission item 6: the INDEPENDENT check-out geofence policy ──
   // Check-out previously had NO geo control at all. The radius is the
   // admin's check-out override (checkoutGeoRadiusM) when set, else the
@@ -131,6 +148,10 @@ export async function POST(req: Request) {
       voicePath,
       // mission 12 / item 9 — one row per uploaded file, in order
       voiceFiles: { create: voicePaths.map((p, i) => ({ path: p, seq: i })) },
+      // Phase 19 (mission item 3) — one row per photo, same pattern
+      photos: {
+        create: photos.map((p) => ({ path: p.path, seq: p.seq, mime: p.mime, sizeBytes: p.sizeBytes })),
+      },
       lat: loc.lat,
       lng: loc.lng,
       accuracy: loc.accuracy,
@@ -188,12 +209,14 @@ export async function POST(req: Request) {
     notePreview: note.slice(0, 120),
     hasVoice: true,
     voiceUrl: `/api/media/${voicePath}`,
+    photoCount: photos.length,
+    photoUrls: photos.map((p) => `/api/media/${p.path}`),
     at: co.createdAt,
     // G-6: explicit location status for the dashboard
     locationMissing: co.locationMissing,
   })
 
-  return NextResponse.json({ ok: true, checkout: co, closedVisits: openVisits.length })
+  return NextResponse.json({ ok: true, checkout: co, closedVisits: openVisits.length, photoCount: photos.length })
 }
 
 /** GET — active visit info for the app (open visits count) */
@@ -203,7 +226,7 @@ export async function GET(req: Request) {
   const open = await db.visit.findMany({
     where: { employeeId: emp.id, open: true },
     include: {
-      customer: { select: { id: true, name: true } },
+      customer: { select: { id: true, name: true, lastName: true } },
       // mission item 7 — the checkout dialog shows what is actually open:
       // customer, start time, PLANNED vs PLAN-LESS, and the planned window
       // (scheduledAt + durationMin) when the visit completed a plan.
@@ -214,7 +237,7 @@ export async function GET(req: Request) {
   const openVisits = open.map((v) => ({
     id: v.id,
     customerId: v.customerId,
-    customerName: v.customer?.name ?? null,
+    customerName: v.customer ? [v.customer.name, v.customer.lastName].filter(Boolean).join(' ').trim() || null : null,
     checkinId: v.checkinId,
     startAt: v.startAt,
     planned: v.plannedVisit !== null,

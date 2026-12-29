@@ -11,6 +11,7 @@ import { emitEvent } from '@/lib/emit'
 import { notifyAdmin } from '@/lib/notify'
 import { resolveEventTime } from '@/lib/client-time'
 import { writeOpEvent } from '@/lib/op-event'
+import { saveCheckinPhotos, unlinkPhotos } from '@/lib/checkin-photo'
 import { localDayRange } from '@/lib/planned-visit'
 
 const DEDUP_WINDOW_MS = 90_000 // same employee+customer within 90s = duplicate
@@ -18,6 +19,7 @@ const DEDUP_WINDOW_MS = 90_000 // same employee+customer within 90s = duplicate
 /**
  * App check-in (multipart/form-data):
  *   token, customerId, note, lat, lng, localId, voice? (audio file),
+ *   photo? (image files, 0..6 — Phase 19 mission item 3),
  *   accuracy? (GPS accuracy in meters),
  *   clientAt? (ISO 8601 event time from the app's offline queue — see
  *   lib/client-time.ts; absent on old app versions → server clock)
@@ -119,6 +121,22 @@ export async function POST(req: Request) {
   }
   const voicePath = voicePaths[0] ?? null
 
+  // ── Phase 19 (mission item 3) — PHOTOS (0..6, validated) ─────────
+  // Runs after both idempotency layers for the same reason as voices: a
+  // replayed event never writes files twice. A validation failure rejects
+  // the WHOLE request (415) — the app shows the Persian reason.
+  const photoRes = await saveCheckinPhotos(form, emp.id)
+  if (photoRes.error) {
+    await unlinkPhotos(photoRes.photos)
+    await writeOpEvent({
+      employeeId: emp.id, type: 'checkin.rejected', status: 'failed',
+      errorCode: 'photo-invalid', relatedType: 'customer', relatedId: customerId,
+      message: photoRes.error,
+    })
+    return NextResponse.json({ ok: false, error: photoRes.error }, { status: 415 })
+  }
+  const photos = photoRes.photos
+
   // ── G-6 + mission item 6: resolve the device location + the INDEPENDENT
   // check-in geofence policy. The radius is the admin's check-in override
   // (checkinGeoRadiusM) when set, else the customer's own radius. Required
@@ -161,7 +179,7 @@ export async function POST(req: Request) {
   const existingOpen = await db.visit.findFirst({
     where: { employeeId: emp.id, open: true },
     orderBy: { startAt: 'desc' },
-    include: { customer: { select: { name: true } } },
+    include: { customer: { select: { name: true, lastName: true } } },
   })
   if (existingOpen) {
     await writeOpEvent({
@@ -176,7 +194,7 @@ export async function POST(req: Request) {
         openVisit: {
           id: existingOpen.id,
           customerId: existingOpen.customerId,
-          customerName: existingOpen.customer?.name ?? null,
+          customerName: existingOpen.customer ? [existingOpen.customer.name, existingOpen.customer.lastName].filter(Boolean).join(' ').trim() || null : null,
           startAt: existingOpen.startAt,
         },
       },
@@ -210,6 +228,10 @@ export async function POST(req: Request) {
           voicePath,
           // mission 12 / item 9 — one row per uploaded file, in order
           voiceFiles: { create: voicePaths.map((p, i) => ({ path: p, seq: i })) },
+          // Phase 19 (mission item 3) — one row per photo, same pattern
+          photos: {
+            create: photos.map((p) => ({ path: p.path, seq: p.seq, mime: p.mime, sizeBytes: p.sizeBytes })),
+          },
           lat: loc.lat,
           lng: loc.lng,
           accuracy: loc.accuracy,
@@ -245,13 +267,14 @@ export async function POST(req: Request) {
       for (const p of voicePaths) {
         try { await unlink(path.join(VOICE_DIR, path.basename(p))) } catch { /* best effort */ }
       }
+      await unlinkPhotos(photos)
       // either the transaction's own re-check caught the race, or the
       // partial unique index did — both are the same business answer, and
       // the transaction rolled the orphan check-in row back with it
       const v = await db.visit.findFirst({
         where: { employeeId: emp.id, open: true },
         orderBy: { startAt: 'desc' },
-        include: { customer: { select: { name: true } } },
+        include: { customer: { select: { name: true, lastName: true } } },
       })
       await writeOpEvent({
         employeeId: emp.id, type: 'checkin.rejected', status: 'failed',
@@ -263,7 +286,7 @@ export async function POST(req: Request) {
           ok: false,
           error: 'چک‌این بازی برای شما ثبت است؛ ابتدا آن را با چک‌اوت ببندید',
           openVisit: v
-            ? { id: v.id, customerId: v.customerId, customerName: v.customer?.name ?? null, startAt: v.startAt }
+            ? { id: v.id, customerId: v.customerId, customerName: v.customer ? [v.customer.name, v.customer.lastName].filter(Boolean).join(' ').trim() || null : null, startAt: v.startAt }
             : null,
         },
         { status: 409 },
@@ -352,6 +375,8 @@ export async function POST(req: Request) {
     notePreview: (note || '').slice(0, 120),
     hasVoice: !!voicePath,
     voiceUrl: voicePath ? `/api/media/${voicePath}` : null,
+    photoCount: photos.length,
+    photoUrls: photos.map((p) => `/api/media/${p.path}`),
     at: ci.createdAt,
     // G-6: explicit location status for the dashboard
     locationMissing: ci.locationMissing,
@@ -361,5 +386,5 @@ export async function POST(req: Request) {
     planLinked,
   })
 
-  return NextResponse.json({ ok: true, checkin: ci })
+  return NextResponse.json({ ok: true, checkin: ci, photoCount: photos.length })
 }

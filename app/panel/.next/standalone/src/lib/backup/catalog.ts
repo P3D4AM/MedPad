@@ -23,7 +23,7 @@ export interface BackupDatasetDef {
   /** datasets that must be selected (or already present) for a valid restore */
   depends?: string[]
   /** files (relative to process.cwd()) this dataset carries */
-  files?: { dir: 'voice' | 'images'; via: 'VoiceFile' | 'CustomerImage' }[]
+  files?: { dir: 'voice' | 'images' | 'photo'; via: 'VoiceFile' | 'CustomerImage' | 'CheckinPhoto' }[]
   desc: string
 }
 
@@ -61,9 +61,9 @@ export const BACKUP_DATASETS: BackupDatasetDef[] = [
     desc: 'سوابق خرید مشتری و اقلام آن',
   },
   {
-    key: 'visits', label: 'بازدیدها و سوابق', tables: ['Visit', 'Checkin', 'CheckinNoteVersion', 'PlannedVisit'],
+    key: 'visits', label: 'بازدیدها و سوابق', tables: ['Visit', 'Checkin', 'CheckinNoteVersion', 'PlannedVisit', 'PlannedVisitGroup', 'PlannedVisitGroupItem'],
     depends: ['customers', 'users'],
-    desc: 'چک‌این/چک‌اوت، ویزیت‌ها، تاریخچهٔ یادداشت گزارش و برنامه‌های بازدید',
+    desc: 'چک‌این/چک‌اوت، ویزیت‌ها، تاریخچهٔ یادداشت گزارش، برنامه‌های بازدید و برنامه‌ریزی‌های گروهی',
   },
   {
     key: 'notes', label: 'یادداشت‌های مشتری', tables: ['CustomerNote'],
@@ -73,13 +73,14 @@ export const BACKUP_DATASETS: BackupDatasetDef[] = [
   {
     // media carries BOTH the file bytes AND their DB link rows (VoiceFile
     // + CustomerImage) — without the rows a restored file is an orphan.
-    key: 'media', label: 'تصاویر و فایل‌های صوتی', tables: ['VoiceFile', 'CustomerImage'],
+    key: 'media', label: 'تصاویر و فایل‌های صوتی', tables: ['VoiceFile', 'CustomerImage', 'CheckinPhoto'],
     files: [
       { dir: 'voice', via: 'VoiceFile' },
       { dir: 'images', via: 'CustomerImage' },
+      { dir: 'photo', via: 'CheckinPhoto' },
     ],
     depends: ['visits', 'notes', 'customers'],
-    desc: 'فایل‌های صوتی گزارش‌ها + تصاویر پروندهٔ مشتری (بایت‌ها + ردیف‌های ارتباط DB)',
+    desc: 'فایل‌های صوتی گزارش‌ها + تصاویر پروندهٔ مشتری + تصاویر چک‌این/چک‌اوت (بایت‌ها + ردیف‌های ارتباط DB)',
   },
   {
     key: 'settings', label: 'تنظیمات سیستم و اتصال هلو', tables: ['Config'],
@@ -116,7 +117,7 @@ export async function datasetCounts(keys: string[]): Promise<Record<string, numb
   if (wanted.has('purchases')) out.purchases = await db.purchase.count()
   if (wanted.has('visits')) out.visits = await db.visit.count() + await db.checkin.count() + await db.plannedVisit.count()
   if (wanted.has('notes')) out.notes = await db.customerNote.count()
-  if (wanted.has('media')) out.media = await db.voiceFile.count() + await db.customerImage.count()
+  if (wanted.has('media')) out.media = await db.voiceFile.count() + await db.customerImage.count() + await db.checkinPhoto.count()
   if (wanted.has('settings')) out.settings = await db.config.count()
   if (wanted.has('holoo-sync')) out['holoo-sync'] = await db.holooSyncState.count() + await db.holooSyncLog.count()
   if (wanted.has('geo')) out.geo = await db.geoArea.count()

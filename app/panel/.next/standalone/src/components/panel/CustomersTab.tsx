@@ -25,7 +25,7 @@ import CustomerProfile from './CustomerProfile'
 import type { Customer, Employee } from '@/lib/types'
 import { faDate, faDateTime } from '@/lib/realtime'
 import { findIranCity, IRAN_CITIES } from '@/lib/iran-cities'
-import { CUSTOMER_SEARCH_FIELDS, CUSTOMER_SEARCH_FIELD_KEYS } from '@/lib/customer-search-fields'
+import { CUSTOMER_SEARCH_FIELDS, CUSTOMER_SEARCH_FIELD_KEYS, DEFAULT_SEARCH_FIELDS } from '@/lib/customer-search-fields'
 import { loadSearchState, saveSearchState } from '@/lib/search-state'
 
 /** Customer row as served by GET /api/customers (Customer-360 extension). */
@@ -665,7 +665,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
                   // results page; empty query → nothing (mission rule)
                   if (e.key === 'Enter') openResultsPage()
                 }}
-                placeholder="جستجو در همهٔ فیلدها: نام / موبایل / آدرس / کد هلو… (سرور-سایت) — با Enter صفحهٔ نتایج"
+                placeholder="جستجو در نام و نام خانوادگی (پیش‌فرض) — برای موبایل/آدرس/کد هلو از دکمهٔ «فیلدها» انتخاب کنید — با Enter صفحهٔ نتایج"
                 className="h-9 pr-8 pl-9"
                 data-testid="cust-search-input"
               />
@@ -678,9 +678,12 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
                 </button>
               )}
             </div>
-            {/* ── the FIELD PICKER: default = all fields; multi-select;
-                one-click reset to all fields. The same field list the
-                new-visit picker uses (single shared definition). */}
+            {/* ── the FIELD PICKER: Phase 19 — default = name + lastName
+                (mission: «فیلدهای جستجو… پیش‌فرض نام و نام خانوادگی»);
+                multi-select, each field an INDEPENDENT toggle — every
+                selected field is searched, none ignored; one-click resets
+                to the default pair or to all fields. The same field list
+                the new-visit picker uses (single shared definition). */}
             <div className="relative">
               <Button
                 variant="outline"
@@ -701,12 +704,20 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
                 <div className="absolute right-0 z-30 mt-1 max-h-72 w-64 overflow-auto rounded-lg border bg-popover p-2 shadow-lg">
                   <div className="flex items-center justify-between border-b pb-1.5">
                     <span className="text-xs font-medium">جستجو در کدام فیلدها؟</span>
-                    <button
-                      className="text-[10px] text-muted-foreground underline"
-                      onClick={() => setSearchFields([...CUSTOMER_SEARCH_FIELD_KEYS])}
-                    >
-                      همهٔ فیلدها
-                    </button>
+                    <span className="flex items-center gap-2">
+                      <button
+                        className="text-[10px] text-muted-foreground underline"
+                        onClick={() => setSearchFields([...DEFAULT_SEARCH_FIELDS])}
+                      >
+                        پیش‌فرض
+                      </button>
+                      <button
+                        className="text-[10px] text-muted-foreground underline"
+                        onClick={() => setSearchFields([...CUSTOMER_SEARCH_FIELD_KEYS])}
+                      >
+                        همهٔ فیلدها
+                      </button>
+                    </span>
                   </div>
                   {CUSTOMER_SEARCH_FIELDS.map((f) => (
                     <label key={f.key} className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 hover:bg-muted/50" data-testid={`cust-field-${f.key}`}>
@@ -722,7 +733,7 @@ export default function CustomersTab({ refreshKey }: { refreshKey: number }) {
                     </label>
                   ))}
                   <p className="mt-1 border-t pt-1.5 text-[10px] leading-4 text-muted-foreground">
-                    حالت پیش‌فرض: همهٔ فیلدها. اگر هیچ فیلدی انتخاب نباشد، جستجو دوباره در همهٔ فیلدها انجام می‌شود. مشتری‌های هم‌نام با اطلاعات تمایزدهنده (موبایل/شهر/کد) نمایش داده می‌شوند.
+                    پیش‌فرض: نام + نام خانوادگی. هر فیلد مستقل روشن/خاموش می‌شود و اگر چند فیلد انتخاب کنید، جستجو در همهٔ آن‌ها انجام می‌شود (هیچ‌کدام نادیده گرفته نمی‌شود). اطلاعات تماسی که فقط از سمت هلو آمده (تلفن/موبایل/آدرس/شهر/استان/کد پستی آینه‌ای) هم جستجو می‌شود. اگر هیچ فیلدی انتخاب نباشد، جستجو در همهٔ فیلدها انجام می‌شود.
                   </p>
                 </div>
               )}

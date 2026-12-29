@@ -29,9 +29,12 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Layers,
   Pencil,
+  Plus,
   RefreshCw,
   Search,
+  Trash2,
   X,
 } from 'lucide-react'
 import type { Employee, PlanPriority, PlanStatus, PlannedVisit } from '@/lib/types'
@@ -128,6 +131,58 @@ const EMPTY_FORM: FormState = {
   note: '',
 }
 
+/** Phase 19 — the group-planning form (customers accumulate as chips). */
+interface GroupFormState {
+  title: string
+  employeeId: string
+  scheduledAtLocal: string
+  durationMin: string
+  priority: PlanPriority
+  note: string
+  customers: PickedCustomer[]
+}
+
+const EMPTY_GROUP_FORM: GroupFormState = {
+  title: '',
+  employeeId: '',
+  scheduledAtLocal: '',
+  durationMin: '30',
+  priority: 'normal',
+  note: '',
+  customers: [],
+}
+
+/** Phase 19 — a group row from GET /api/planned-visits/groups. */
+interface PlanGroupStatsRow {
+  total: number
+  created: number
+  skipped: number
+  plansDone: number
+  plansCancelled: number
+  plansOpen: number
+}
+interface PlanGroupRow {
+  id: string
+  title: string
+  employeeId: string
+  scheduledAt: string
+  scheduledAtLocal: string
+  durationMin: number
+  priority: string
+  note: string | null
+  createdAt: string
+  employee: { id: string; name: string; username: string; active: boolean }
+  items: Array<{
+    id: string
+    customerId: string
+    plannedVisitId: string | null
+    status: string
+    errorReason: string | null
+    customer: { id: string; name: string; type: string }
+  }>
+  stats: PlanGroupStatsRow
+}
+
 export default function PlansTab({ refreshKey }: { refreshKey: number }) {
   const { toast } = useToast()
   const [plans, setPlans] = useState<PlannedVisit[]>([])
@@ -161,6 +216,16 @@ export default function PlansTab({ refreshKey }: { refreshKey: number }) {
   const [editing, setEditing] = useState<PlannedVisit | null>(null)
   const [form, setForm] = useState<FormState>(EMPTY_FORM)
   const [saving, setSaving] = useState(false)
+
+  // ── Phase 19 (dev.14) — GROUP planning state ─────────────────────
+  const [groupOpen, setGroupOpen] = useState(false)
+  const [groupSaving, setGroupSaving] = useState(false)
+  const [groupForm, setGroupForm] = useState<GroupFormState>(EMPTY_GROUP_FORM)
+  const [groupPickOpen, setGroupPickOpen] = useState(false)
+  const [groups, setGroups] = useState<PlanGroupRow[]>([])
+  const [groupsOpen, setGroupsOpen] = useState(false)
+  const [groupsLoading, setGroupsLoading] = useState(false)
+  const [groupDeleting, setGroupDeleting] = useState<string | null>(null)
   const [reschedPlan, setReschedPlan] = useState<PlannedVisit | null>(null)
   const [reschedAt, setReschedAt] = useState('')
   const [cancelPlan, setCancelPlan] = useState<PlannedVisit | null>(null)
@@ -232,6 +297,12 @@ export default function PlansTab({ refreshKey }: { refreshKey: number }) {
     fetch('/api/employees', { cache: 'no-store' }).then((r) => r.json()).catch(() => null).then((e) => {
       if (e?.ok) setEmployees(e.employees)
     })
+  }, [refreshKey])
+
+  // Phase 19 — the groups list load (badge visibility + the list dialog)
+  useEffect(() => {
+    loadGroups()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshKey])
 
   // keep the displayed month anchored on the selected day
@@ -387,6 +458,104 @@ export default function PlansTab({ refreshKey }: { refreshKey: number }) {
       }
     } finally {
       setSaving(false)
+    }
+  }
+
+  // ── Phase 19 — GROUP planning (single dialog, batch creation) ──────
+  function openGroupCreate() {
+    setGroupForm({
+      ...EMPTY_GROUP_FORM,
+      // sensible defaults: the first active rep + tomorrow 09:00 server-local
+      employeeId: activeEmployees[0]?.id ?? '',
+      scheduledAtLocal: (() => {
+        const d = new Date(Date.now() + 24 * 3600 * 1000)
+        d.setHours(9, 0, 0, 0)
+        const p = (n: number) => String(n).padStart(2, '0')
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`
+      })(),
+      customers: [],
+    })
+    setGroupOpen(true)
+    loadGroups()
+  }
+
+  async function loadGroups() {
+    setGroupsLoading(true)
+    try {
+      const res = await fetch('/api/planned-visits/groups?limit=50')
+      const data = await res.json().catch(() => null)
+      if (data?.ok) setGroups(data.groups ?? [])
+    } finally {
+      setGroupsLoading(false)
+    }
+  }
+
+  async function saveGroup() {
+    if (!groupForm.title.trim()) {
+      toast({ title: 'خطا', description: 'عنوان برنامه‌ریزی گروهی الزامی است', variant: 'destructive' })
+      return
+    }
+    if (!groupForm.employeeId) {
+      toast({ title: 'خطا', description: 'کارمند را انتخاب کنید', variant: 'destructive' })
+      return
+    }
+    if (!groupForm.scheduledAtLocal) {
+      toast({ title: 'خطا', description: 'تاریخ و ساعت برنامه را مشخص کنید', variant: 'destructive' })
+      return
+    }
+    if (groupForm.customers.length === 0) {
+      toast({ title: 'خطا', description: 'حداقل یک مشتری اضافه کنید', variant: 'destructive' })
+      return
+    }
+    setGroupSaving(true)
+    try {
+      const res = await fetch('/api/planned-visits/bulk', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          title: groupForm.title.trim(),
+          employeeId: groupForm.employeeId,
+          customerIds: groupForm.customers.map((c) => c.id),
+          scheduledAt: groupForm.scheduledAtLocal, // server-local naive — same contract as the single form
+          durationMin: Number(groupForm.durationMin) || 30,
+          priority: groupForm.priority,
+          note: groupForm.note.trim() || null,
+        }),
+      })
+      const data = await res.json().catch(() => null)
+      if (data?.ok) {
+        setGroupOpen(false)
+        toast({
+          title: 'برنامه‌ریزی گروهی ثبت شد',
+          description: `${data.created} برنامه ساخته شد${data.skippedDuplicates ? ` — ${data.skippedDuplicates} مورد تکراری رد شد` : ''}`,
+        })
+        if (data.group?.scheduledAtLocal) setDayKey(data.group.scheduledAtLocal.slice(0, 10))
+        await load()
+        await loadMonth()
+        await loadGroups()
+      } else {
+        toast({ title: 'خطا', description: data?.error || 'ثبت برنامه‌ریزی گروهی ممکن نشد', variant: 'destructive' })
+      }
+    } finally {
+      setGroupSaving(false)
+    }
+  }
+
+  async function deleteGroup(id: string) {
+    setGroupDeleting(id)
+    try {
+      const res = await fetch(`/api/planned-visits/groups/${id}`, { method: 'DELETE' })
+      const data = await res.json().catch(() => null)
+      if (data?.ok) {
+        toast({ title: 'برنامه‌ریزی گروهی حذف شد', description: `${data.cancelledPlans ?? 0} برنامهٔ باز لغو شد` })
+        await load()
+        await loadMonth()
+        await loadGroups()
+      } else {
+        toast({ title: 'خطا', description: data?.error || 'حذف ممکن نشد', variant: 'destructive' })
+      }
+    } finally {
+      setGroupDeleting(null)
     }
   }
 
@@ -673,6 +842,15 @@ export default function PlansTab({ refreshKey }: { refreshKey: number }) {
               <CalendarPlus className="h-4 w-4" />
               برنامهٔ جدید
             </Button>
+            <Button variant="outline" size="sm" onClick={openGroupCreate} data-testid="plan-group-btn">
+              <Layers className="h-4 w-4" />
+              برنامه‌ریزی گروهی
+            </Button>
+            {groups.length > 0 && (
+              <Button variant="ghost" size="sm" onClick={() => { loadGroups(); setGroupsOpen(true) }} title="برنامه‌ریزی‌های گروهی قبلی" data-testid="plan-groups-list-btn">
+                گروه‌ها ({groups.length.toLocaleString('fa-IR')})
+              </Button>
+            )}
           </div>
         </div>
         <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
@@ -1066,6 +1244,194 @@ export default function PlansTab({ refreshKey }: { refreshKey: number }) {
           <p className="text-xs text-muted-foreground">
             نتایج این جستجو دقیقاً همان نتایج تب مشتریان با همان عبارت و فیلدهاست (رعایت مجوزهای دسترسی).
           </p>
+        </DialogContent>
+      </Dialog>
+
+      {/* ── Phase 19 — GROUP planning dialog ── */}
+      <Dialog open={groupOpen} onOpenChange={setGroupOpen}>
+        <DialogContent dir="rtl" className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>برنامه‌ریزی گروهی — یک برنامه برای چند مشتری</DialogTitle>
+          </DialogHeader>
+          <div className="grid gap-3">
+            <div className="grid gap-1.5">
+              <Label>عنوان برنامه‌ریزی</Label>
+              <Input
+                value={groupForm.title}
+                onChange={(e) => setGroupForm((f) => ({ ...f, title: e.target.value }))}
+                placeholder="مثلاً: ویزیت‌های هفتگی خیابان آزادی"
+                data-testid="plan-group-title"
+              />
+            </div>
+            <div className="grid gap-1.5">
+              <Label>کارمند</Label>
+              <Select value={groupForm.employeeId} onValueChange={(v) => setGroupForm((f) => ({ ...f, employeeId: v }))}>
+                <SelectTrigger>
+                  <SelectValue placeholder="انتخاب کارمند فعال" />
+                </SelectTrigger>
+                <SelectContent>
+                  {activeEmployees.map((e) => (
+                    <SelectItem key={e.id} value={e.id}>
+                      {e.name} ({e.username})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="grid gap-1.5">
+              <Label>مشتری‌ها ({groupForm.customers.length.toLocaleString('fa-IR')})</Label>
+              {groupForm.customers.length > 0 && (
+                <div className="flex max-h-28 flex-wrap gap-1 overflow-auto rounded border p-1.5" data-testid="plan-group-chips">
+                  {groupForm.customers.map((c) => (
+                    <span key={c.id} className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs">
+                      {c.name}
+                      <button
+                        type="button"
+                        className="text-muted-foreground hover:text-destructive"
+                        aria-label={`حذف ${c.name}`}
+                        onClick={() =>
+                          setGroupForm((f) => ({ ...f, customers: f.customers.filter((x) => x.id !== c.id) }))
+                        }
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+              {groupPickOpen ? (
+                <div className="grid gap-1.5 rounded border p-1.5">
+                  <CustomerSearchPicker
+                    onPick={(c) => {
+                      if (!c) return
+                      setGroupForm((f) =>
+                        f.customers.some((x) => x.id === c.id)
+                          ? f
+                          : { ...f, customers: [...f.customers, c] },
+                      )
+                    }}
+                    placeholder="جستجو و افزودن مشتری… (نام / نام خانوادگی / موبایل / کد)"
+                  />
+                  <Button variant="ghost" size="sm" onClick={() => setGroupPickOpen(false)}>
+                    <Check className="h-4 w-4" /> پایان افزودن ({groupForm.customers.length.toLocaleString('fa-IR')} مشتری)
+                  </Button>
+                </div>
+              ) : (
+                <Button variant="outline" size="sm" onClick={() => setGroupPickOpen(true)} data-testid="plan-group-add-btn">
+                  <Plus className="h-4 w-4" /> افزودن مشتری
+                </Button>
+              )}
+              <p className="text-[10px] text-muted-foreground">
+                هر مشتری یک برنامهٔ بازدید مستقل می‌گیرد؛ برنامه‌های تکراری (همان کارمند + مشتری + زمان) به‌جای خطا رد می‌شوند.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="grid gap-1.5">
+                <Label>تاریخ و ساعت</Label>
+                <Input
+                  dir="ltr"
+                  className="text-left"
+                  type="datetime-local"
+                  value={groupForm.scheduledAtLocal}
+                  onChange={(e) => setGroupForm((f) => ({ ...f, scheduledAtLocal: e.target.value }))}
+                  data-testid="plan-group-when"
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label>مدت (دقیقه)</Label>
+                <Input
+                  dir="ltr"
+                  className="text-left"
+                  type="number"
+                  min={5}
+                  max={480}
+                  value={groupForm.durationMin}
+                  onChange={(e) => setGroupForm((f) => ({ ...f, durationMin: e.target.value }))}
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label>اولویت</Label>
+                <Select value={groupForm.priority} onValueChange={(v) => setGroupForm((f) => ({ ...f, priority: v as PlanPriority }))}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="low">کم</SelectItem>
+                    <SelectItem value="normal">معمولی</SelectItem>
+                    <SelectItem value="high">مهم</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+            <div className="grid gap-1.5">
+              <Label>توضیحات (برای همهٔ برنامه‌های این گروه)</Label>
+              <Textarea
+                rows={2}
+                value={groupForm.note}
+                onChange={(e) => setGroupForm((f) => ({ ...f, note: e.target.value }))}
+                placeholder="اختیاری — روی همهٔ برنامه‌ها یکسان ثبت می‌شود"
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setGroupOpen(false)} disabled={groupSaving}>
+              انصراف
+            </Button>
+            <Button onClick={saveGroup} disabled={groupSaving} data-testid="plan-group-save">
+              {groupSaving ? 'در حال ثبت…' : `ثبت برای ${groupForm.customers.length.toLocaleString('fa-IR')} مشتری`}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* ── Phase 19 — the groups list (progress + the cancel lever) ── */}
+      <Dialog open={groupsOpen} onOpenChange={setGroupsOpen}>
+        <DialogContent dir="rtl" className="sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>برنامه‌ریزی‌های گروهی قبلی</DialogTitle>
+          </DialogHeader>
+          {groupsLoading ? (
+            <p className="py-6 text-center text-sm text-muted-foreground">در حال بارگذاری…</p>
+          ) : groups.length === 0 ? (
+            <p className="py-6 text-center text-sm text-muted-foreground">هنوز برنامه‌ریزی گروهی ثبت نشده است.</p>
+          ) : (
+            <ScrollArea className="max-h-[60vh]">
+              <div className="grid gap-2">
+                {groups.map((g) => (
+                  <div key={g.id} className="rounded-lg border p-3" data-testid={`plan-group-row-${g.id.slice(0, 6)}`}>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Layers className="h-4 w-4 text-primary" />
+                      <span className="text-sm font-bold">{g.title}</span>
+                      <Badge variant="secondary">{g.employee.name}</Badge>
+                      <span className="text-xs text-muted-foreground">{faDate(g.scheduledAt)} — {faTime(g.scheduledAt)}</span>
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs">
+                      <Badge variant="secondary">{g.stats.total} مشتری</Badge>
+                      <Badge variant="secondary" className="bg-emerald-100 text-emerald-700">{g.stats.plansDone} انجام‌شده</Badge>
+                      {g.stats.plansOpen > 0 && <Badge variant="outline" className="border-sky-300 text-sky-700">{g.stats.plansOpen} باز</Badge>}
+                      {g.stats.plansCancelled > 0 && <Badge variant="secondary">{g.stats.plansCancelled} لغوشده</Badge>}
+                      {g.stats.skipped > 0 && <Badge variant="outline" className="border-amber-300 text-amber-700">{g.stats.skipped} تکراری رد‌شده</Badge>}
+                    </div>
+                    <div className="mt-2 flex justify-end">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="text-destructive hover:bg-destructive/10"
+                        disabled={groupDeleting === g.id}
+                        onClick={() => deleteGroup(g.id)}
+                      >
+                        <Trash2 className="h-4 w-4" />
+                        {groupDeleting === g.id ? 'در حال حذف…' : 'حذف گروه (لغو برنامه‌های باز)'}
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </ScrollArea>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setGroupsOpen(false)}>بستن</Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>

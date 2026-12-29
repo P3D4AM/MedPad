@@ -12,7 +12,9 @@
  * WHAT: the SAME fold policy, applied ONCE AT WRITE TIME into stored
  * shadow columns:
  *   Customer    : 13 norm text columns + 4 digits columns
- *   ErpCustomer :  5 norm text columns + 5 digits columns
+ *   ErpCustomer : 12 norm text columns + 8 digits columns (Phase 19:
+ *                 tel/mobile/address/mantagheh/city/ostan/zipCode joined
+ *                 the 5 Holoo-account columns of Phase 18)
  * maintained by AFTER INSERT / AFTER UPDATE OF <source columns> triggers
  * (they fire for EVERY writer — Prisma, raw SQL, the app API, Holoo sync —
  * because they live in the database, not in app code), plus an idempotent
@@ -47,7 +49,7 @@ import {
 /** The stored-column layer version — surfaced by the search routes as
  *  `engine` (additive evidence field; the search POLICY version stays
  *  '15.7.1' — the wire contract is unchanged). */
-export const SEARCH_STORE_VERSION = '18.1'
+export const SEARCH_STORE_VERSION = '19.1'
 
 // ── the column maps (source column → stored norm/digits column) ──────────
 // Customer text norms: the 13 searchable source columns of Customer.
@@ -75,13 +77,22 @@ const CUSTOMER_DIGITS: ReadonlyArray<readonly [string, string]> = [
   ['postalCode', 'digitsPostalCode'],
   ['erpCode', 'digitsErpCode'],
 ]
-// ErpCustomer: every searched expr of the Holoo mirror is phone-style.
+// ErpCustomer: the 5 Holoo-account columns of Phase 18 …
 const ERP_TEXT: ReadonlyArray<readonly [string, string]> = [
   ['code', 'normCode'],
   ['bedSarfasl', 'normBedSarfasl'],
   ['besSarfasl', 'normBesSarfasl'],
   ['nationalId', 'normNationalId'],
   ['economicId', 'normEconomicId'],
+  // … plus the 7 Phase-19 contact-mirror columns (the root-cause fix:
+  // the values a real Holoo sync leaves ONLY on the mirror row).
+  ['tel', 'normTel'],
+  ['mobile', 'normMobile'],
+  ['address', 'normAddress'],
+  ['mantagheh', 'normMantagheh'],
+  ['city', 'normCity'],
+  ['ostan', 'normOstan'],
+  ['zipCode', 'normZipCode'],
 ]
 const ERP_DIGITS: ReadonlyArray<readonly [string, string]> = [
   ['code', 'digitsCode'],
@@ -89,6 +100,9 @@ const ERP_DIGITS: ReadonlyArray<readonly [string, string]> = [
   ['besSarfasl', 'digitsBesSarfasl'],
   ['nationalId', 'digitsNationalId'],
   ['economicId', 'digitsEconomicId'],
+  ['tel', 'digitsTel'],
+  ['mobile', 'digitsMobile'],
+  ['zipCode', 'digitsZipCode'],
 ]
 
 /** the norm assignments of one table's trigger body, over NEW.<col> */
@@ -103,7 +117,10 @@ function triggerSets(
   return sets.join(', ')
 }
 
-/** one table's full DDL: ALTERs + INSERT trigger + UPDATE-OF trigger */
+/** one table's full DDL: ALTERs + INSERT trigger + UPDATE-OF trigger.
+ * Phase 19: each trigger is DROPped first then re-CREATEd — an upgraded
+ * database must pick up the NEW body (IF NOT EXISTS alone would keep
+ * the Phase-18 body forever and let the new shadow columns go stale). */
 function tableDdl(
   table: 'Customer' | 'ErpCustomer',
   text: ReadonlyArray<readonly [string, string]>,
@@ -115,8 +132,10 @@ function tableDdl(
   const sets = triggerSets(table, text, digits)
   return [
     ...alters,
-    `CREATE TRIGGER IF NOT EXISTS "${table}_norm_ins" AFTER INSERT ON "${table}" BEGIN UPDATE "${table}" SET ${sets} WHERE "id" = NEW."id"; END`,
-    `CREATE TRIGGER IF NOT EXISTS "${table}_norm_upd" AFTER UPDATE OF ${sourceCols} ON "${table}" BEGIN UPDATE "${table}" SET ${sets} WHERE "id" = NEW."id"; END`,
+    `DROP TRIGGER IF EXISTS "${table}_norm_ins"`,
+    `CREATE TRIGGER "${table}_norm_ins" AFTER INSERT ON "${table}" BEGIN UPDATE "${table}" SET ${sets} WHERE "id" = NEW."id"; END`,
+    `DROP TRIGGER IF EXISTS "${table}_norm_upd"`,
+    `CREATE TRIGGER "${table}_norm_upd" AFTER UPDATE OF ${sourceCols} ON "${table}" BEGIN UPDATE "${table}" SET ${sets} WHERE "id" = NEW."id"; END`,
   ]
 }
 
@@ -154,18 +173,20 @@ export const CUSTOMER_SEARCH_FAST_DDL: string[] = [
 
 /** The stored norm columns per searchable expression — the engine's fast
  *  WHERE is compiled from THIS map (keys = the wire field keys). NULL for
- *  fields whose fast path is absent (none today — every expr is stored). */
+ *  fields whose fast path is absent (none today — every expr is stored).
+ * Phase 19: the contact fields include the ErpCustomer mirror columns
+ * (e.tel/e.mobile/e.address/e.mantagheh/e.city/e.ostan/e.zipCode). */
 export const FAST_COLS: Record<string, { norm: string[]; digits: string[] }> = {
   name: { norm: ['c."normName"'], digits: [] },
   lastName: { norm: ['c."normLastName"'], digits: [] },
   title: { norm: ['c."normTitle"', 'c."normSpecialty"'], digits: [] },
   managerName: { norm: ['c."normManagerName"'], digits: [] },
-  phone: { norm: ['c."normPhone"'], digits: ['c."digitsPhone"'] },
+  phone: { norm: ['c."normPhone"', 'e."normTel"', 'e."normMobile"'], digits: ['c."digitsPhone"', 'e."digitsTel"', 'e."digitsMobile"'] },
   phone2: { norm: ['c."normPhone2"'], digits: ['c."digitsPhone2"'] },
-  address: { norm: ['c."normAddress"', 'c."normDistrict"'], digits: [] },
-  city: { norm: ['c."normCity"'], digits: [] },
-  province: { norm: ['c."normProvince"'], digits: [] },
-  postalCode: { norm: ['c."normPostalCode"'], digits: ['c."digitsPostalCode"'] },
+  address: { norm: ['c."normAddress"', 'c."normDistrict"', 'e."normAddress"', 'e."normMantagheh"'], digits: [] },
+  city: { norm: ['c."normCity"', 'e."normCity"'], digits: [] },
+  province: { norm: ['c."normProvince"', 'e."normOstan"'], digits: [] },
+  postalCode: { norm: ['c."normPostalCode"', 'e."normZipCode"'], digits: ['c."digitsPostalCode"', 'e."digitsZipCode"'] },
   code: { norm: ['c."normErpCode"', 'e."normCode"'], digits: ['c."digitsErpCode"', 'e."digitsCode"'] },
   sarfasl: { norm: ['e."normBedSarfasl"', 'e."normBesSarfasl"'], digits: ['e."digitsBedSarfasl"', 'e."digitsBesSarfasl"'] },
   nationalId: { norm: ['e."normNationalId"'], digits: ['e."digitsNationalId"'] },
@@ -185,15 +206,18 @@ let layerCache: boolean | null = null
  *  the equivalence tests A/B-compare both paths). The probe is cached per
  *  process — the boot migration installs the layer before the server
  *  accepts its first search request, so the cache can never go stale in a
- *  live process. */
+ *  live process. Phase 19: the probe ALSO requires the mirror shadow
+ *  columns (normTel on ErpCustomer) — a dev.13 database whose ALTERs
+ *  somehow failed must fall back to legacy, which still searches the
+ *  mirror exprs inline (identical results, slower). */
 export async function fastLayerOk(db: RawDb): Promise<boolean> {
   if (process.env.MEDPAD_SEARCH_LEGACY === '1') return false
   if (layerCache !== null) return layerCache
   try {
-    const rows = await db.$queryRawUnsafe<Array<{ c: number; e: number }>>(
-      `SELECT (SELECT COUNT(*) FROM pragma_table_info('Customer') WHERE name='normName') AS c, (SELECT COUNT(*) FROM pragma_table_info('ErpCustomer') WHERE name='normCode') AS e`,
+    const rows = await db.$queryRawUnsafe<Array<{ c: number; e: number; m: number }>>(
+      `SELECT (SELECT COUNT(*) FROM pragma_table_info('Customer') WHERE name='normName') AS c, (SELECT COUNT(*) FROM pragma_table_info('ErpCustomer') WHERE name='normCode') AS e, (SELECT COUNT(*) FROM pragma_table_info('ErpCustomer') WHERE name='normTel') AS m`,
     )
-    layerCache = (rows[0]?.c ?? 0) > 0 && (rows[0]?.e ?? 0) > 0
+    layerCache = (rows[0]?.c ?? 0) > 0 && (rows[0]?.e ?? 0) > 0 && (rows[0]?.m ?? 0) > 0
   } catch {
     layerCache = false // any probe failure → the legacy engine (same results)
   }

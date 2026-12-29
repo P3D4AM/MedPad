@@ -206,6 +206,14 @@
       "namedRegex": "^/api/panel/geo/nodes/(?<nxtPid>[^/]+?)(?:/)?$"
     },
     {
+      "page": "/api/planned-visits/groups/[id]",
+      "regex": "^/api/planned\\-visits/groups/([^/]+?)(?:/)?$",
+      "routeKeys": {
+        "nxtPid": "nxtPid"
+      },
+      "namedRegex": "^/api/planned\\-visits/groups/(?<nxtPid>[^/]+?)(?:/)?$"
+    },
+    {
       "page": "/api/planned-visits/[id]",
       "regex": "^/api/planned\\-visits/([^/]+?)(?:/)?$",
       "routeKeys": {
@@ -448,6 +456,12 @@
       "namedRegex": "^/api/app/planned\\-visits(?:/)?$"
     },
     {
+      "page": "/api/app/plans/search",
+      "regex": "^/api/app/plans/search(?:/)?$",
+      "routeKeys": {},
+      "namedRegex": "^/api/app/plans/search(?:/)?$"
+    },
+    {
       "page": "/api/app/proximity",
       "regex": "^/api/app/proximity(?:/)?$",
       "routeKeys": {},
@@ -614,6 +628,18 @@
       "regex": "^/api/planned\\-visits(?:/)?$",
       "routeKeys": {},
       "namedRegex": "^/api/planned\\-visits(?:/)?$"
+    },
+    {
+      "page": "/api/planned-visits/bulk",
+      "regex": "^/api/planned\\-visits/bulk(?:/)?$",
+      "routeKeys": {},
+      "namedRegex": "^/api/planned\\-visits/bulk(?:/)?$"
+    },
+    {
+      "page": "/api/planned-visits/groups",
+      "regex": "^/api/planned\\-visits/groups(?:/)?$",
+      "routeKeys": {},
+      "namedRegex": "^/api/planned\\-visits/groups(?:/)?$"
     },
     {
       "page": "/api/push/key",

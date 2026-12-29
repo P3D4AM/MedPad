@@ -52,6 +52,8 @@ export interface Checkin {
   // mission 12 / item 9 — every recording of the event (ordered); the panel
   // renders one AudioPlayer per file. Legacy events fall back to voicePath.
   voiceFiles?: { id: string; path: string }[]
+  /** Phase 19 — the event's check-in/out photos (panel display). */
+  photos?: { id: string; path: string; mime: string }[]
 }
 
 // phase 2 / §2 — one append-only entry of a report's edit history
