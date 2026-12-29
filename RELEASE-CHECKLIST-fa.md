@@ -93,3 +93,12 @@
 - **SHA-256 (محلی == digest رسمی گیت‌هاب):** ZIP `a61a174513ef741f9a43581c0805a0acd344d773e9edcb05648ec429e6ecc6f5` · APK `dd3cb22502256bf9b327460135fae861e26c25748e0e011ed20bd81c2dbbccaa` · گزارش `8f27a0059c0b49dc0b46e569d803ec862a12ed8c937323b9895f76e160ffad2f`.
 - **دانلود-برگشتی:** هر ۵ asset از خود GitHub دانلود و **بایت‌به‌بایت یکسان** + هر دو هش مطابق ✓.
 - تگ/ریلیز dev.12 دست‌نخورده ماند؛ rگرسیون کامل ۱۹ سوئیت (سجل در WORKLOG Task 86).
+
+
+---
+
+## انتشار v1.9.16-dev.14 (Dec 29, 2026 — Task 87 / فاز ۱۹)
+
+- **تگ:** `v1.9.16-dev.14` روی کامیت `03aec43` (ls-remote: `cc8a5e65`) · `target_commitish=develop` · **Pre-release id 502187982** · ۵ asset: `MedPad-offline-1.9.16-dev.14.zip` (۱۴۸٬۱۳۳٬۷۳۱ بایت / ۳٬۸۸۶ مدخل؛ unzip -t ✓؛ مستثنی‌ها برقرار — بدون Android/ و audit-tests/؛ install.bat CRLF حفظ؛ جاروی امنیتی پاک؛ رشته‌ها dev.14) + `MedPad-1.9.16-dev.14.apk` (۹٬۳۹۲٬۸۴۴ بایت · vCode 32 · apksigner v2 VERIFIED · zipalign ✓) + `DEV14-MISSION-REPORT-fa.md` + `SHA256SUMS.txt` + `SHA1SUMS.txt`.
+- **راستی‌آزمایی:** دانلود-برگشتی هر ۵ asset از خود گیت‌هاب — بایت‌به‌بایت (اندازه‌ها) + SHA-256 و SHA-1 (SUMs) همه MATCH؛ **digest گیت‌هاب == SHA-256 محلی** برای ZIP (`9b4d12f1…7145`) و APK (`fc4006b9…ae63`) و گزارش (`e89c60a3…8f44`) ✓.
+- **کیفیت درخت انتشار:** run-all = ALL-SUITES-PASS (۲۰ سوئیت · ۸۸۱ چک · صفر FAIL)؛ سوئیت جدید dev.14 = 59/0؛ hardening باندل = 140/0؛ tsc CLEAN؛ راند-تریپ وصلهٔ ۳۵ = بایت‌به‌بایت؛ Holoo صفر تغییر (HF1). **main دست‌نخورده** (`8db3319`)؛ بدون force-push؛ تگ/ریلیز dev.13 دست‌نخورده.
