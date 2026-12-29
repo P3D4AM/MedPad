@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [Doctor::class, PendingCheckin::class, PendingLocation::class, PlannedVisitEntity::class, OpEventEntity::class, CustomerLinkEntity::class, CustomerProfileCache::class, PendingCustomerOp::class],
-    version = 15,
+    version = 16,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -231,13 +231,23 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        /** The REAL migration chain (4 → 15). Production use (Backup &
+        // ── Phase 19 (v1.9.16-dev.14, mission item 3) — v15 → v16. ADDITIVE
+        // only: one nullable JSON column on `pending_checkins` carrying the
+        // local photo file paths of a queued check-in / check-out. No other
+        // table is touched; legacy rows keep NULL (no photos).
+        private val MIGRATION_15_16 = object : Migration(15, 16) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE pending_checkins ADD COLUMN photoPaths TEXT")
+            }
+        }
+
+        /** The REAL migration chain (4 → 16). Production use (Backup &
          *  Restore, Nov 2026): the legacy-DB import opens a COPY of an old
          *  install's database with the SAME chain — the migration history
          *  IS the old→current schema mapping (every step is additive), and
          *  Room validates the result against the current entities. */
         fun migrations(): Array<Migration> =
-            arrayOf(MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15)
+            arrayOf(MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16)
 
         /** Test-only accessor (unit tests build a throwaway instance on a
          *  version-9 file and must install the SAME real migrations). */

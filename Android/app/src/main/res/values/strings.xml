@@ -459,6 +459,22 @@
     <string name="search_server_error">خطا در جستجوی سرور — نمایش نتیجه‌های محلی</string>
     <string name="search_server_empty">نتیجه‌ای در سرور یافت نشد</string>
     <string name="search_server_opening">در حال همگام‌سازی این مشتری…</string>
+
+    <!-- ── Phase 19 (v1.9.16-dev.14) — mission item 3: check-in/out photos ── -->
+    <string name="photo_section">تصاویر چک‌این (اختیاری)</string>
+    <string name="photo_section_checkout">تصاویر چک‌اوت (اختیاری)</string>
+    <string name="photo_take_camera">دوربین</string>
+    <string name="photo_pick_gallery">از فایل‌ها</string>
+    <string name="photo_limit">حداکثر %1$s تصویر برای هر رویداد مجاز است</string>
+    <string name="photo_invalid">تصویر خوانده نشد — انتخاب دیگری امتحان کنید</string>
+    <string name="photo_remove">حذف تصویر</string>
+    <string name="photo_count">تصاویر: %1$s</string>
+
+    <!-- ── Phase 19 — mission item 4: the plans server search ── -->
+    <string name="plans_search_hint">جستجوی برنامه‌ها (نام مشتری یا یادداشت)…</string>
+    <string name="plans_search_server_status">نتایج سرور: %1$s از %2$s — صفحهٔ %3$s</string>
+    <string name="plans_search_server_error">خطا در جستجوی سرور — نمایش برنامه‌های محلی</string>
+    <string name="plans_search_server_empty">برنامه‌ای مطابق عبارت یافت نشد</string>
     <!-- v1.9.16-dev.11 (mission part 6) — HTTPS/subdomain connection -->
     <string name="server_scheme_flipped">با %1$s به سرور وصل شدیم — همین طرح ذخیره شد</string>
 </resources>

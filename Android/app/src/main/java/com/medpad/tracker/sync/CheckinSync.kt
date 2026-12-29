@@ -75,10 +75,15 @@ object CheckinSync {
      *  JSON array (pending_checkins.voicePaths, Room v13); legacy single-
      *  file rows keep their `voicePath` and both read through
      *  PendingCheckin.voiceFiles(). */
-    suspend fun enqueue(kind: String, customerId: String?, note: String, voiceFiles: List<File>, lat: Double?, lng: Double?, accuracyM: Double? = null): PendingCheckin {
+    suspend fun enqueue(kind: String, customerId: String?, note: String, voiceFiles: List<File>, lat: Double?, lng: Double?, accuracyM: Double? = null, photoFiles: List<File> = emptyList()): PendingCheckin {
         val db = AppDatabase.get(TrackerContext.app)
         val voicePathsJson = if (voiceFiles.isEmpty()) null else {
             org.json.JSONArray(voiceFiles.map { it.absolutePath }).toString()
+        }
+        // Phase 19 (mission item 3) — the compressed photo copies ride the
+        // SAME pattern: a JSON array of local paths, owned by the queue item.
+        val photoPathsJson = if (photoFiles.isEmpty()) null else {
+            org.json.JSONArray(photoFiles.map { it.absolutePath }).toString()
         }
         val item = PendingCheckin(
             localId = UUID.randomUUID().toString(),
@@ -86,6 +91,7 @@ object CheckinSync {
             customerId = customerId,
             note = note,
             voicePaths = voicePathsJson,
+            photoPaths = photoPathsJson,
             lat = lat,
             lng = lng,
             accuracy = accuracyM,
@@ -97,7 +103,8 @@ object CheckinSync {
             relatedType = item.kind,
             relatedId = item.customerId,
             message = "ثبت در صف آفلاین" +
-                if (voiceFiles.isNotEmpty()) " — ${voiceFiles.size} فایل صوتی" else "",
+                (if (voiceFiles.isNotEmpty()) " — ${voiceFiles.size} فایل صوتی" else "") +
+                (if (photoFiles.isNotEmpty()) " — ${photoFiles.size} تصویر" else ""),
         )
         return item.copy(uid = uid)
     }
@@ -154,7 +161,10 @@ object CheckinSync {
     suspend fun clearQueue(): Int = withContext(Dispatchers.IO) {
         val db = AppDatabase.get(TrackerContext.app)
         val items = db.pendingCheckinDao().all()
-        items.forEach { it.voiceFiles().forEach { f -> f.delete() } }
+        items.forEach {
+            it.voiceFiles().forEach { f -> f.delete() }
+            it.photoFiles().forEach { f -> f.delete() }
+        }
         db.pendingCheckinDao().clearAll()
         // mission item 10 — the drop is USER-CONFIRMED (change-server flow)
         // and must be visible in the admin's event report
@@ -207,6 +217,9 @@ object CheckinSync {
         // same request (multipart `voice` parts, server form.getAll);
         // missing files (e.g. cleared cache by hand) are skipped honestly.
         val voices = item.voiceFiles().filter { it.exists() }
+        // Phase 19 (mission item 3) — the event's photos ride the same
+        // multipart (as `photo` parts); missing files are skipped honestly.
+        val photos = item.photoFiles().filter { it.exists() }
         // Package 1: in-flight marker — if the process dies here, the next
         // flush's resetSending() brings the item back to 'pending'.
         db.pendingCheckinDao().update(item.copy(status = QUEUE_STATUS_SENDING))
@@ -222,6 +235,7 @@ object CheckinSync {
                     voices = voices,
                     clientAt = item.createdAt, // v1.9.12 (phase 1): real event time
                     accuracyM = item.accuracy,  // G-6 (phase 1 / task 2)
+                    photos = photos,            // Phase 19 (mission item 3)
                 )
                 else -> ApiClient.checkout(
                     note = item.note,
@@ -231,6 +245,7 @@ object CheckinSync {
                     lat = item.lat,            // G-6 (phase 1 / task 2)
                     lng = item.lng,
                     accuracyM = item.accuracy,
+                    photos = photos,            // Phase 19 (mission item 3)
                 )
             }
             if (resp.optBoolean("ok")) {
@@ -242,6 +257,7 @@ object CheckinSync {
                 // key). Before this, uploaded files piled up in
                 // filesDir/voice forever.
                 voices.forEach { it.delete() }
+                photos.forEach { it.delete() }
                 lastError = null
                 markSessionAlive()
                 // mission item 10 — the SERVER confirmed this item

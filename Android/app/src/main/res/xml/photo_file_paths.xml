@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Phase 19 (mission item 3) — the camera capture target of the
+     check-in / check-out photo picker: the app's private files/photos
+     dir. WRITE-only grant to the system camera app via FileProvider. -->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <files-path name="medpad_photos" path="photos/" />
+</paths>

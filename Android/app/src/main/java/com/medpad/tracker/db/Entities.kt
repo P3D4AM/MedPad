@@ -278,6 +278,9 @@ data class PendingCheckin(
     /** mission 12 / item 9 — JSON array of local voice file paths (multiple
      *  recordings per event). Null on legacy rows (see [voiceFiles]). */
     val voicePaths: String? = null,
+    /** Phase 19 (mission item 3) — JSON array of local PHOTO file paths
+     *  (check-in / check-out images). Null when the event has no photos. */
+    val photoPaths: String? = null,
     val lat: Double? = null,
     val lng: Double? = null,
     val accuracy: Double? = null,      // G-6: GPS accuracy (meters)
@@ -302,6 +305,22 @@ data class PendingCheckin(
             if (out.isNotEmpty()) return out
         }
         return voicePath?.takeIf { it.isNotEmpty() }?.let { listOf(File(it)) } ?: emptyList()
+    }
+
+    /** Phase 19 (mission item 3) — every local photo file of this item
+     *  (the compressed JPEG copies the picker produced). Missing files
+     *  are filtered by the callers, exactly like the voices. */
+    fun photoFiles(): List<File> {
+        val json = photoPaths ?: return emptyList()
+        val out = ArrayList<File>()
+        try {
+            val arr = org.json.JSONArray(json)
+            for (i in 0 until arr.length()) {
+                val p = arr.optString(i)
+                if (p.isNotEmpty() && p != "null") out.add(File(p))
+            }
+        } catch (_: Exception) { }
+        return out
     }
 }
 

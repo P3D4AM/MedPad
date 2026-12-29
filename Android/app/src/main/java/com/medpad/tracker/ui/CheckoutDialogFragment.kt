@@ -48,6 +48,16 @@ class CheckoutDialogFragment(
     private val scope = CoroutineScope(Dispatchers.Main)
     private val recorder = VoiceRecorder(TrackerContext.app)
     private val handler = Handler(Looper.getMainLooper())
+
+    // ── Phase 19 (mission item 3) — the photo picker (same contract as the
+    // check-in dialog; result-launchers are field-initialized BEFORE the
+    // fragment reaches CREATED).
+    private val photoPicker = PhotoPicker(
+        fragment = this,
+        onChanged = { renderPhotoStrip() },
+        onError = { msg -> tvRecState?.text = msg },
+    )
+    private var boxPhotos: LinearLayout? = null
     private val recTicker = object : Runnable {
         override fun run() {
             val sec = ((System.currentTimeMillis() - startedAt) / 1000).toInt()
@@ -69,6 +79,35 @@ class CheckoutDialogFragment(
         // mission 12 / item 5 — on checkout the voice is REQUIRED (server
         // contract: no voice → 400); the label carries the star.
         tvRecState?.text = getString(R.string.record_voice_required)
+
+        // ── Phase 19 (mission item 3) — the PHOTO section (camera + gallery
+        // + a live multi-image preview strip), right under the voice label.
+        (view as? android.view.ViewGroup)?.let { vg ->
+            val pad = (6 * resources.displayMetrics.density).toInt()
+            val row = LinearLayout(requireContext()).apply { orientation = LinearLayout.VERTICAL }
+            val btns = LinearLayout(requireContext()).apply { orientation = LinearLayout.HORIZONTAL }
+            fun smallButton(label: String, onClick: () -> Unit): Button = Button(requireContext()).apply {
+                text = label
+                isAllCaps = false
+                textSize = 12f
+                minHeight = 0
+                minWidth = 0
+                setPadding(pad * 2, pad / 2, pad * 2, pad / 2)
+                setOnClickListener { onClick() }
+            }
+            val tvLabel = TextView(requireContext()).apply {
+                text = getString(R.string.photo_section_checkout)
+                textSize = 13f
+                setPadding(0, pad, 0, 0)
+            }
+            btns.addView(smallButton(getString(R.string.photo_take_camera)) { photoPicker.openCamera() })
+            btns.addView(smallButton(getString(R.string.photo_pick_gallery)) { photoPicker.openGallery() })
+            boxPhotos = LinearLayout(requireContext()).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(tvLabel)
+            row.addView(btns)
+            row.addView(boxPhotos)
+            vg.addView(row, vg.childCount)
+        }
 
         val edNote = view.findViewById<NoPasteEditText>(R.id.edNote)
         val btnCancel = view.findViewById<Button>(R.id.btnCancel)
@@ -162,6 +201,7 @@ class CheckoutDialogFragment(
                         val item = CheckinSync.enqueue(
                             "checkout", null, note, voices,
                             fix?.lat, fix?.lng, fix?.accuracyM,
+                            photoFiles = photoPicker.files(),
                         )
                         enqueued = true
                         CheckinSync.flush() >= 0
@@ -177,6 +217,7 @@ class CheckoutDialogFragment(
                 // mission 12 / item 10 — the queue item owns the files now; a
                 // later cancel must never delete a queued item's files
                 if (enqueued) recorder.handOverTakes()
+                if (enqueued) photoPicker.handOver()
                 recorder.release()
                 progress.visibility = View.GONE
                 if (ok) {
@@ -226,6 +267,51 @@ class CheckoutDialogFragment(
             String.format(Locale.US, "%02d:%02d", sec / 60, sec % 60),
         )
         renderTakes()
+    }
+
+    /** Phase 19 (mission item 3) — the photo preview strip (identical to
+     *  the check-in dialog: one removable thumbnail per attached image). */
+    private fun renderPhotoStrip() {
+        val box = boxPhotos ?: return
+        box.removeAllViews()
+        val size = (56 * resources.displayMetrics.density).toInt()
+        val pad = (4 * resources.displayMetrics.density).toInt()
+        for (f in photoPicker.files()) {
+            val cell = LinearLayout(requireContext()).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(pad, pad, pad, pad)
+            }
+            val iv = android.widget.ImageView(requireContext()).apply {
+                layoutParams = LinearLayout.LayoutParams(size, size)
+                scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                setImageBitmap(decodeThumb(f, size))
+            }
+            val del = Button(requireContext()).apply {
+                text = getString(R.string.photo_remove)
+                textSize = 10f
+                isAllCaps = false
+                minHeight = 0
+                minWidth = 0
+                setPadding(pad, 0, pad, 0)
+                setOnClickListener { photoPicker.remove(f) }
+            }
+            cell.addView(iv)
+            cell.addView(del)
+            box.addView(cell)
+        }
+    }
+
+    private fun decodeThumb(f: java.io.File, size: Int): android.graphics.Bitmap? = try {
+        val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(f.absolutePath, opts)
+        var sample = 1
+        while (opts.outWidth / (sample * 2) >= size || opts.outHeight / (sample * 2) >= size) sample *= 2
+        android.graphics.BitmapFactory.decodeFile(
+            f.absolutePath,
+            android.graphics.BitmapFactory.Options().apply { inSampleSize = sample },
+        )
+    } catch (_: Exception) {
+        null
     }
 
     /** mission 12 / item 9 — the takes list (same rows as the check-in

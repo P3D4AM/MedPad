@@ -247,7 +247,7 @@ class DoctorsMapActivity : AppCompatActivity() {
             val m = Marker(map).apply {
                 position = GeoPoint(d.lat, d.lng)
                 setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
-                title = d.name
+                title = d.fullName // Phase 19 (mission item 5): the FULL name
                 // package 8 — city (when set) shown with the address
                 snippet = listOfNotNull(d.city, d.address).joinToString(" — ")
                 setOnMarkerClickListener { _, _ ->

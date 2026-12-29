@@ -86,7 +86,26 @@ class PlansActivity : AppCompatActivity() {
     // owner request — view mode + filters
     private var mode: String = MODE_DAY          // day | all
     private var fStatus: String = "all"          // all|scheduled|overdue|done|needs_reschedule|cancelled
-    private var fCustomer: String = "all"        // customer id | "all"
+    private var fCustomer: String = "all"        // customer id | "all" — Phase 19: no longer user-settable
+                                                  // (the name-chips UI is gone); the API + data keep IDs
+
+    // ── Phase 19 (mission item 4) — the SERVER-SEARCH mode ─────────────
+    // A «جستجوی سرور» chip toggles a server-side plans search (the SAME
+    // standing pattern as the customers screen: debounced 350ms, only the
+    // last generation renders, honest Persian banners, paginated 25/page
+    // with a «نتیجه‌های بیشتر» footer). NEVER a local full fetch — the
+    // mission forbids it; the search phrase runs on the SERVER against the
+    // employee's own plans (assigned-customer names + notes).
+    private var serverMode = false
+    private var serverQuery = ""
+    private var serverHits: MutableList<PlannedVisitEntity> = mutableListOf()
+    private var serverTotal = 0
+    private var serverPage = 1
+    private var serverHasMore = false
+    private var searchGen = 0
+    private val searchDebounce = android.os.Handler(android.os.Looper.getMainLooper())
+    private var edSearch: EditText? = null
+    private val searchHitsAdapter = SearchHitsAdapter()
 
     companion object {
         const val MODE_DAY = "day"
@@ -140,6 +159,45 @@ class PlansActivity : AppCompatActivity() {
 
         recycler.layoutManager = LinearLayoutManager(this)
         recycler.adapter = adapter
+
+        // ── Phase 19 (mission item 4) — the search bar (added
+        // programmatically; the committed layout stays untouched): an
+        // EditText whose typing arms the server-search mode, ABOVE the
+        // filter chips row.
+        (findViewById<View>(R.id.boxFilters).parent as? android.widget.ScrollView)?.let { sv ->
+            val root = sv.parent as? android.view.ViewGroup
+            val idx = root?.indexOfChild(sv) ?: -1
+            val pad = (8 * resources.displayMetrics.density).toInt()
+            val bar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(pad, pad, pad, 0)
+            }
+            edSearch = EditText(this).apply {
+                hint = getString(R.string.plans_search_hint)
+                isSingleLine = true
+                textSize = 14f
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                addTextChangedListener(object : android.text.TextWatcher {
+                    override fun beforeTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
+                    override fun onTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
+                    override fun afterTextChanged(e: android.text.Editable?) {
+                        val q = e?.toString()?.trim().orEmpty()
+                        if (q == serverQuery) return
+                        serverQuery = q
+                        if (q.isEmpty()) {
+                            // leaving the server mode: back to the local cache
+                            if (serverMode) exitServerMode()
+                        } else {
+                            if (!serverMode) enterServerMode()
+                            scheduleServerSearch()
+                        }
+                    }
+                })
+            }
+            bar.addView(edSearch)
+            root?.addView(bar, idx.coerceAtLeast(0))
+        }
 
         findViewById<ImageButton>(R.id.btnBack).setOnClickListener { finish() }
         // owner fix — the header calendar icon opens the Jalali picker now
@@ -262,6 +320,9 @@ class PlansActivity : AppCompatActivity() {
     }
 
     private fun render() {
+        // Phase 19 (mission item 4) — the server-search results own the
+        // list while the mode is active (onResume/sync must not overwrite).
+        if (serverMode) return
         scope.launch {
             val plans = withContext(Dispatchers.IO) {
                 // read through the same singleton the sync writes to
@@ -497,37 +558,188 @@ class PlansActivity : AppCompatActivity() {
             })
         }
 
-        // customer — chips derived from the cached plans themselves
-        boxFilters.addView(chip(getString(R.string.filter_customer_all), fCustomer == "all", 0xFF7C3AED.toInt()) {
-            fCustomer = "all"; buildFilterChips(); render()
+        // ── Phase 19 (mission item 6): the customer-NAME filter is GONE
+        // (the owner asked to remove exactly that filter). The plan data
+        // and the API still carry Customer ID (customerId + the server
+        // where-clause unchanged); finding a specific customer's plans now
+        // goes through the server search below (name → plans). The status
+        // chips and the day/all view stay exactly as they were. ──
+
+        // ── Phase 19 (mission item 4) — the server-search chip ──
+        boxFilters.addView(chip(getString(R.string.search_server_chip), serverMode, 0xFF7C3AED.toInt()) {
+            if (serverMode) exitServerMode() else {
+                if (serverQuery.isEmpty()) {
+                    Toast.makeText(this, R.string.plans_search_hint, Toast.LENGTH_SHORT).show()
+                } else enterServerMode()
+            }
         })
-        // generation guard: a rebuild during the async load must not
-        // re-append stale chips
-        val gen = ++chipsGen
+    }
+
+    // ── Phase 19 (mission item 4) — the server-search machinery ────────
+
+    private fun enterServerMode() {
+        serverMode = true
+        serverHits.clear(); serverTotal = 0; serverPage = 1; serverHasMore = false
+        buildFilterChips()
+        scheduleServerSearch(immediate = true)
+    }
+
+    private fun exitServerMode() {
+        serverMode = false
+        serverHits.clear(); serverTotal = 0; serverPage = 1; serverHasMore = false
+        searchDebounce.removeCallbacksAndMessages(null)
+        searchGen++
+        buildFilterChips()
+        recycler.adapter = adapter
+        render()
+    }
+
+    private fun scheduleServerSearch(immediate: Boolean = false) {
+        searchDebounce.removeCallbacksAndMessages(null)
+        if (!serverMode) return
+        if (immediate) serverSearch(1) else searchDebounce.postDelayed({ serverSearch(1) }, 350L)
+    }
+
+    private fun serverSearch(page: Int) {
+        if (!serverMode || serverQuery.isEmpty()) return
+        val gen = ++searchGen
         scope.launch {
-            val customers = withContext(Dispatchers.IO) {
-                try {
-                    val dao = com.medpad.tracker.db.AppDatabase
-                        .get(com.medpad.tracker.sync.TrackerContext.app)
-                        .plannedVisitDao()
-                    val seen = LinkedHashMap<String, String>()
-                    dao.all().forEach { p ->
-                        if (p.customerAssigned && !p.customerName.isNullOrEmpty() && !seen.containsKey(p.customerId)) {
-                            seen[p.customerId] = p.customerName
-                        }
-                    }
-                    seen.entries.map { it.key to it.value }
-                } catch (_: Exception) {
-                    emptyList()
+            try {
+                val resp = withContext(Dispatchers.IO) {
+                    ApiClient.searchPlans(serverQuery, page = page, pageSize = 25)
                 }
-            }
-            if (customers.isEmpty() || gen != chipsGen) return@launch
-            customers.forEach { (id, name) ->
-                val b = chip(name, fCustomer == id, 0xFF7C3AED.toInt()) {
-                    fCustomer = id; buildFilterChips(); render()
+                if (gen != searchGen) return@launch // superseded
+                val arr = resp.optJSONArray("plans") ?: org.json.JSONArray()
+                if (page == 1) serverHits.clear()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    fun nullable(key: String): String? = if (o.isNull(key)) null else o.optString(key).ifEmpty { null }
+                    val c = o.optJSONObject("customer")
+                    serverHits.add(
+                        PlannedVisitEntity(
+                            id = o.getString("id"),
+                            customerId = o.getString("customerId"),
+                            dayKey = o.optString("dayKey", ""),
+                            timeLocal = o.optString("timeLocal", "--:--"),
+                            scheduledAtMs = try {
+                                java.time.Instant.parse(o.optString("scheduledAt")).toEpochMilli()
+                            } catch (_: Exception) { 0L },
+                            durationMin = o.optInt("durationMin", 30),
+                            priority = o.optString("priority", "normal"),
+                            status = o.optString("status", "scheduled"),
+                            note = nullable("note"),
+                            visitId = nullable("visitId"),
+                            visitStartLocal = if (o.isNull("visitStartLocal")) null else o.optString("visitStartLocal", null),
+                            visitOpen = o.optBoolean("visitOpen", false),
+                            overdue = o.optBoolean("overdue", false),
+                            customerName = c?.let { cc ->
+                                if (cc.isNull("name") && cc.isNull("lastName")) null
+                                else listOfNotNull(
+                                    if (cc.isNull("name")) null else cc.optString("name").ifEmpty { null },
+                                    if (cc.isNull("lastName")) null else cc.optString("lastName").ifEmpty { null },
+                                ).joinToString(" ").ifEmpty { null }
+                            },
+                            customerType = c?.let { if (it.isNull("type")) null else it.optString("type") },
+                            customerAddress = c?.let { if (it.isNull("address")) null else it.optString("address").ifEmpty { null } },
+                            customerPhone = c?.let { if (it.isNull("phone")) null else it.optString("phone").ifEmpty { null } },
+                            customerAssigned = c?.optBoolean("assigned", false) ?: false,
+                        )
+                    )
                 }
-                boxFilters.post { if (gen == chipsGen) boxFilters.addView(b) }
+                serverTotal = resp.optInt("total", serverHits.size)
+                serverPage = resp.optInt("page", page)
+                serverHasMore = serverPage < resp.optInt("pages", 1)
+                renderServerHits()
+            } catch (e: Exception) {
+                if (gen != searchGen) return@launch
+                // honest fallback: back to the local cache + a visible reason
+                Toast.makeText(this@PlansActivity, R.string.plans_search_server_error, Toast.LENGTH_SHORT).show()
+                exitServerMode()
             }
+        }
+    }
+
+    private fun renderServerHits() {
+        recycler.adapter = searchHitsAdapter
+        searchHitsAdapter.notifyDataSetChanged()
+        tvSyncInfo.text = getString(
+            R.string.plans_search_server_status,
+            serverHits.size.toString(), serverTotal.toString(), serverPage.toString(),
+        )
+        tvSyncInfo.visibility = View.VISIBLE
+        boxState.visibility = View.GONE
+    }
+
+    /** the plan's Jalali date label (server-local wall-clock → Jalali). */
+    private fun jalaliOf(ms: Long): String {
+        val cal = java.util.Calendar.getInstance().apply {
+            timeZone = java.util.TimeZone.getTimeZone("Asia/Tehran")
+            timeInMillis = ms
+        }
+        val j = JalaliDate.fromGregorian(
+            cal.get(java.util.Calendar.YEAR),
+            cal.get(java.util.Calendar.MONTH) + 1,
+            cal.get(java.util.Calendar.DAY_OF_MONTH),
+        )
+        return JalaliDate.formatFa(j)
+    }
+
+    /** the server-hits adapter: plan rows + an honest «نتیجه‌های بیشتر»
+     *  footer when more pages exist. Reuses the SAME row rendering as the
+     *  local list (the plan details dialog opens exactly as before). */
+    private inner class SearchHitsAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+        private val TYPE_HIT = 0
+        private val TYPE_MORE = 1
+
+        inner class HitVH(v: View) : RecyclerView.ViewHolder(v) {
+            val tvTitle: TextView = v as TextView
+        }
+
+        inner class MoreVH(v: View) : RecyclerView.ViewHolder(v)
+
+        override fun getItemViewType(pos: Int): Int =
+            if (serverHasMore && pos == serverHits.size) TYPE_MORE else TYPE_HIT
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+            val ctx = parent.context
+            return if (viewType == TYPE_MORE) {
+                val b = Button(ctx).apply {
+                    text = getString(R.string.search_server_more)
+                    isAllCaps = false
+                    layoutParams = RecyclerView.LayoutParams(
+                        RecyclerView.LayoutParams.MATCH_PARENT, RecyclerView.LayoutParams.WRAP_CONTENT,
+                    )
+                }
+                MoreVH(b)
+            } else {
+                // a simple one-line hit row: time + full customer name + status
+                val tv = TextView(ctx).apply {
+                    textSize = 14f
+                    setPadding(24, 18, 24, 18)
+                }
+                HitVH(tv)
+            }
+        }
+
+        override fun getItemCount(): Int = serverHits.size + if (serverHasMore) 1 else 0
+
+        override fun onBindViewHolder(h: RecyclerView.ViewHolder, pos: Int) {
+            if (getItemViewType(pos) == TYPE_MORE) {
+                (h.itemView as? Button)?.setOnClickListener { serverSearch(serverPage + 1) }
+                return
+            }
+            val plan = serverHits[pos]
+            val tv = (h as HitVH).tvTitle
+            val name = plan.customerName ?: getString(R.string.customer_unknown)
+            val statusLabel = when (statusKey(plan)) {
+                "overdue" -> getString(R.string.plan_overdue)
+                "done" -> getString(R.string.plan_section_done)
+                "cancelled" -> getString(R.string.plan_section_cancelled)
+                "needs_reschedule" -> getString(R.string.plan_section_needs_reschedule)
+                else -> getString(R.string.plan_section_remaining)
+            }
+            tv.text = "${plan.timeLocal} · $name — $statusLabel (${jalaliOf(plan.scheduledAtMs)})"
+            tv.setOnClickListener { showDetails(plan) }
         }
     }
 

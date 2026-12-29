@@ -68,6 +68,20 @@
             android:exported="false"
             android:foregroundServiceType="location" />
 
+        <!-- Phase 19 (v1.9.16-dev.14, mission item 3) — the camera capture
+             target of the check-in / check-out photo picker (write-only
+             grant to the system camera app; the gallery path uses the
+             document picker and needs no provider). -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.photoprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/photo_file_paths" />
+        </provider>
+
         <!-- phase 3: restart the tracking service after reboot (24/7
              continuity). exported=false is NOT allowed for manifest
              receivers of protected broadcasts, but BOOT_COMPLETED is a

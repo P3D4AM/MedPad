@@ -320,6 +320,7 @@ object BackupManager {
                         note = o.optString("note", ""),
                         voicePath = o.strOrNull("voicePath"),
                         voicePaths = o.strOrNull("voicePaths"),
+                        photoPaths = o.strOrNull("photoPaths"), // Phase 19 (mission item 3)
                         lat = o.dblOrNull("lat"),
                         lng = o.dblOrNull("lng"),
                         accuracy = o.dblOrNull("accuracy"),
@@ -687,6 +688,7 @@ object BackupManager {
         .put("note", p.note)
         .putOpt("voicePath", p.voicePath)
         .putOpt("voicePaths", p.voicePaths)
+        .putOpt("photoPaths", p.photoPaths) // Phase 19 (mission item 3)
         .putOpt("lat", p.lat)
         .putOpt("lng", p.lng)
         .putOpt("accuracy", p.accuracy)

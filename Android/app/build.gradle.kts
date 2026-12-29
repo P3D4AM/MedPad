@@ -26,8 +26,8 @@ android {
         // context-aware HTTPS/subdomain connection (public domain → https
         // default + a one-shot opposite-scheme retry). versionCode strictly
         // increased from 29.
-        versionCode = 31
-        versionName = "1.9.16-dev.13"
+        versionCode = 32
+        versionName = "1.9.16-dev.14"
     }
 
     // ─── Signing (audit phase 2 hardening) ─────────────────────────────

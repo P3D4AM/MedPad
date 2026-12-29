@@ -300,6 +300,7 @@ object ApiClient {
         voices: List<File> = emptyList(),
         clientAt: Long? = null,
         accuracyM: Double? = null,
+        photos: List<File> = emptyList(),
         onProgress: ((Float) -> Unit)? = null,
     ): JSONObject {
         val mp = MultipartBody.Builder().setType(MultipartBody.FORM)
@@ -323,12 +324,20 @@ object ApiClient {
                     v.asRequestBody("audio/mp4".toMediaType()))
             }
         }
+        // Phase 19 (mission item 3) — every picked photo rides its own
+        // `photo` part (the server reads form.getAll('photo')).
+        for (ph in photos) {
+            if (ph.exists() && ph.length() > 0) {
+                mp.addFormDataPart("photo", ph.name,
+                    ph.asRequestBody("image/jpeg".toMediaType()))
+            }
+        }
         val tracked = ProgressBody(mp.build()) { f -> onProgress?.invoke(f) }
         return exec(req("/api/app/checkin", "POST", tracked))
     }
 
     @Throws(Exception::class)
-    fun checkout(note: String, localId: String, voices: List<File> = emptyList(), clientAt: Long? = null, lat: Double? = null, lng: Double? = null, accuracyM: Double? = null): JSONObject {
+    fun checkout(note: String, localId: String, voices: List<File> = emptyList(), clientAt: Long? = null, lat: Double? = null, lng: Double? = null, accuracyM: Double? = null, photos: List<File> = emptyList()): JSONObject {
         val mp = MultipartBody.Builder().setType(MultipartBody.FORM)
             .addFormDataPart("note", note)
             .addFormDataPart("localId", localId)
@@ -345,6 +354,13 @@ object ApiClient {
             if (v.exists() && v.length() > 0) {
                 mp.addFormDataPart("voice", v.name,
                     v.asRequestBody("audio/mp4".toMediaType()))
+            }
+        }
+        // Phase 19 (mission item 3) — every picked photo rides its own part
+        for (ph in photos) {
+            if (ph.exists() && ph.length() > 0) {
+                mp.addFormDataPart("photo", ph.name,
+                    ph.asRequestBody("image/jpeg".toMediaType()))
             }
         }
         return exec(req("/api/app/checkout", "POST", mp.build()))
@@ -387,6 +403,16 @@ object ApiClient {
     /** Own visit plans for an inclusive server-local day range
      *  (YYYY-MM-DD). The server pins the employee to the token's identity. */
     @Throws(Exception::class)
+    /** Phase 19 (mission item 4) — the app's PLANS SEARCH: server-side,
+     *  paginated, G-1 scoped (the authenticated employee's own plans);
+     *  the phrase matches the customer's (assigned) name or the plan's
+     *  note, Persian-normalized on the SERVER. */
+    fun searchPlans(q: String, page: Int = 1, pageSize: Int = 25, status: String? = null): JSONObject {
+        val enc = java.net.URLEncoder.encode(q, "UTF-8")
+        val st = status?.let { "&status=" + java.net.URLEncoder.encode(it, "UTF-8") } ?: ""
+        return exec(req("/api/app/plans/search?q=$enc&page=$page&pageSize=$pageSize$st"))
+    }
+
     fun plannedVisits(from: String, to: String): JSONObject =
         exec(req("/api/app/planned-visits?from=$from&to=$to"))
 

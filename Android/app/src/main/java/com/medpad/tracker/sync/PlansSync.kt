@@ -133,7 +133,16 @@ object PlansSync {
                             overdue = o.optBoolean("overdue", false),
                             // masked customers carry JSON-null fields — never
                             // render the literal string "null"
-                            customerName = o.optJSONObject("customer")?.let { c -> if (c.isNull("name")) null else c.optString("name") },
+                            // Phase 19 (mission item 5) — the FULL name: the
+                            // server now sends lastName alongside name (masked
+                            // rows carry JSON-null on BOTH).
+                            customerName = o.optJSONObject("customer")?.let { c ->
+                                if (c.isNull("name") && c.isNull("lastName")) null
+                                else listOfNotNull(
+                                    if (c.isNull("name")) null else c.optString("name").ifEmpty { null },
+                                    if (c.isNull("lastName")) null else c.optString("lastName").ifEmpty { null },
+                                ).joinToString(" ").ifEmpty { null }
+                            },
                             customerType = o.optJSONObject("customer")?.let { c -> if (c.isNull("type")) null else c.optString("type") },
                             customerAddress = o.optJSONObject("customer")?.let { c -> if (c.isNull("address")) null else c.optString("address").ifEmpty { null } },
                             customerPhone = o.optJSONObject("customer")?.let { c -> if (c.isNull("phone")) null else c.optString("phone").ifEmpty { null } },
